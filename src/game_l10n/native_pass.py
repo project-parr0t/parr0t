@@ -429,20 +429,6 @@ def _execution_contract(
     }
 
 
-def _batch_fits(
-    batch: list[tuple[int, Segment, int]],
-    *,
-    max_records: int,
-    max_material_tokens: int,
-) -> bool:
-    if not batch or len(batch) > max_records:
-        return False
-    oversized = [item for item in batch if item[2] > max_material_tokens]
-    if oversized:
-        return len(batch) == 1
-    return sum(item[2] for item in batch) <= max_material_tokens
-
-
 def _rebalance_small_tail(
     batches: list[list[tuple[int, Segment, int]]],
     *,
@@ -455,32 +441,24 @@ def _rebalance_small_tail(
     if len(batches) < 2 or len(batches[-1]) >= min_records:
         return
     combined = batches[-2] + batches[-1]
-    choices: list[tuple[int, int, int, int]] = []
-    for split in range(1, len(combined)):
-        left = combined[:split]
-        right = combined[split:]
-        if not _batch_fits(
-            left,
-            max_records=max_records,
-            max_material_tokens=max_material_tokens,
-        ) or not _batch_fits(
-            right,
-            max_records=max_records,
-            max_material_tokens=max_material_tokens,
-        ):
+    count = len(combined)
+    total_tokens = sum(entry[2] for entry in combined)
+    left_tokens = 0
+    best_split = None
+    best_imbalance = count
+    for split in range(1, count):
+        left_tokens += combined[split - 1][2]
+        right_count = count - split
+        if (max(split, right_count) > max_records
+                or (split > 1 and left_tokens > max_material_tokens)
+                or (right_count > 1 and total_tokens - left_tokens > max_material_tokens)):
             continue
-        smallest = min(len(left), len(right))
-        choices.append(
-            (
-                0 if smallest >= min_records else 1,
-                abs(len(left) - len(right)),
-                -smallest,
-                split,
-            )
-        )
-    if choices:
-        split = min(choices)[-1]
-        batches[-2:] = [combined[:split], combined[split:]]
+        # An eligible split closer to half always has a larger smaller batch.
+        imbalance = abs(split - right_count)
+        if imbalance < best_imbalance:
+            best_split, best_imbalance = split, imbalance
+    if best_split is not None:
+        batches[-2:] = [combined[:best_split], combined[best_split:]]
 
 
 def _atomic_jsonl(path: Path, rows: Iterable[dict[str, Any]]) -> None:
@@ -2244,6 +2222,9 @@ def _write_wave_relay_dispatch(
         _configured_manifest_provider(work_dir, manifest),
         [binding["task"] for binding in bindings],
     )
+    model = (manifest.get("route_binding") or {}).get("model")
+    if launch is not None and model is not None and launch.get("model") != model:
+        raise ValueError("E_NATIVE_MODEL_REPLAN_REQUIRED: prepare pending targets with the new exact model")
     _preserve_legacy_launch_fields(launch, previous_launch)
     if launch is not None:
         if "message_isolation" in launch:
@@ -2889,6 +2870,10 @@ def _validated_native_wave_relay_receipt(
         or dispatch_revision not in {None, RELAY_DISPATCH_REVISION}
     ):
         raise ValueError("E_NATIVE_RELAY_RECEIPT_INVALID")
+    model = (manifest.get("route_binding") or {}).get("model")
+    contract = dispatch.get("launch_contract")
+    if model is not None and isinstance(contract, dict) and contract.get("model") != model:
+        raise ValueError("E_NATIVE_RELAY_RECEIPT_INVALID: launch model differs from the manifest")
     runtime = native_runtime(work_dir) or {}
     omp_host = runtime.get("host") == "omp" and runtime.get("transport", "collaboration") == "collaboration"
     launch = launch_evidence
@@ -3799,6 +3784,11 @@ def _native_control_step_single(
     )
 
     if next_wave is not None:
+        route = manifest.get("route_binding") or {}
+        if require_runtime and route.get("model") is not None and (
+            native_runtime(work_dir, required=True)["models"].get(route["provider"]) != route["model"]
+        ):
+            raise ValueError("E_NATIVE_MODEL_REPLAN_REQUIRED: prepare pending targets with the new exact model")
         tasks = wave_tasks[next_wave]
         ready_paths = [
             results_dir / task["file"]
