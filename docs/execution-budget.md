@@ -17,7 +17,7 @@ Use the lowest sufficient level:
 3. **Focused validation:** validate changed data, package structure, manifests, placeholders, and hashes once.
 4. **Synthetic lifecycle:** for an installer change, run one isolated install, update, verify, and restore lifecycle against synthetic files. Include one declared original replacement only when that behavior changed.
 5. **Real runtime validation:** launch or install into a real game only after the user explicitly requests that exact external action and the matching one-shot approval is recorded. An offline limitation or concrete runtime failure is a reason to ask, not permission to act.
-6. **Broad regression:** run the repository suite and privacy scan before a repository commit or SDK publication, not after every private artifact edit.
+6. **Public branch validation:** run the privacy scan and focused change check before a repository commit. Run the required full suite once for branch updates or SDK promotion, reusing the branch checker's bound evidence; do not rerun it on the same tree.
 
 Stop when the required level passes. Broaden or repeat validation only after input changes, a failed check, or an unresolved concrete risk.
 

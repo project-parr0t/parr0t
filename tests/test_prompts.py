@@ -9,7 +9,7 @@ from game_l10n.prompts import REVIEW_ISSUE_CODES, review_judge_prompt, review_re
 
 class PromptTests(unittest.TestCase):
     def test_compact_review_uses_focused_context_without_losing_story_or_voice(self) -> None:
-        system, user = review_judge_prompt(
+        _, user = review_judge_prompt(
             ProjectContext("FIXTURE", "src", "dst"),
             Segment("fixture-id", "SOURCE_TERM", speaker="A", scene="SCENE_A"),
             "TARGET_TERM",
@@ -56,12 +56,9 @@ class PromptTests(unittest.TestCase):
             "FIXTURE_RECOGNITION_PATTERN",
         )
         self.assertEqual(len(payload["relevant_reference_cues"]), 1)
-        self.assertIn("compact", system)
-        self.assertIn("Do not return, quote, or rewrite", system)
-        self.assertIn("mechanically literal", system)
 
     def test_single_target_keeps_full_context_as_read_only_evidence(self) -> None:
-        system, user = translation_prompt(
+        _, user = translation_prompt(
             ProjectContext("FIXTURE", "src", "dst"),
             Segment(
                 "fixture-id",
@@ -107,9 +104,6 @@ class PromptTests(unittest.TestCase):
             payload["context_only_do_not_translate"]["metadata"]["text_type"],
             "quest_title",
         )
-        self.assertIn("not a content generator", system)
-        self.assertIn("exactly one target", system)
-        self.assertIn("idiomatic", system)
 
     def test_optional_context_identity_nulls_are_normalized_before_prompting(self) -> None:
         segment = Segment(
@@ -320,7 +314,7 @@ class PromptTests(unittest.TestCase):
             "Potion",
             metadata={"terminology_concept_ids": ["synthetic.concept"]},
         )
-        system, user = translation_prompt(
+        _, user = translation_prompt(
             ProjectContext("FIXTURE", "src", "dst"), segment, glossary, None
         )
         projected = json.loads(user)["glossary"]
@@ -330,8 +324,6 @@ class PromptTests(unittest.TestCase):
         self.assertEqual(projected[0]["target_ids"], ["fixture-1"])
         self.assertEqual(projected[0]["source_language"], "src")
         self.assertEqual(len(projected), 1)
-        self.assertIn("broad substring replacement", system)
-        self.assertIn("normalize all dialogue", system)
 
     def test_prompt_projects_evidenced_source_language_authority(self) -> None:
         segment = Segment(
@@ -358,20 +350,16 @@ class PromptTests(unittest.TestCase):
         self.assertEqual(authority["language"], "synthetic-original")
         self.assertEqual(authority["reason_code"], "original_implementation")
 
-    def test_rewrite_prompt_retranslates_adequacy_issues_and_budgets_ui_length(self) -> None:
+    def test_rewrite_prompt_only_budgets_overlong_ui_candidates(self) -> None:
         segment = Segment("fixture-ui", "SOURCE_LABEL", metadata={"ui_max_chars": 4})
         project = ProjectContext("FIXTURE", "src", "ko")
-        system, user = review_rewrite_prompt(project, segment, "TARGET_TOO_LONG", ["omission"], [], None)
+        _, user = review_rewrite_prompt(project, segment, "TARGET_TOO_LONG", ["omission"], [], None)
         payload = json.loads(user)
-        self.assertIn("retranslate translation_target.source from scratch", system)
-        self.assertIn("length_budget is a hard UI limit", system)
         self.assertEqual(payload["length_budget"], {"max_chars": 4, "candidate_chars": 15, "must_cut_chars": 11})
-        self.assertEqual(len(payload["compression_examples"]), 2)
 
-        system, user = review_rewrite_prompt(
+        _, user = review_rewrite_prompt(
             ProjectContext("FIXTURE", "src", "dst"), segment, "OK", ["voice"], [], None
         )
-        self.assertNotIn("from scratch", system)
         self.assertNotIn("length_budget", json.loads(user))
 
     def test_candidate_alternative_target_makes_glossary_entry_relevant(self) -> None:

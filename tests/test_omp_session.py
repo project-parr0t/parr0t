@@ -86,7 +86,7 @@ class OmpSessionTests(unittest.TestCase):
             with self.assertRaisesRegex(ConfigurationError, "HANDOFF_REQUIRED"):
                 self.plan("rotation")
 
-    def test_preview_has_no_side_effects_and_exact_argv(self):
+    def test_preview_preserves_bound_launch_arguments_without_side_effects(self):
         before = set(self.workspace.rglob("*"))
         output = io.StringIO()
         with patch.object(omp_session.subprocess, "Popen") as spawn, redirect_stdout(output):
@@ -96,17 +96,19 @@ class OmpSessionTests(unittest.TestCase):
         spawn.assert_not_called()
         self.assertEqual(before, set(self.workspace.rglob("*")))
         command = json.loads(output.getvalue())
-        self.assertEqual(command[:5], ["C:/synthetic tools/omp.exe", "--cwd", str(self.workspace.resolve()),
-                                       "--model", self.model])
-        self.assertEqual(command[7:9], ["--no-prewalk", "--no-title"])
-        self.assertEqual(command[9], "--trusted-extension")
-        self.assertEqual(Path(command[10]).name, "omp-prompt-isolation.mjs")
-        self.assertTrue(Path(command[10]).is_file())
-        self.assertEqual(command[11:13], ["--parr0t-workspace", str(self.workspace.resolve())])
+        self.assertEqual(command[0], "C:/synthetic tools/omp.exe")
+        self.assertEqual(command[command.index("--cwd") + 1], str(self.workspace.resolve()))
+        self.assertEqual(command[command.index("--model") + 1], self.model)
+        self.assertIn("--no-prewalk", command)
+        self.assertIn("--no-title", command)
+        extension = Path(command[command.index("--trusted-extension") + 1])
+        self.assertEqual(extension.name, "omp-prompt-isolation.mjs")
+        self.assertTrue(extension.is_file())
+        self.assertEqual(command[command.index("--parr0t-workspace") + 1], str(self.workspace.resolve()))
         self.assertNotIn("--continue", command)
         self.assertNotIn("--resume", command)
         self.assertEqual(Path(command[-1][1:]).read_bytes(), self.original_request)
-        self.assertTrue(Path(command[6]).is_relative_to(self.workspace.resolve()))
+        self.assertTrue(Path(command[command.index("--session-dir") + 1]).is_relative_to(self.workspace.resolve()))
 
     def test_guarded_preview_preserves_strict_arguments(self):
         before = set(self.workspace.rglob("*"))
@@ -118,11 +120,11 @@ class OmpSessionTests(unittest.TestCase):
         spawn.assert_not_called()
         self.assertEqual(before, set(self.workspace.rglob("*")))
         command = json.loads(output.getvalue())
-        self.assertEqual(command[9], "--trusted-extension")
-        self.assertTrue(Path(command[10]).is_file())
-        self.assertEqual(Path(command[10]).name, "omp-isolation-guard.mjs")
+        extension = Path(command[command.index("--trusted-extension") + 1])
+        self.assertTrue(extension.is_file())
+        self.assertEqual(extension.name, "omp-isolation-guard.mjs")
         self.assertEqual(command.count("--trusted-extension"), 1)
-        self.assertEqual(command[11:13], ["--parr0t-workspace", str(self.workspace.resolve())])
+        self.assertEqual(command[command.index("--parr0t-workspace") + 1], str(self.workspace.resolve()))
 
     def test_core_entry_cli_is_available_before_entry_and_preserves_exact_thinking(self):
         before = set(self.workspace.rglob("*"))
