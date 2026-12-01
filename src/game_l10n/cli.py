@@ -54,11 +54,12 @@ from .context_analysis import CONTEXT_STATE_SCHEMA, ContextAnalyzer, analyze_wit
 from .corrections import apply_user_corrections
 from .correction_ui import CorrectionWorkspace, serve_correction_ui
 from .data_plane_task import (
+    _PURPOSE_ROLES,
     DATA_PLANE_PROFILES,
     DATA_PLANE_RELAY_SCHEMA,
     DATA_PLANE_RECEIPT_SCHEMA,
     ENGINE_MEDIA_BINDINGS_PURPOSE,
-    LOCALE_LOCAL_PACKAGE_PURPOSE,
+    IMAGE_COHORT_REVIEW_PURPOSE,
     _load_bound_data_plane_relay,
     claim_context_chunk,
     commit_context_fragment,
@@ -148,6 +149,8 @@ from .progress_ui import live_processing_ui
 from .providers import ProviderRegistry
 from .provider_policy import (
     CODEX_APP_EXECUTION_MODE,
+    DEFAULT_PROVIDER_PRESET,
+    PROVIDER_PRESETS,
     effective_execution_mode,
     require_direct_provider_pipeline,
     validate_provider_policy,
@@ -1161,6 +1164,15 @@ def cmd_verify_image_ui_inventory(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_seal_image_review_evidence(args: argparse.Namespace) -> int:
+    from .windows_webp_review import _seal_review_evidence
+
+    work_dir = Path(args.workspace).resolve()
+    relay = _path_in_workspace(work_dir, args.relay, must_exist=True)
+    print(json.dumps(_seal_review_evidence(work_dir, relay), ensure_ascii=True))
+    return 0
+
+
 def cmd_accept_unreviewed_images(args: argparse.Namespace) -> int:
     work_dir = Path(args.workspace).resolve()
     result = record_image_unreviewed_acceptance(
@@ -1652,6 +1664,8 @@ def cmd_prepare_data_plane_task(args: argparse.Namespace) -> int:
     config = load_config(work_dir)
     runtime_isolation(work_dir, native_runtime(work_dir, required=True))
     purpose = getattr(args, "purpose", "")
+    if not purpose and getattr(args, "image_review_from", None):
+        purpose = IMAGE_COHORT_REVIEW_PURPOSE
     activation = None
     if args.worker_role != "source_probe" or purpose:
         activation = require_sdk_activation(work_dir, config)
@@ -1685,6 +1699,14 @@ def cmd_prepare_data_plane_task(args: argparse.Namespace) -> int:
         discard_unverified_receipt=args.discard_unverified_receipt,
         deterministic_inventory_worker=getattr(args, "deterministic_inventory_worker", False),
         prepare_locale_adapter=getattr(args, "prepare_locale_adapter", False),
+        prepare_display_application=getattr(args, "prepare_display_application", False),
+        user_requested_partial_package=args.user_requested_partial_package,
+        image_preview_index=_path_in_workspace(work_dir, args.image_preview_index, must_exist=True)
+        if getattr(args, "image_preview_index", None) else None,
+        image_preview_sheets=getattr(args, "image_preview_sheet", None),
+        image_preview_ordinals=getattr(args, "image_preview_ordinal", None),
+        image_review_from=_path_in_workspace(work_dir, args.image_review_from, must_exist=True)
+        if getattr(args, "image_review_from", None) else None,
     )
     if (
         args.worker_role == "image_ui_inventory"
@@ -1814,6 +1836,15 @@ def cmd_native_runtime(args: argparse.Namespace) -> int:
                 or getattr(args, "host_policy_fingerprint", None)):
             raise ValueError("E_NATIVE_RUNTIME_INVALID: model overrides require --host")
         result = native_runtime(work_dir, required=True)
+    print(json.dumps(result, ensure_ascii=False))
+    return 0
+
+
+def cmd_native_model_match(args: argparse.Namespace) -> int:
+    from .native_host import match_omp_model
+
+    result = match_omp_model(Path(args.workspace).resolve(), args.requested,
+                             provider=args.provider, eligible=args.eligible_model)
     print(json.dumps(result, ensure_ascii=False))
     return 0
 
@@ -2719,6 +2750,8 @@ def cmd_collect_native_translation_candidates(args: argparse.Namespace) -> int:
         retry_cohort=_path_in_workspace(work_dir, args.retry_cohort, must_exist=True)
         if args.retry_cohort else None,
         previous=(_path_in_workspace(work_dir, path, must_exist=True) for path in args.previous),
+        pending_output=_path_in_workspace(work_dir, args.pending_output)
+        if getattr(args, "pending_output", None) else None,
     )
     print(json.dumps(result, ensure_ascii=False))
     return 0
@@ -2789,6 +2822,7 @@ def cmd_collect_native_rewrite(args: argparse.Namespace) -> int:
         target_language=config["project"]["target_language"],
         awaiting_input=_path_in_workspace(work_dir, args.awaiting_input, must_exist=True)
         if args.awaiting_input is not None else None,
+        language_integrity_recovery=args.user_requested_language_integrity_recovery,
         **_native_review_integrity_options(work_dir, config),
     )
     print(json.dumps(result, ensure_ascii=False))
@@ -3540,7 +3574,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         extractor_preparation = preparation_state(work_dir, config, active)
         if extractor_preparation["status"] == "pending":
             action = EXTRACTOR_PREPARATION_ACTION
-        elif locale_probe is not None and locale_probe["status"] not in {"applicable", "unavailable"}:
+        elif locale_probe is not None and locale_probe["inventory_status"] not in {"applicable", "unavailable"}:
             action = "verify_locale_applicability"
     action = action or "run_primary_translation_review_pipeline"
     failure_resume = None
@@ -3642,6 +3676,7 @@ def cmd_status(args: argparse.Namespace) -> int:
                 "extractor_preparation": extractor_preparation,
                 **({"locale_applicability": {
                     "status": locale_probe["status"], "issue_code": locale_probe["issue_code"],
+                    "inventory_status": locale_probe["inventory_status"],
                     **({"checks": locale_probe["checks"]} if "checks" in locale_probe else {}),
                 }} if locale_probe is not None else {}),
                 "execution": config.get("execution", {}),
@@ -4165,11 +4200,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     init.add_argument(
         "--provider-preset",
-        choices=["openai-deepseek", "codex-app-deepseek", "custom"],
-        default="codex-app-deepseek",
+        choices=PROVIDER_PRESETS,
+        default=DEFAULT_PROVIDER_PRESET,
         help=(
-            "OpenAI/DeepSeek APIs, native workers with configurable authorized fallback roles, "
-            "or a manually configured provider chain"
+            "Native workers without an implicit external fallback (default), explicit "
+            "DeepSeek presets, or a manually configured provider chain"
         ),
     )
     init.set_defaults(func=cmd_init)
@@ -4241,6 +4276,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Core-generated workspace image/font candidate discovery JSON",
     )
     image_inventory.set_defaults(func=cmd_verify_image_ui_inventory)
+
+    image_review_evidence = sub.add_parser("seal-image-review-evidence", help="Revalidate a closed visual review report")
+    image_review_evidence.add_argument("--workspace", required=True)
+    image_review_evidence.add_argument("--relay", required=True)
+    image_review_evidence.set_defaults(func=cmd_seal_image_review_evidence)
 
     image_acceptance = sub.add_parser(
         "accept-unreviewed-images",
@@ -4599,6 +4639,14 @@ def build_parser() -> argparse.ArgumentParser:
                              help="Bind changed, revalidated OMP operator policy identity; never grants a model")
     native_host.set_defaults(func=cmd_native_runtime)
 
+    native_match = sub.add_parser("native-model-match", help="Find an exact OMP selector or candidates requiring confirmation")
+    native_match.add_argument("--workspace", required=True)
+    native_match.add_argument("--requested", required=True)
+    native_match.add_argument("--provider", help="Restrict results to this exact OMP provider")
+    native_match.add_argument("--eligible-model", action="append", default=[],
+                              help="Exact selector observed in effective operator grants; repeat to restrict candidates")
+    native_match.set_defaults(func=cmd_native_model_match)
+
     register_host = sub.add_parser("configure-native-host", help="Register an existing native worker API service")
     register_host.add_argument("--workspace", required=True)
     register_host.add_argument("--host", required=True)
@@ -4721,6 +4769,8 @@ def build_parser() -> argparse.ArgumentParser:
     translation_collect.add_argument("--output", required=True, help="New ordered review input")
     translation_collect.add_argument("--previous", action="append", default=[],
                                      help="Earlier review input from the same manifest; repeat to skip its targets")
+    translation_collect.add_argument("--pending-output",
+                                     help="Export unsuccessful or unstarted targets for a newly authorized model pass")
     translation_collect.set_defaults(func=cmd_collect_native_translation_candidates)
 
     native_review = sub.add_parser("collect-native-review")
@@ -4738,6 +4788,10 @@ def build_parser() -> argparse.ArgumentParser:
     native_rewrite.add_argument(
         "--awaiting-input",
         help="Collect only the ordered targets still awaiting results in an earlier collection",
+    )
+    native_rewrite.add_argument(
+        "--user-requested-language-integrity-recovery", action="store_true",
+        help="Collect a bound native retranslation of sealed language-integrity rejections, retaining review history",
     )
     native_rewrite.add_argument("--output", required=True)
     native_rewrite.set_defaults(func=cmd_collect_native_rewrite)
@@ -4979,9 +5033,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--worker-role", choices=sorted(DATA_PLANE_PROFILES), required=True
     )
     data_plane_prepare.add_argument(
-        "--purpose", choices=[EXTRACTOR_PREPARATION_PURPOSE, ENGINE_MEDIA_BINDINGS_PURPOSE,
-                              LOCALE_PROBE_PURPOSE, LOCALE_LOCAL_PACKAGE_PURPOSE], default="",
+        "--purpose", choices=sorted(_PURPOSE_ROLES.keys() - {"image_cohort_visual_review", "image_cohort_revision"}),
+        default="",
         help="Bind an exact media, locale, extractor-preparation or local package task",
+    )
+    data_plane_prepare.add_argument(
+        "--user-requested-partial-package", action="store_true",
+        help="Record explicit approval to omit unverified targets from a separately labeled local package",
     )
     data_plane_prepare.add_argument(
         "--output",
@@ -5007,6 +5065,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--content-source-scope",
         help="Exact scope ID bound by --content-source-grant",
     )
+    data_plane_prepare.add_argument("--image-preview-index", help="Exact existing Windows contact-sheet index")
+    data_plane_prepare.add_argument("--image-preview-sheet", type=int, action="append",
+                                    help="Inspect one 1-based sheet without closing the full image scope")
+    data_plane_prepare.add_argument("--image-preview-ordinal", type=int, action="append",
+                                   help="Restrict selected sheets to these exact 1-based candidate ordinals")
+    data_plane_prepare.add_argument("--image-review-from", help="Independently inspect an exact closed, pixel-checked WebP draft")
     data_plane_prepare.set_defaults(func=cmd_prepare_data_plane_task)
     data_plane_prepare.add_argument("--inspection-asset", action="append", help="Exact approved local image/font inspection asset")
     data_plane_prepare.add_argument("--offline-processing", help="Workspace JSON manifest of approved exact offline argv bindings")

@@ -57,8 +57,9 @@ from .image_localization import (
     verify_image_ui_inventory,
 )
 from .inventory_scope import DISPLAY_SCOPE_SCHEMA, TEXT_ELIGIBILITY_CONTRACT
-from .locale_probe import CHECKS as LOCALE_PROBE_CHECKS, PURPOSE as LOCALE_PROBE_PURPOSE
+from .locale_probe import INVENTORY_CHECKS as LOCALE_INVENTORY_CHECKS, PURPOSE as LOCALE_PROBE_PURPOSE
 from .locale_probe import SCHEMA as LOCALE_PROBE_SCHEMA, validate_locale_probe
+from .locale_probe import locale_inventory_status
 from .screen_review_policy import screen_review_skip_allowed
 from .inventory_constraints import (
     CONSTRAINT_ACTION,
@@ -986,12 +987,16 @@ def _operational_failure_path(relay_path: Path, task_id: str) -> Path:
 
 
 ENGINE_MEDIA_BINDINGS_PURPOSE = "engine_media_bindings"
+IMAGE_COHORT_REVIEW_PURPOSE = "image_cohort_visual_review"
 LOCALE_LOCAL_PACKAGE_PURPOSE = "locale_local_package"
+VERIFIED_PARTIAL_PACKAGE_PURPOSE = "verified_partial_local_package"
 _PURPOSE_ROLES = {
     EXTRACTOR_PREPARATION_PURPOSE: "source_probe",
     ENGINE_MEDIA_BINDINGS_PURPOSE: "image_ui_inventory",
+    IMAGE_COHORT_REVIEW_PURPOSE: "image_localizer",
     LOCALE_PROBE_PURPOSE: "source_probe",
     LOCALE_LOCAL_PACKAGE_PURPOSE: "source_probe",
+    VERIFIED_PARTIAL_PACKAGE_PURPOSE: "source_probe",
 }
 
 
@@ -1972,7 +1977,9 @@ def current_locale_probe(
     receipt_path = data_plane_receipt_path(work_dir, "source_probe", purpose=LOCALE_PROBE_PURPOSE)
     if not os.path.lexists(receipt_path.parent):
         return None
-    pending = {"status": "pending", "issue_code": "locale_applicability_pending"}
+    pending = {
+        "status": "pending", "inventory_status": "pending", "issue_code": "locale_applicability_pending",
+    }
     try:
         relay_path = _active_data_plane_dir(receipt_path.parent) / "relay.json"
         _, task = _load_bound_data_plane_relay(work_dir, relay_path)
@@ -1998,17 +2005,17 @@ def current_locale_probe(
         if digest_path.is_file() and digest_path.read_text(encoding="ascii") != hashlib.sha256(body).hexdigest():
             return pending
         payload = json.loads(body)
-        from .locale_probe import validate_locale_probe
-
         code = validate_locale_probe(payload, task["task_id"], {
             **receipt, "issue_codes": [], "target_ids": [], "route_evidence_path": "",
         })
         if public["issue_codes"] != [code] or (public.get("execution") or {}).get("complete") is not True:
             return pending
+        checks = payload["checks"]
         return {
             "status": payload["outcome"], "issue_code": code,
+            "inventory_status": locale_inventory_status(checks),
             "evidence_fingerprint": payload["evidence_sha256"],
-            "checks": payload["checks"],
+            "checks": checks,
         }
     except (ConfigurationError, OSError, ValueError, KeyError, TypeError):
         return pending
@@ -2344,6 +2351,12 @@ def prepare_data_plane_task(
     discard_unverified_receipt: str | None = None,
     deterministic_inventory_worker: bool = False,
     prepare_locale_adapter: bool = False,
+    prepare_display_application: bool = False,
+    user_requested_partial_package: bool = False,
+    image_preview_index: Path | None = None,
+    image_preview_sheets: list[int] | None = None,
+    image_preview_ordinals: list[int] | None = None,
+    image_review_from: Path | None = None,
 ) -> dict[str, Any]:
     """Prepare one exact, private discovery, inventory, or context worker task.
 
@@ -2354,6 +2367,8 @@ def prepare_data_plane_task(
     work_dir = work_dir.resolve()
     require_control_plane_ready(work_dir)
     require_control_plane_entry(work_dir)
+    if user_requested_partial_package != (purpose == VERIFIED_PARTIAL_PACKAGE_PURPOSE):
+        raise ConfigurationError("E_PARTIAL_PACKAGE_USER_AUTHORIZATION_REQUIRED")
     runtime = native_runtime(work_dir)
     isolation = runtime_isolation(work_dir, runtime) if runtime else None
     isolation_fingerprint = stable_hash(isolation) if isolation is not None else None
@@ -2372,6 +2387,11 @@ def prepare_data_plane_task(
     data_plane_receipt_path(work_dir, worker_role, purpose=purpose)
     if purpose == ENGINE_MEDIA_BINDINGS_PURPOSE and not inspection_assets:
         raise ConfigurationError("E_IMAGE_INSPECTION_ASSET_REQUIRED")
+    if (image_preview_index is not None or image_preview_sheets or image_preview_ordinals is not None) and (
+        worker_role != "image_ui_inventory" or purpose or inspection_assets is not None
+        or image_preview_index is None or not image_preview_sheets
+    ):
+        raise ConfigurationError("E_WINDOWS_IMAGE_PREVIEW_BINDING_INVALID")
     if purpose == EXTRACTOR_PREPARATION_PURPOSE:
         profile = {**profile, "artifact": EXTRACTOR_ATTESTATION_PATH}
     if purpose or (
@@ -2388,7 +2408,7 @@ def prepare_data_plane_task(
         if purpose != EXTRACTOR_PREPARATION_PURPOSE:
             raise ConfigurationError("E_LOCALE_ADAPTER_PREPARATION_PURPOSE")
         probe = current_locale_probe(work_dir, config, sdk_activation or {})
-        if probe is None or probe["status"] != "applicable":
+        if probe is None or probe["inventory_status"] != "applicable":
             raise ConfigurationError("E_LOCALE_ADAPTER_APPLICABILITY_REQUIRED")
         previous = config.get("extractor_requirements") or {}
         requirements = {
@@ -2409,7 +2429,7 @@ def prepare_data_plane_task(
     locale_probe = None
     if worker_role in {"primary_inventory", "independent_inventory"}:
         locale_probe = current_locale_probe(work_dir, config, sdk_activation or {})
-        if locale_probe is not None and locale_probe["status"] not in {"applicable", "unavailable"}:
+        if locale_probe is not None and locale_probe["inventory_status"] not in {"applicable", "unavailable"}:
             return {
                 "status": "pending", "worker_role": worker_role, "dispatch_allowed": False,
                 "next_action": "verify_locale_applicability", "issue_codes": [locale_probe["issue_code"]],
@@ -2450,7 +2470,22 @@ def prepare_data_plane_task(
         raise ConfigurationError(
             "E_DATA_PLANE_TASK_SDK_ACTIVATION: data-plane tasks require an active SDK"
         )
-    if worker_role in {"image_ui_inventory", "image_localizer"}:
+    if (image_review_from is not None) != (purpose == IMAGE_COHORT_REVIEW_PURPOSE):
+        raise ConfigurationError("E_WEBP_VISUAL_REVIEW_BINDING_INVALID")
+    webp_review = None
+    if image_review_from is not None:
+        from .windows_webp_review import ERROR, _binding
+
+        require_image_localization_requested(work_dir)
+        script = str(Path(__file__).with_name("windows_webp_review.py").resolve())
+        if (not offline_processing or len(offline_processing) != 1
+                or not isinstance(offline_processing[0], dict)
+                or not isinstance(offline_processing[0].get("argv"), list)
+                or offline_processing[0]["argv"][:1] != [script]):
+            raise ConfigurationError(ERROR)
+        webp_review = _binding(work_dir, image_review_from)
+    image_draft_scope = None
+    if worker_role in {"image_ui_inventory", "image_localizer"} and webp_review is None:
         if worker_role == "image_localizer":
             require_image_localization_requested(work_dir)
         else:
@@ -2857,8 +2892,12 @@ def prepare_data_plane_task(
         artifact = envelope.with_name(envelope.name.replace("control-envelope.", "locale-applicability.", 1))
     elif purpose == LOCALE_LOCAL_PACKAGE_PURPOSE:
         artifact = envelope.with_name(envelope.name.replace("control-envelope.", "local-text-patch.", 1)).with_suffix(".zip")
+    elif purpose == VERIFIED_PARTIAL_PACKAGE_PURPOSE:
+        artifact = envelope.with_name(envelope.name.replace("control-envelope.", "local-partial-patch.", 1)).with_suffix(".zip")
     elif purpose == ENGINE_MEDIA_BINDINGS_PURPOSE:
         artifact = envelope.with_name(envelope.name.replace("control-envelope.", "engine-media-bindings.", 1))
+    elif webp_review:
+        artifact = envelope.with_name(envelope.name.replace("control-envelope.", "image-review.", 1))
     relay_max_workers = 1
     worker_delegation_allowed = False
     private_payload: dict[str, Any] = {
@@ -2929,9 +2968,44 @@ def prepare_data_plane_task(
             "result_path": _relative(work_dir, result_path),
             "result_sha256": _require_pack_input_binding(work_dir, result_path),
         }
+    if purpose == VERIFIED_PARTIAL_PACKAGE_PURPOSE:
+        from .image_localization import _current_scope
+        from .tooling import _require_pack_input_binding
+
+        if config.get("release_checkpoint", {}).get("required_for_distribution", False):
+            raise ConfigurationError("E_PARTIAL_PACKAGE_LOCAL_ONLY")
+        completion = work_dir / ".game-l10n" / "completion-attestation.json"
+        completed = json.loads(completion.read_bytes())
+        result = Path(completed["result_artifact"]["path"])
+        inventory = Path(json.loads((work_dir / ".game-l10n/inventory-attestation.json").read_bytes())["primary_path"])
+        if any(path.resolve() != path or not is_within(path, work_dir) for path in (inventory, result)):
+            raise ConfigurationError("E_PARTIAL_PACKAGE_INPUT")
+        from .coverage import require_inventory_attestation as require_partial_inventory
+
+        attestation = require_partial_inventory(work_dir, inventory, config=config)
+        if attestation["primary_fingerprint"] != completed["source_inventory"]["fingerprint"]:
+            raise ConfigurationError("E_PARTIAL_PACKAGE_INPUT")
+        image_scope = _current_scope(work_dir)
+        runner_name = "pack_verified_partial.py"
+        manifest = ((sdk_activation or {}).get("workspace_tools") or {}).get("manifest", [])
+        runner_binding = next((item for item in manifest if item["path"] == runner_name), None)
+        runner = work_dir / "tools" / runner_name
+        if runner_binding is None or runner.resolve() != runner or _digest(runner) != runner_binding["sha256"]:
+            raise ConfigurationError("E_PARTIAL_PACKAGE_RUNNER_REQUIRED")
+        transport, argv = _worker_python_transport(runtime)
+        private_payload["verified_partial_package"] = {
+            "user_authorized_skip_unverified": True,
+            "inventory": _relative(work_dir, inventory), "inventory_sha256": _digest(inventory),
+            "result": _relative(work_dir, result), "result_sha256": _require_pack_input_binding(work_dir, result),
+            "completion_sha256": _digest(completion), "image_scope": image_scope,
+            "inventory_fingerprint": attestation["primary_fingerprint"],
+            "build": {**transport, "argv": [*argv[:-1], str(runner), str(work_dir),
+                      str(output_dir / "relay.json"), str(Path(__file__).resolve().parents[1])],
+                      "runner_sha256": runner_binding["sha256"]},
+        }
     if purpose == LOCALE_PROBE_PURPOSE:
         prior_probe = current_locale_probe(work_dir, config, sdk_activation or {})
-        if prior_probe is not None and prior_probe["status"] == "inconclusive":
+        if prior_probe is not None and prior_probe["inventory_status"] == "inconclusive":
             private_payload["previous_locale_checks"] = prior_probe["checks"]
         elif (previous_receipt_closes and previous_task.get("sdk_activation") == sdk_activation
                 and previous_task.get("language_binding") == private_payload["language_binding"]
@@ -2940,7 +3014,8 @@ def prepare_data_plane_task(
             private_payload["previous_locale_checks"] = previous_task["previous_locale_checks"]
         private_payload["locale_probe_contract"] = {
             "schema": LOCALE_PROBE_SCHEMA,
-            "checks": list(LOCALE_PROBE_CHECKS),
+            "checks": list(LOCALE_INVENTORY_CHECKS),
+            "optional_checks": ["target_route"],
             "outcomes": ["applicable", "unavailable", "inconclusive"],
             "result_fields": ["schema", "task_id", "outcome", "checks", "evidence_sha256"],
             "check_values": ["verified", "disproved", "unresolved"],
@@ -3014,14 +3089,17 @@ def prepare_data_plane_task(
         private_payload["inventory_scope_contract"] = TEXT_ELIGIBILITY_CONTRACT
         private_payload["screen_review_skip_allowed"] = screen_review_skip_allowed(work_dir)
         if locale_probe is not None:
+            inventory_status = locale_probe["inventory_status"]
             private_payload["locale_probe_binding"] = {
-                "locale_probe": locale_probe["status"],
-                "route": "locale_data" if locale_probe["status"] == "applicable" else "display_extraction",
+                "locale_probe": inventory_status,
+                "route": "locale_data" if inventory_status == "applicable" else "display_extraction",
                 "evidence_fingerprint": locale_probe["evidence_fingerprint"],
             }
             adapter = (config.get("extractor_requirements") or {}).get("source_metadata", {}).get("locale_catalog_adapter")
             if adapter is not None:
-                if locale_probe["status"] != "applicable" or adapter["evidence_fingerprint"] != locale_probe["evidence_fingerprint"]:
+                # Preparation binds the adapter and its original evidence. Each
+                # inventory independently binds the current sealed probe.
+                if inventory_status != "applicable":
                     raise ConfigurationError("E_LOCALE_ADAPTER_APPLICABILITY_CHANGED")
                 role = "primary" if worker_role == "primary_inventory" else "independent"
                 runner = work_dir / "tools" / f"locale_inventory_{role}.py"
@@ -3361,7 +3439,16 @@ def prepare_data_plane_task(
                 },
             }
         )
-    if worker_role == "image_localizer":
+    if webp_review:
+        private_payload["webp_visual_review"] = webp_review
+        private_payload["webp_visual_review_png_root"] = _relative(work_dir, artifact.with_name(artifact.stem + "-pairs"))
+        private_payload["bound_local_assets"] = [
+            {"path": path, "sha256": digest}
+            for row in webp_review["assets"]
+            for path, digest in ((row["original"], row["original_sha256"]),
+                                 (str(work_dir / row["edited"]), row["edited_sha256"]))
+        ]
+    elif worker_role == "image_localizer":
         scope_path = work_dir / IMAGE_SCOPE_PATH
         if not scope_path.is_file():
             raise ConfigurationError(
@@ -3539,6 +3626,22 @@ def prepare_data_plane_task(
                 "do_not_translate_edit_apply_pack_install_launch_or_delegate",
             ]
         )
+    elif webp_review:
+        private_payload["webp_visual_review_contract"] = {
+            "schema": "parr0t.webp-visual-review.v1",
+            "fields": ["schema", "task_id", "draft_task_id", "records"],
+            "record_fields": ["ordinal", "status"],
+            "statuses": ["approved", "revise", "unresolved"],
+        }
+        private_payload["requirements"].extend([
+            "run_exact_bound_offline_processing_argv_using_parr0t_process_with_python_-I_-B_once_before_review",
+            "use_read_to_view_both_full_resolution_private_pngs_for_each_asset_in_webp_visual_review_png_root",
+            "compare_source_meaning_korean_accuracy_style_and_fit_for_every_exact_region",
+            "mark_approved_only_when_every_region_is_visually_verified_no_clipping_ghosting_or_unreadable_text",
+            "mark_revise_for_an_observed_defect_and_unresolved_if_either_png_or_a_region_cannot_be_verified",
+            "write_one_record_per_asset_in_bound_order_even_if_unresolved_and_include_report_in_artifact_paths",
+            "review_only_never_retranslate_edit_the_draft_approve_an_install_or_claim_full_image_scope",
+        ])
     elif worker_role == "image_localizer":
         private_payload["requirements"].extend(
             [
@@ -3554,26 +3657,31 @@ def prepare_data_plane_task(
     elif purpose == LOCALE_PROBE_PURPOSE:
         private_payload["requirements"].extend([
             "run_only_bounded_read_only_locale_applicability_probe_using_activated_sdk_and_locked_languages",
-            "bind_active_loader_source_catalog_schema_and_exact_target_locale_load_and_apply_path",
+            "bind_active_loader_source_catalog_schema_and_reversible_value_apply_path",
             "prove_value_only_apply_and_reverse_on_synthetic_or_bounded_local_fixture_without_install",
             "verify_locale_applicability_not_existing_target_locale_presence_or_translation_quality",
-            "if_only_target_route_is_unresolved_reuse_the_other_verified_checks_and_trace_the_active_selection_dispatch_to_the_exact_catalog_slot",
-            "verify_target_activation_with_a_synthetic_placeholder_catalog_or_a_contentless_registration_probe_not_an_existing_target_language_catalog",
-            "a_reversible_install_overlay_may_reuse_the_active_source_catalog_slot_for_the_target_language_only_when_selection_lookup_and_original_restore_are_proven_without_changing_game_logic",
-            "do_not_assume_the_language_must_have_a_native_target_locale_key_or_claim_an_unproved_active_slot",
+            "compute_outcome_and_envelope_status_from_the_required_checks_only",
+            "omit_target_route_unless_recording_optional_existing_activation_evidence",
+            "reuse_prior_verified_inventory_checks_and_test_only_unresolved_inventory_checks_with_new_evidence",
             "do_not_scan_source_literals_or_inspect_screen_images_or_existing_target_language_content",
             "do_not_change_sdk_selection_config_inventories_game_files_or_start_other_stages",
             "write_only_bound_categorical_artifact_and_envelope_no_text_assets_logs_or_details_in_artifact",
-            "for_an_inconclusive_retry_use_the_prior_categorical_checks_to_test_only_unresolved_prerequisites_with_new_evidence",
             "do_not_confuse_a_missing_test_with_disproof_verify_the_active_SDK_format_contract_and_exact_loader_or_apply_behavior",
             "a_format_or_apply_path_excluded_by_exercised_SDK_behavior_can_disprove_that_exact_route_not_other_unexamined_routes",
-            "return_inconclusive_for_missing_evidence_and_unavailable_only_for_a_disproved_route",
+            "if_any_required_check_is_disproved_use_unavailable_else_if_unresolved_use_inconclusive_else_use_applicable",
         ])
     elif purpose == LOCALE_LOCAL_PACKAGE_PURPOSE:
         private_payload["requirements"].extend([
             "run_only_the_exact_locale_package_argv_in_the_bound_workspace_using_parr0t_process",
             "this_is_a_deterministic_local_text_package_not_full_image_font_or_runtime_completion",
             "do_not_install_launch_or_forward_source_or_translation_content",
+        ])
+    elif purpose == VERIFIED_PARTIAL_PACKAGE_PURPOSE:
+        private_payload["requirements"].extend([
+            "run_only_the_exact_verified_partial_package_build_argv_using_parr0t_process",
+            "the_activated_adapter_selects_verified_text_images_and_font_preserves_held_targets_and_runs_local_roundtrip",
+            "do_not_edit_the_adapter_rebuild_or_self_approve_a_failed_build",
+            "write_the_standard_envelope_with_only_the_verified_zip_as_artifact_no_other_payload_or_publication",
         ])
     elif purpose:
         private_payload["requirements"].extend(
@@ -3624,6 +3732,52 @@ def prepare_data_plane_task(
         from .third_party_approval import validated_offline_processing
 
         private_payload["offline_processing"] = validated_offline_processing(work_dir, offline_processing)
+        preview_script = str(Path(__file__).with_name("windows_image_preview.py").resolve())
+        originals = bool(image_preview_index is not None)
+        if originals and (not scoped_image or image_preview_ordinals is None
+                          or len(image_preview_ordinals) > 32 or len(offline_processing) != 1
+                          or private_payload["offline_processing"][0]["argv"][0] != preview_script
+                          or private_payload["offline_processing"][0]["argv"].count("--original-scale") != 1):
+            raise ConfigurationError("E_WINDOWS_IMAGE_PREVIEW_BINDING_INVALID")
+        if worker_role == "image_ui_inventory" and any(
+            binding["argv"][0] == preview_script for binding in private_payload["offline_processing"]
+        ):
+            private_payload["requirements"].extend([
+                "before_examining_candidates_run_bound_windows_image_preview_argv_once_using_parr0t_process",
+                "run_exact_python_executable_then_-I_-B_then_the_complete_offline_processing_argv",
+                "after_preview_command_use_read_to_view_the_returned_private_png_sheets_and_the_ordinal_index",
+                "save_observed_classifications_and_remain_partial_if_a_preview_or_its_original_text_region_was_not_visible",
+            ])
+            if originals:
+                private_payload["requirements"][-2] = (
+                    "read_actual_original_scale_pngs_from_the_returned_private_ordinal_index_only_not_just_contact_sheets"
+                )
+                private_payload["requirements"].extend([
+                    "visually_inspect_every_available_original_scale_png_at_its_exact_bound_ordinal",
+                    "keep_failed_decode_animated_and_visually_unavailable_originals_unexamined",
+                    "no_text_is_a_visual_decision_and_does_not_require_visibility_proof_when_exact_image_contains_no_text",
+                ])
+        encoder = str(Path(__file__).with_name("bound_webp_encode.py").resolve())
+        encoder_args = [binding["argv"] for binding in private_payload["offline_processing"] if binding["argv"][0] == encoder]
+        if worker_role == "image_localizer" and encoder_args:
+            if any("--retry-task-id" in argv for argv in encoder_args):
+                private_payload["requirements"].extend([
+                    "run_the_exact_webp_encoder_argv_with_--retry-task-id_first_using_parr0t_process_with_python_-I_-B",
+                    "reuse_only_prior_staged_pixels_verified_by_the_bound_processor_never_claim_new_translation",
+                    "do_not_overwrite_existing_drafts_or_repeat_semantic_work_if_the_retry_encode_is_blocked",
+                ])
+            else:
+                private_payload["requirements"].extend([
+                    "run_the_bound_webp_encoder_argv_with_--prepare-only_to_create_original_scale_pngs",
+                    "visually_read_asset-NNNN.source.png_and_render_only_the_bound_text_rectangles",
+                    "stage_edited_8_bit_noninterlaced_rgba_png_in_output_image_root_as_asset-NNNN.png",
+                    "use_1_based_asset_order_in_input_image_inventory_for_NNNN_and_preserve_original_dimensions",
+                    "run_the_bound_webp_encoder_argv_without_--prepare-only_using_parr0t_process_with_python_-I_-B",
+                ])
+            private_payload["requirements"].extend([
+                "use_asset-NNNN.webp_as_output_only_if_exact_decoded_alpha_and_outside_region_pixels_are_verified",
+                "retain_required_engine_structure_evidence_and_do_not_claim_independent_visual_review",
+            ])
     if source_policy["semantic_content_generation"]:
         private_payload["runtime_model"] = (
             str(runtime["models"].get(worker_route, worker_route))
@@ -3666,6 +3820,20 @@ def prepare_data_plane_task(
             "retain_unexamined_sources_in_scope_coverage_until_sdk_evidence_resolves_them",
             "full_requested_scope_is_not_limited_to_previously_confirmed_ui_images",
         ])
+        if image_preview_index is not None:
+            from .windows_image_preview import _bind_preview_sheets, _select_preview_ordinals
+
+            preview = _select_preview_ordinals(
+                _bind_preview_sheets(work_dir, image_preview_index, image_preview_sheets, discovery["bound_local_assets"]),
+                image_preview_ordinals,
+            )
+            private_payload["image_preview"] = preview
+            private_payload["requirements"].extend([
+                "read_each_exact_png_listed_in_image_preview_sheets_with_the_host_image_attachment_tool",
+                "examine_only_those_sheet_ordinals_and_use_their_corresponding_originals_for_full_resolution",
+                "retain_all_other_image_candidates_as_unexamined_in_the_full_scope_accounting",
+                "write_partial_inventory_evidence_and_return_only_the_bound_envelope",
+            ])
     from .native_runtime import active_execution_environment_policy
 
     private_payload["execution_environment_policy"] = active_execution_environment_policy(work_dir)
@@ -4511,6 +4679,36 @@ def _seal_bound_data_plane_task(
                 or _require_pack_input_binding(work_dir, work_dir / binding["result_path"]) != binding["result_sha256"]
                 or validate_filesystem_package(artifact_path)["checkpoint_schema"] != "parr0t.local-release-integrity/v1"):
             raise ConfigurationError("E_LOCALE_PACKAGE_BINDING")
+    elif task.get("purpose") == VERIFIED_PARTIAL_PACKAGE_PURPOSE:
+        from .filesystem_package import validate_filesystem_package
+        from .tooling import _require_pack_input_binding
+
+        binding = task["verified_partial_package"]
+        if (result["status"] != "success" or result["artifact_paths"] != [expected_artifact]
+                or result["counts"] != {"error": 0, "pending": 0, "success": 1, "total": 1}
+                or _digest(work_dir / binding["inventory"]) != binding["inventory_sha256"]
+                or _digest(work_dir / ".game-l10n/completion-attestation.json") != binding["completion_sha256"]
+                or _require_pack_input_binding(work_dir, work_dir / binding["result"]) != binding["result_sha256"]):
+            raise ConfigurationError("E_PARTIAL_PACKAGE_BINDING")
+        from .release_checkpoint import CHECKPOINT_NAME, LOCAL_INTEGRITY_SCHEMA
+        from .formats import read_translation_results
+        from zipfile import ZipFile
+
+        package = validate_filesystem_package(artifact_path)
+        with ZipFile(artifact_path) as archive:
+            checkpoint = json.loads(archive.read(CHECKPOINT_NAME))
+        rows = {row.segment_id: row for row in read_translation_results(work_dir / binding["result"])}
+        entries = checkpoint["entries"]
+        ids = {item["id"] for item in entries}
+        if (package["checkpoint_schema"] != LOCAL_INTEGRITY_SCHEMA
+                or not checkpoint["release_id"].startswith("partial-")
+                or checkpoint["source_inventory"]["fingerprint"] != binding["inventory_fingerprint"]
+                or [item["id"] for item in entries] != [target for target in rows if target in ids]
+                or any(item["status"] not in {"reviewed", "accepted_unreviewed"}
+                       or item["status"] != rows[item["id"]].status or item["target"] != rows[item["id"]].text
+                       or item["source_sha256"] != hashlib.sha256(rows[item["id"]].source.encode("utf-8")).hexdigest()
+                       for item in entries)):
+            raise ConfigurationError("E_PARTIAL_PACKAGE_BINDING")
     elif result["worker_role"] == "source_probe" and result["status"] == "success":
         config = json.loads(artifact_path.read_text(encoding="utf-8"))
         selection = config.get("sdk_selection", {})
@@ -4750,12 +4948,27 @@ def _seal_bound_data_plane_task(
                 "E_DATA_PLANE_RESULT_INVALID: context state path left the workspace"
             )
         _atomic_json(state_path, context_state)
+    elif task.get("webp_visual_review") and result["status"] in {"success", "partial"}:
+        from .windows_webp_review import _review_counts
+
+        result["counts"] = _review_counts(work_dir, task, artifact_path)
+        result["status"] = "success" if result["counts"]["success"] == result["counts"]["total"] else "partial"
+        _atomic_bytes(artifact_path.with_suffix(".sha256.txt"), _digest(artifact_path).encode("ascii"))
     elif task.get("purpose") == ENGINE_MEDIA_BINDINGS_PURPOSE:
         if result["status"] in {"success", "partial"}:
             from .image_localization import _verify_engine_media_binding_probe
 
             _verify_engine_media_binding_probe(work_dir, artifact_path, task)
             _atomic_bytes(artifact_path.with_suffix(".sha256.txt"), _digest(artifact_path).encode("ascii"))
+    elif result["worker_role"] == "image_ui_inventory" and task.get("image_preview"):
+        if result["status"] in {"success", "partial"}:
+            # A scoped preview cannot attest full player-visible scope on its own.
+            inspected = min(result["counts"]["success"], task["image_preview"]["asset_count"])
+            total = len(task["bound_local_assets"])
+            errors = min(result["counts"]["error"], task["image_preview"]["asset_count"] - inspected)
+            result["status"] = "partial"
+            result["issue_codes"] = sorted(set(result["issue_codes"]) | {"image_scope_unexamined"})
+            result["counts"] = {"total": total, "success": inspected, "error": errors, "pending": total - inspected - errors}
     elif result["worker_role"] == "image_ui_inventory" and result["status"] == "success":
         discovery = None
         if task.get("input_image_candidates"):
