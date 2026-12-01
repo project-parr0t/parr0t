@@ -429,20 +429,6 @@ def _execution_contract(
     }
 
 
-def _batch_fits(
-    batch: list[tuple[int, Segment, int]],
-    *,
-    max_records: int,
-    max_material_tokens: int,
-) -> bool:
-    if not batch or len(batch) > max_records:
-        return False
-    oversized = [item for item in batch if item[2] > max_material_tokens]
-    if oversized:
-        return len(batch) == 1
-    return sum(item[2] for item in batch) <= max_material_tokens
-
-
 def _rebalance_small_tail(
     batches: list[list[tuple[int, Segment, int]]],
     *,
@@ -455,32 +441,24 @@ def _rebalance_small_tail(
     if len(batches) < 2 or len(batches[-1]) >= min_records:
         return
     combined = batches[-2] + batches[-1]
-    choices: list[tuple[int, int, int, int]] = []
-    for split in range(1, len(combined)):
-        left = combined[:split]
-        right = combined[split:]
-        if not _batch_fits(
-            left,
-            max_records=max_records,
-            max_material_tokens=max_material_tokens,
-        ) or not _batch_fits(
-            right,
-            max_records=max_records,
-            max_material_tokens=max_material_tokens,
-        ):
+    count = len(combined)
+    total_tokens = sum(entry[2] for entry in combined)
+    left_tokens = 0
+    best_split = None
+    best_imbalance = count
+    for split in range(1, count):
+        left_tokens += combined[split - 1][2]
+        right_count = count - split
+        if (max(split, right_count) > max_records
+                or (split > 1 and left_tokens > max_material_tokens)
+                or (right_count > 1 and total_tokens - left_tokens > max_material_tokens)):
             continue
-        smallest = min(len(left), len(right))
-        choices.append(
-            (
-                0 if smallest >= min_records else 1,
-                abs(len(left) - len(right)),
-                -smallest,
-                split,
-            )
-        )
-    if choices:
-        split = min(choices)[-1]
-        batches[-2:] = [combined[:split], combined[split:]]
+        # An eligible split closer to half always has a larger smaller batch.
+        imbalance = abs(split - right_count)
+        if imbalance < best_imbalance:
+            best_split, best_imbalance = split, imbalance
+    if best_split is not None:
+        batches[-2:] = [combined[:best_split], combined[best_split:]]
 
 
 def _atomic_jsonl(path: Path, rows: Iterable[dict[str, Any]]) -> None:
