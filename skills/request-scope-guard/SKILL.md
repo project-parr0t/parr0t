@@ -48,7 +48,7 @@ Use the user's language for the question. A suitable pattern is: "요청하신 �
 - Implement only behavior required by the acceptance criteria or directly necessary for it to function.
 - Prefer existing first-party and already-declared project tools. New or unapproved third-party code, dependencies, tools, services, packages, plugins, repositories, binaries, or configuration providers require the exact consent workflow in `skills/third-party-consent/SKILL.md`. Reuse of exact bytes within complete, current repository validation and approved scope needs no duplicate consent; local execution still must remain within the authorized task and data boundary.
 - Fix an adjacent issue only when it directly blocks the requested outcome. Otherwise report it separately without changing it.
-- Run proportionate checks needed to verify requested work, but do not add unrelated tests, refactors, formatting sweeps, or generated artifacts.
+- Do not over-verify, over-test, or overreact. Reuse valid evidence and run only the smallest existing check or mandatory artifact validation that establishes the requested result. Do not add speculative tests. When asked to remove unnecessary tests, remove duplicated coverage or assertions on incidental implementation details; keep unique behavior and safety coverage.
 - Do not commit, push, publish, deploy, send, or merge unless explicitly requested.
 
 ## Handoff
