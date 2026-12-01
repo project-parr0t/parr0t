@@ -60,7 +60,6 @@ from .data_plane_task import (
     DATA_PLANE_RECEIPT_SCHEMA,
     ENGINE_MEDIA_BINDINGS_PURPOSE,
     IMAGE_COHORT_REVIEW_PURPOSE,
-    IMAGE_COHORT_REVISION_PURPOSE,
     _load_bound_data_plane_relay,
     claim_context_chunk,
     commit_context_fragment,
