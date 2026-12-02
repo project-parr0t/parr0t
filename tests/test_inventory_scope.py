@@ -127,6 +127,9 @@ class InventoryScopeCorrectionTests(unittest.TestCase):
         state = save_inventory_attestation(self.root, self.primary_path, self.independent_path)
         self.assertFalse(state["static_complete"])
         self.assertIn("INVENTORY_SCOPE_CORRECTION_MISMATCH", state["issue_codes"])
+        self.assertEqual(_public_inventory_gate(state)["scope_disagreement"], {
+            "primary_proposal": False, "independent_proposal": True, "retired_counts": [1],
+        })
         with self.assertRaises(ConfigurationError):
             require_inventory_attestation(self.root, self.primary_path)
 
@@ -181,6 +184,24 @@ class InventoryScopeCorrectionTests(unittest.TestCase):
         self._write()
         with self.assertRaises(ConfigurationError):
             require_inventory_attestation(self.root, self.primary_path)
+
+    def test_sdk_revisions_do_not_change_the_canonical_method_or_its_historical_rows(self) -> None:
+        self._correct()
+        for document in (self.primary, self.independent):
+            document["implementation_fingerprint"] += "-fixed"
+            for record in document["coverage"]["scope_correction"]["records"]:
+                for proof in record["evidence"]:
+                    proof["implementation_fingerprint"] += "-fixed"
+        self._write()
+        state = save_inventory_attestation(self.root, self.primary_path, self.independent_path)
+        self.assertTrue(state["static_complete"])
+        self.assertEqual(state["scope_correction"]["canonical_implementation"], "synthetic-structural-v1")
+        # This check must work in a stand-alone pair verification, not merely
+        # as a side effect of checking the workspace's persisted ID ledger.
+        self.primary["segments"] = self.primary["segments"][1:]
+        self._write()
+        with self.assertRaisesRegex(ConfigurationError, "LINEAGE_CONFLICT"):
+            verify_inventory_pair(self.primary_path, self.independent_path)
 
     def test_basis_must_be_the_bound_canonical_history_not_a_replacement_snapshot(self) -> None:
         forged = deepcopy(self.primary)

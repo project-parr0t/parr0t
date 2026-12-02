@@ -73,6 +73,22 @@ def _checkpoint() -> dict[str, object]:
 
 
 class ReleaseCheckpointTests(unittest.TestCase):
+    def test_required_reviewed_candidates_detect_missing_stale_and_unreviewed_shipped_rows(self) -> None:
+        from game_l10n.release_checkpoint import _required_reviewed_counts
+
+        required = [TranslationResult(key, "SOURCE", "CURRENT", status="reviewed")
+                    for key in ("matched", "missing", "stale", "unreviewed")]
+        entries = [{"id": key, "source_sha256": _digest("SOURCE"),
+                    "target_sha256": _digest("OLDER" if key == "stale" else "CURRENT"),
+                    "status": "unreviewed" if key == "unreviewed" else "reviewed"}
+                   for key in ("matched", "stale", "unreviewed")]
+        self.assertEqual(_required_reviewed_counts(entries, required), {
+            "required_reviewed": 4, "required_applied": 1, "required_missing": 1,
+            "required_different": 1, "required_unreviewed": 1,
+        })
+        entries[0]["source_sha256"] = _digest("ANOTHER SOURCE")
+        self.assertEqual(_required_reviewed_counts(entries, required)["required_different"], 2)
+
     def test_valid_checkpoint_is_canonicalized(self) -> None:
         payload = _checkpoint()
         with tempfile.TemporaryDirectory() as directory:
@@ -236,6 +252,34 @@ class ReleaseCheckpointTests(unittest.TestCase):
             arguments["release_id"] = "r1"
             with self.assertRaises(ReleaseCheckpointError):
                 generate_local_release_integrity(root, inventory, [row], verified_subset=True, **arguments)
+
+    def test_partial_checkpoint_retains_locked_scoped_qwen_ok_without_inventing_an_attempt(self) -> None:
+        from game_l10n.native_review import _lock_review_approvals
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            inventory, row, arguments = self._generation_fixture(root)
+            provider, model = "native-review-fallback", "fixture/qwen"
+            row.status, row.review_outcome, row.acceptance_authority = "reviewed", "approved", "reviewer"
+            row.reviewer = provider
+            row.metadata.update(review_tier="strong", packaged_draft_review={
+                "provider": provider, "model": model, "archive_sha256": "1" * 64, "max_calls": 40,
+            })
+            row.attempts = [AttemptRecord("review", provider, "advisory_ok", model=model, candidate_generation=1)]
+            arguments.update(release_id="partial-r1", review_required=True)
+            with self.assertRaises(ReleaseCheckpointError):
+                generate_local_release_integrity(root, inventory, [row], verified_subset=True, **arguments)
+            _lock_review_approvals(root, [row])
+            checkpoint, proof = generate_local_release_integrity(
+                root, inventory, [row], verified_subset=True, **arguments,
+            )
+            self.assertEqual(checkpoint["entries"][0]["status"], "reviewed")
+            self.assertEqual([a["status"] for a in proof[row.segment_id]["review_verdicts"]], ["advisory_ok"])
+            self.assertEqual(proof[row.segment_id]["scoped_review_authority"], "user_requested_packaged_draft_review")
+            row.attempts[0].model = "fixture/other"
+            with self.assertRaises(ReleaseCheckpointError):
+                generate_local_release_integrity(root, inventory, [row], verified_subset=True, **arguments)
+
 
     def test_generator_rejects_source_placeholder_status_order_language_and_consent_drift(self) -> None:
         for mutation in ("source", "placeholder", "review", "accepted", "order", "language", "license", "integrity"):

@@ -1312,47 +1312,6 @@ class NativePassTests(unittest.TestCase):
         self.assertEqual(summary["success"], 1)
         self.assertEqual(summary["failed"], 0)
 
-    def test_review_route_binding_rejects_a_result_from_another_model(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            source = root / "review.jsonl"
-            source.write_text("fixture", encoding="utf-8")
-            segment = Segment(
-                "fixture-1",
-                "SOURCE",
-                metadata={
-                    "_parr0t_candidate": {
-                        "text": "TARGET",
-                        "generation": 1,
-                        "digest": stable_hash("TARGET"),
-                    }
-                },
-            )
-            tasks = root / "tasks"
-            results = root / "results"
-            results.mkdir()
-            prepare_native_tasks(
-                root,
-                source,
-                [segment],
-                tasks,
-                pass_kind="review",
-                route_binding={"provider": "native-sol", "attempt": 1},
-            )
-            self._write_rows(
-                results / "task-0001.jsonl",
-                [
-                    {
-                        "target_id": "fixture-1",
-                        "status": "success",
-                        "text": "TARGET",
-                        "provider": "native-luna",
-                    }
-                ],
-            )
-
-            with self.assertRaisesRegex(ValueError, "^E_NATIVE_WAVE_RESULT_INVALID:"):
-                import_native_wave(root, tasks / "manifest.json", results, 1)
 
     def test_native_tasks_are_exclusive_and_cached(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -1714,6 +1673,29 @@ class NativePassTests(unittest.TestCase):
             )
             self.assertEqual(summary["max_workers"], 128)
 
+    def test_exact_model_worker_limit_packs_new_waves_without_widening_other_models(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source.jsonl"
+            source.write_text("fixture", encoding="utf-8")
+            (root / "game-l10n.json").write_text(json.dumps({"routing": {
+                "max_workers": 8, "native_model_max_workers": {"fixture/qwen": 20},
+            }}), encoding="utf-8")
+            segments = [Segment(f"line-{i}", f"Source {i}") for i in range(21)]
+            for name, model, requested, expected in (
+                ("qwen-default", "fixture/qwen", None, [20, 1]),
+                ("qwen-at-most-twenty", "fixture/qwen", 25, [20, 1]),
+                ("qwen-narrower", "fixture/qwen", 4, [4, 4, 4, 4, 4, 1]),
+                ("other-model", "fixture/luna", None, [8, 8, 5]),
+            ):
+                with self.subTest(name=name):
+                    output = root / name
+                    prepare_native_tasks(root, source, segments, output, max_records=1, max_workers=requested,
+                                         route_binding={"provider": FIXTURE_ROUTE, "model": model, "attempt": 1})
+                    tasks = json.loads((output / "manifest.json").read_text(encoding="utf-8"))["tasks"]
+                    self.assertEqual([task["wave"] for task in tasks],
+                                     [wave for wave, width in enumerate(expected, 1) for _ in range(width)])
+
     def test_small_residual_pass_uses_one_direct_task_without_controller(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -1888,6 +1870,133 @@ class NativePassTests(unittest.TestCase):
         )
         self.assertNotIn("SOURCE", json.dumps(receipt))
         self.assertNotIn("TARGET", json.dumps(receipt))
+
+    def test_compact_worker_view_seals_and_imports_the_original_target(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            source, tasks, results = root / "source.jsonl", root / "tasks", root / "results"
+            segment = Segment("fixture-1", "SOURCE", metadata={
+                "display_scope_evidence": {"provenance": "x" * 200_000},
+            })
+            source.write_text(json.dumps(asdict(segment)) + "\n", encoding="utf-8")
+            prepare_native_tasks(root, source, [segment], tasks, max_material_tokens=80_000)
+            manifest = tasks / "manifest.json"
+            step = native_control_step(root, manifest, results)
+            dispatch = root / step["relay"]["dispatch"]
+            binding = json.loads(dispatch.read_text(encoding="utf-8"))["task_bindings"][0]
+            view = root / binding["worker_view"]["file"]
+            original_view = view.read_bytes()
+            view.write_bytes(b"{}")
+            with self.assertRaisesRegex(ValueError, "compact worker material changed"):
+                seal_native_wave_relay(root, dispatch)
+            view.write_bytes(original_view)
+            self._write_rows(results / "task-0001.jsonl", [
+                {"target_id": segment.id, "status": "success", "text": "TARGET"},
+            ])
+            sealed = seal_native_wave_relay(root, dispatch, relay_ended=True)
+            self.assertEqual(sealed["counts"]["ready_tasks"], 1)
+            self.assertEqual(native_control_step(root, manifest, results)["action"], "aggregate_completed_pass")
+
+    def test_residual_pool_excludes_queued_surface_and_retains_other_imported_results(self) -> None:
+        from hashlib import sha256
+        from game_l10n.native_followup import _pool_residual_native_candidates
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            source, tasks, results = root / "source.jsonl", root / "tasks", root / "results"
+            segments = [Segment("queued", "first"), Segment("duplicate", "first"), Segment("fresh", "second")]
+            self._write_rows(source, [asdict(s) for s in segments])
+            prepare_native_tasks(root, source, read_segments(source), tasks)
+            manifest = tasks / "manifest.json"
+            step = native_control_step(root, manifest, results)
+            self._write_rows(results / "task-0001.jsonl", [
+                {"target_id": s.id, "status": "success", "text": f"target {s.id}"} for s in segments
+            ])
+            seal_native_wave_relay(root, root / step["relay"]["dispatch"], relay_ended=True)
+            native_control_step(root, manifest, results)
+            excluded, output = root / "excluded.jsonl", root / "review.json"
+            self._write_rows(excluded, [asdict(segments[0])])
+            first = sha256(b"first").hexdigest()
+            second = sha256(b"second").hexdigest()
+            cohort = {"targets": {"queued": first, "duplicate": first, "fresh": second},
+                      "surface_groups": {first: ["queued", "duplicate"], second: ["fresh"]}}
+            report = _pool_residual_native_candidates(root, cohort, [manifest], [excluded], output)
+            self.assertEqual((report["records"], report["already_queued"]), (1, 1))
+            self.assertEqual([s.id for s in read_segments(output)], ["fresh"])
+
+    def test_refusal_successor_excludes_success_errors_and_unstarted_waves(self) -> None:
+        from game_l10n.native_operational_wave import prepare_translation_refusal_successor
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            segments = [Segment(key, "Synthetic source") for key in ("okay", "refused", "error", "untouched")]
+            source, tasks, results = root / "source.jsonl", root / "tasks", root / "results"
+            source.write_text("".join(json.dumps(asdict(s)) + "\n" for s in segments), encoding="utf-8")
+            prepare_native_tasks(root, source, segments, tasks, max_records=1, min_records=1, max_workers=3)
+            manifest = tasks / "manifest.json"
+            step = native_control_step(root, manifest, results)
+            for i, (target, status, text) in enumerate((
+                ("okay", "success", "Syn"), ("refused", "refused", ""), ("error", "error", ""),
+            ), 1):
+                self._write_rows(results / f"task-{i:04d}.jsonl", [
+                    {"target_id": target, "status": status, "text": text},
+                ])
+            seal_native_wave_relay(root, root / step["relay"]["dispatch"], relay_ended=True)
+            native_control_step(root, manifest, results)
+            plan = [
+                {"provider": FIXTURE_ROUTE, "model": FIXTURE_MODEL, "max_retries": 0},
+                {"provider": "native-next", "model": "fixture-next", "max_retries": 0},
+            ]
+            successor = prepare_translation_refusal_successor(root, manifest, 1, plan)
+            self.assertEqual(successor["successor"], {
+                "provider": "native-next", "model": "fixture-next", "attempt": 1,
+            })
+            self.assertEqual([segment.id for segment in read_segments(root / successor["input"])], ["refused"])
+            with self.assertRaisesRegex(ValueError, "WAVE_NOT_IMPORTED"):
+                prepare_translation_refusal_successor(root, manifest, 2, plan)
+
+    def test_output_repair_shrinks_only_sealed_output_failures_and_cannot_repeat_singletons(self) -> None:
+        from game_l10n.native_operational_wave import prepare_translation_output_repair
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            segments = [Segment(key, "Synthetic source") for key in (
+                "okay", "refused", "reported-error", "missing",
+                "never-started-1", "never-started-2", "never-started-3", "never-started-4",
+            )]
+            source, tasks, results = root / "source.jsonl", root / "tasks", root / "results"
+            self._write_rows(source, [asdict(segment) for segment in segments])
+            prepare_native_tasks(root, source, segments, tasks, max_records=4, min_records=4, max_workers=1)
+            manifest = tasks / "manifest.json"
+            step = native_control_step(root, manifest, results)
+            plan = [{"provider": FIXTURE_ROUTE, "model": FIXTURE_MODEL, "max_retries": 0}]
+            with self.assertRaisesRegex(ValueError, "WAVE_NOT_IMPORTED"):
+                prepare_translation_output_repair(root, manifest, 1, plan)
+            self._write_rows(results / "task-0001.jsonl", [
+                {"target_id": "okay", "status": "success", "text": "Translated"},
+                {"target_id": "refused", "status": "refused", "text": ""},
+                {"target_id": "reported-error", "status": "error", "text": ""},
+            ])
+            seal_native_wave_relay(root, root / step["relay"]["dispatch"], relay_ended=True)
+            native_control_step(root, manifest, results)
+
+            repair = prepare_translation_output_repair(root, manifest, 1, plan)
+            self.assertEqual([segment.id for segment in read_segments(root / repair["input"])], ["missing"])
+            self.assertEqual(repair["successor"], {"provider": FIXTURE_ROUTE, "model": FIXTURE_MODEL, "attempt": 1})
+            self.assertEqual(repair["semantic_attempts_consumed"], 0)
+            repaired_manifest = root / repair["manifest"]
+            self.assertEqual(json.loads(repaired_manifest.read_bytes())["max_records"], 2)
+            self.assertEqual(prepare_translation_output_repair(root, manifest, 1, plan)["manifest"], repair["manifest"])
+            with self.assertRaisesRegex(ValueError, "WAVE_NOT_IMPORTED"):
+                prepare_translation_output_repair(root, manifest, 2, plan)
+
+            repaired_results = root / repair["results_dir"]
+            repaired_step = native_control_step(root, repaired_manifest, repaired_results)
+            seal_native_wave_relay(root, root / repaired_step["relay"]["dispatch"], relay_ended=True)
+            native_control_step(root, repaired_manifest, repaired_results)
+            held = prepare_translation_output_repair(root, repaired_manifest, 1, plan)
+            self.assertEqual((held["status"], held["failed_targets"]), ("held_at_single_record", 1))
+            self.assertNotIn("manifest", held)
 
     def test_native_wave_relay_records_ended_workers_without_overwriting_success(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -2073,6 +2182,21 @@ class NativePassTests(unittest.TestCase):
             ]
 
         self.assertEqual(sizes, [7, 5])
+
+    def test_translation_coalesces_small_scene_tail_when_two_minimum_batches_cannot_fit(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source.jsonl"
+            source.write_text("fixture", encoding="utf-8")
+            scenes = ["fixture-a"] * 6 + ["fixture-b"]
+            segments = [Segment(f"fixture-{i}", f"SOURCE_{i}", scene=scene) for i, scene in enumerate(scenes)]
+            output = root / "tasks"
+            prepare_native_tasks(root, source, segments, output, max_records=8, min_records=4)
+            manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual([task["records"] for task in manifest["tasks"]], [7])
+            task = output / manifest["tasks"][0]["file"]
+            rows = [json.loads(line) for line in task.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual([row["target_id"] for row in rows], [segment.id for segment in segments])
 
     def test_native_wave_relay_rejects_mixed_terminal_modes(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

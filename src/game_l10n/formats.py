@@ -22,6 +22,7 @@ def load_dataclass_list(path: Path, cls: type) -> list[Any]:
 def read_segments(path: Path) -> list[Segment]:
     suffix = path.suffix.lower()
     corrected_scope = False
+    preserve_adjacency = False
     if suffix == ".jsonl":
         def rows() -> Iterable[dict[str, object]]:
             with path.open("r", encoding="utf-8-sig") as handle:
@@ -35,6 +36,13 @@ def read_segments(path: Path) -> list[Segment]:
     elif suffix == ".json":
         payload = json.loads(path.read_text(encoding="utf-8-sig"))
         raw_rows = payload["segments"] if isinstance(payload, dict) else payload
+        preserve_adjacency = (
+            isinstance(payload, dict)
+            and payload.get("schema") in {
+                "parr0t.context-qualified-workset.v1", "parr0t.native-review-queue.v1",
+            }
+            and payload.get("adjacency") == "bound"
+        )
         if isinstance(payload, dict) and payload.get("schema") == "parr0t.source-inventory.v1":
             raw_rows, correction = inventory_scope(payload, path)
             corrected_scope = correction is not None
@@ -77,6 +85,8 @@ def read_segments(path: Path) -> list[Segment]:
                 metadata=metadata,
             )
         )
+    if preserve_adjacency:
+        return segments
     for index, segment in enumerate(segments):
         previous = segment.previous
         following = segment.next

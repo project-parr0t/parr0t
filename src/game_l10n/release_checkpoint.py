@@ -19,6 +19,25 @@ _LOCAL_STATUS = _STATUS | {"unreviewed"}
 _FALLBACK_MODES = {"fallback_locale", "placeholder", "source_text", "none"}
 
 
+def _required_reviewed_counts(entries: Iterable[dict[str, Any]], required: Iterable[Any]) -> dict[str, int]:
+    """Compare validated required approvals to validated ZIP checkpoint entries."""
+    shipped = {entry["id"]: entry for entry in entries}
+    counts = dict.fromkeys(("required_reviewed", "required_applied", "required_missing",
+                            "required_different", "required_unreviewed"), 0)
+    for row in required:
+        counts["required_reviewed"] += 1
+        entry = shipped.get(row.segment_id)
+        if entry is None:
+            reason = "required_missing"
+        elif (entry["source_sha256"] != hashlib.sha256(row.source.encode("utf-8")).hexdigest()
+              or entry["target_sha256"] != hashlib.sha256(row.text.encode("utf-8")).hexdigest()):
+            reason = "required_different"
+        else:
+            reason = "required_applied" if entry["status"] == "reviewed" else "required_unreviewed"
+        counts[reason] += 1
+    return counts
+
+
 class ReleaseCheckpointError(GameL10nError):
     pass
 
@@ -356,6 +375,7 @@ def generate_local_release_integrity(
     patch_id: str, release_id: str, owner: str, license_name: str,
     source_language: str, target_language: str,
     review_required: bool = True, allow_incomplete_artifact: bool = False,
+    user_accepted_delivery: bool = False,
     verified_subset: bool = False,
     glossary: Iterable[Any] = (), extra_patterns: list[str] | None = None,
     max_length_ratio: float = 4.0,
@@ -411,10 +431,21 @@ def generate_local_release_integrity(
             raise ReleaseCheckpointError("local candidate digest does not match released text")
         if row.status == "accepted_unreviewed" and row.acceptance_authority != "user_policy":
             raise ReleaseCheckpointError("accepted-unreviewed result requires real user-policy authority")
+    scoped_verdicts = {}
+    if verified_subset:
+        from .native_review import _approved_package_row, _packaged_draft_review_ok
+
+        for row in rows:
+            verdict = _packaged_draft_review_ok(row) if row.status == "reviewed" else None
+            if (verdict and verdict.status == "advisory_ok" and row.reviewer == verdict.provider
+                    and row.review_outcome == "approved" and _approved_package_row(work_dir, row, {})):
+                scoped_verdicts[row.segment_id] = verdict
     completion = completion_attestation(
         segments, rows, inventory_segments=segments, inventory=inventory, runtime={},
         review_required=review_required, target_language=target_language, language_binding=binding,
         allow_incomplete_artifact=allow_incomplete_artifact,
+        user_accepted_delivery=user_accepted_delivery,
+        scoped_reviewed=scoped_verdicts.keys(),
     )
     if (
         completion["semantic_review"]["reviewed_count"] != sum(row.status == "reviewed" for row in rows)
@@ -453,9 +484,12 @@ def generate_local_release_integrity(
             "review_verdicts": [{
                 "stage": attempt.stage, "provider": attempt.provider, "model": attempt.model,
                 "status": attempt.status, "candidate_generation": attempt.candidate_generation,
-            } for attempt in row.attempts if attempt.status == "approved"],
+            } for attempt in row.attempts
+                if attempt.status == "approved" or attempt is scoped_verdicts.get(row.segment_id)],
             "validation_issues": [],
         }
+        if row.segment_id in scoped_verdicts:
+            proof["scoped_review_authority"] = "user_requested_packaged_draft_review"
         evidence[segment.id] = proof
         entries.append({
             "id": segment.id, "source_sha256": source_digest, "target": row.text,

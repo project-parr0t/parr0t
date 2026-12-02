@@ -34,6 +34,18 @@ A glossary entry may list `targets`: additional accepted renderings such as hono
 Speaker voice is an identity contract, not a global formality setting. Review compares baseline personality, cadence, address forms, and register against authoritative original-language evidence. It accepts a register shift only when relationship, hierarchy, scene-state, or progression evidence supports it. Source-absent explanatory parentheses are rejected when the segment opts into the authority policy, except when an applicable glossary target requires them.
 
 `collect-native-review` also writes a private `review-metrics.json` with verdict and issue-code counts for the pass. Those counts are observational only and are never a stop, scope-reduction, or pass criterion.
+`collect-native-rewrite` exposes fixed `rejection_counts` for deterministic integrity failures, unchanged packaged candidates, interrupted/unstarted workers, and other fallback-required results. These text-free counts diagnose repeated no-progress work without exposing candidate text or provider issue prose; they do not grant approval, consume another model call, or change route limits.
+`integrity_issue_counts` further aggregates only Core-defined validator codes, never provider prose or rejected candidate text, to distinguish persistent hard failures without repeating the same semantic request.
+An unchanged packaged rewrite that passes deterministic integrity checks returns through the existing `confirmation-input.jsonl` for a fresh configured judgment, not another identical rewrite. The candidate generation, earlier findings, and cumulative calls remain intact; the unchanged result itself never grants approval. Failed integrity checks remain correction work.
+Rejected correction findings are merged into the next compact rewrite instructions using the existing deterministic issue vocabulary, retaining earlier semantic findings. Private attempt history alone is not sufficient feedback because compact dialogue tasks omit it.
+Compact dialogue tasks retain target-language risk and the latest failed correction's issue codes, without replaying full attempt history. Those correction failures are distinguished from findings about the current candidate and are dropped once a newer judgment supersedes them.
+`reviewed-text-package-status --required-reviewed-results <locked-results.json>` compares those exact approvals with source and target hashes and review status in the sealed current-snapshot ZIP. Missing, different, or unreviewed shipped candidates produce categorical counts and an error status; aggregate review totals alone do not prove that the requested corrections shipped.
+
+Locked approvals retain the same delivery eligibility when safe current drafts are included. Drafts still require source-bound positive display evidence, exact controls, target-language and integrity checks. SDKs declare exact-context reuse through `delivery_context` (`role` and `mode: adjacent|role_only`), with `null` for inapplicable targets, and declare tone-review applicability through an explicit `dialogue_review` boolean. Core treats SDK roles and storage locations as opaque; equal source wording alone never authorizes reuse. Missing legacy context policy reports an SDK-policy repair count without removing locked approvals; missing tone applicability requires SDK evidence repair before preparing new tone work.
+
+An authorized tone-review model replan versions only pending scope. Successor queue receipts retain the original packaged-group ancestry, archive and generation; accepted successor approvals bind that exact lineage. Original inputs, prior model attempts, successful candidates and approval receipts remain immutable.
+
+Historical successor approvals are recovered only from exact admitted queues, immutable task manifests and terminal imported verdict evidence. Available manifest locators are followed automatically and checked against their recorded hashes. If an older checkpoint omitted those locators, repeat `--lineage-manifest <manifest.json>` on `prepare-packaged-draft-review --dialogue-tone --tone-cohort ... --accepted ...` to supply the missing exact references. Incomplete or ambiguous evidence requests targeted checkpoint repair without changing locked originals or replaying semantic work.
 
 Only an independently `reviewed` result may enter `approved_same_speaker_style_anchors`. A merely translated candidate or `accepted_unreviewed` result remains usable as its own candidate but is never relabeled as an approved voice example for later targets.
 
@@ -41,7 +53,17 @@ For native App review, compact output alone is not enough: each bounded review t
 
 Native review uses `prepare-native-pass --pass-kind review --review-tier triage|strong` with core-bound routes and task manifests. Packing values are configurable safe defaults, not universal hard ceilings; honor positive explicit bounds and host/model capacity. Each worker returns ordered categorical verdicts for its bound task in one semantic call.
 
+For OMP collaboration, `execution.native_review_worker_view_token_caps` optionally maps exact native model IDs to positive input-material ceilings. Use the model's measured context limit minus space for instructions and verdicts. Core measures the compact worker view and automatically reduces new review batches in source order while honoring the record and raw-material caps. It reports `E_NATIVE_INPUT_CAPACITY_EXCEEDED` only when a single target cannot fit the bound capacity. Already prepared manifests, review routes, and attempt counts are not changed.
+
 For a completed native judgment, worker JSONL uses a `success` row with only the compact verdict (`OK` or `REWRITE` with issue codes) in its `text` field. The semantic judge does not emit a translation; rewrite passes put the corrected candidate in `text` instead.
+
+Native judges assess the current candidate, not the historical finding alone.
+Grounded equivalent wording is not a terminology defect. The rewriter uses the
+latest issue codes to focus on the affected text: rederive a meaning correction
+from the original, and resolve a terminology correction against the exact
+referent and applicable bound authority. Prior drafts and unused alternatives
+do not replace source evidence. Deterministic checks and independent
+confirmation still gate every correction.
 
 Core imports valid results independently, locks successes, and retains missing or failed targets for continuation. Failed-subset manifests preserve provider/attempt bindings and cumulative usage. Review splitting follows the manifest's serialized depth and configurable optimization policy; do not impose hidden depth or amplification clamps. Repair-needed or not-yet-attempted targets are not semantic exhaustion.
 
@@ -52,6 +74,10 @@ Every current candidate requires current-generation review evidence: triage for 
 With a configured triager, Core requires collector-issued queue evidence for strong review, targeted rewrites, and confirmation. That evidence binds the exact candidate generation and digest and traces it back to the triage decision; a queue name or hand-supplied escalation label is not evidence. The preparation response exposes aggregate queue routes and selection reasons, not candidate content. Fallback selection remains ordered and failed-only, and a previously approved candidate does not get a new review dispatch.
 
 `routing.review_max_rounds` and route/tier call limits are configured policy with safe defaults. User-selected limits replace model-name caps; preserve explicit existing values, including a configured Sol limit, and do not add a Sol-specific ceiling. Operational/native admission errors do not prove a provider attempt; dispatch counts are not measured usage.
+`review-policy --native-model-call-limit EXACT_MODEL=COUNT --user-requested`
+sets a shared per-target ceiling for weak/strong judging and rewrite attempts
+across native routes bound to that exact model. It preserves attempt histories,
+operational exclusions and unrelated model limits.
 
 Use `review-policy --review-max-rounds <N> --user-requested` to record an explicit round limit without changing any per-model call ceiling. The limit includes the original candidate, so `N` allows up to `N - 1` successful rewrites of unresolved candidates. Each corrected candidate still requires current-generation review within the remaining call limits.
 When a native rewrite addresses a target-language finding, Core checks visible prose again before queuing confirmation. Protected placeholders, markup and control codes do not count as prose and still undergo exact integrity checks. If an earlier rewrite was recorded as successful but left the same candidate generation, a later judgment with a language finding allows one targeted correction on that route. A correction that still fails the language check stays pending without spending a judge call.
@@ -59,18 +85,62 @@ When a native rewrite addresses a target-language finding, Core checks visible p
 Legacy manifests retain their original serialized contract and successes; continue pending targets under the current contract without resetting history or overwriting results.
 
 If the approved join is incomplete after native passes end, use `resume-native-review-queues` with the verified primary inventory, the joined approvals and the exact earlier collector `--queue` artifacts. Core excludes approved targets and emits only unambiguous latest snapshots with their recorded candidate generations and attempt histories. Missing and conflicting histories remain held; the command does not start a review or change eligibility on any route.
+For Korean, rendered Japanese kana mixed with Hangul is a language finding
+even after a historical approval. `collect-reviewed-candidates
+--scan-collected-batches --reopen-japanese-mixed --user-requested` emits an
+independent exact strong-review queue and a clean approved snapshot. The old
+approval stays on disk as evidence; its candidate is excluded from new
+delivery and the signed re-review keeps its original calls and generation.
 
-When a route chain is configured, ready snapshots share a continuation queue only if they have the same operation, next provider and exact model. Core keeps inventory order and splits a queue if joining rows would change their bound adjacent context. Awaiting snapshots stay separate; exhausted routes and routes needing binding or permission repair are not ready to dispatch. Keep using the original collector artifacts as recovery evidence.
+When a route chain is configured, ready snapshots share a continuation queue only if they have the same operation, next provider and exact model. Core keeps inventory order and uses a bound-adjacency JSON queue when joining rows with a real blank neighbor, so the reader cannot infer new context at the seam. Awaiting snapshots stay separate; exhausted routes and routes needing binding or permission repair are not ready to dispatch. Keep using the original collector artifacts as recovery evidence.
+
+For terminal translation passes whose weak review has not started, `pool-native-triage-candidates` pools distinct sealed successes in primary inventory order. It excludes locked approvals, preserves the exact candidate and context, and rejects competing candidates for the same target instead of silently choosing one.
+For a sealed residual ZIP audit, `pool-residual-native-candidates` can also
+reuse already imported successes from unfinished manifests. It binds exact
+source values and excludes earlier review batches without dispatching other
+occurrences or copying approvals to them.
 
 An API route blocked by authentication before a request starts remains pending. It does not consume a call, enter the follow-up cache, or replace a prior recorded result.
 
 After explicit user consent for one further fallback check on an exhausted cohort, prepare its Core-selected pending input with `prepare-native-pass --pass-kind strong_review --user-requested-additional-fallback-review` instead of `--output`. This binds one call per target to the ordered candidate snapshot and existing exact fallback route. The canonical manifest cannot be reissued with changed candidates, model, or output; automatic review splitting and global limit changes are not permitted.
+The one-shot confirmation also applies when a Core-issued confirmation queue
+has reached the exact fallback model's explicit aggregate limit across judging
+and rewriting, even if the judge-only route would have calls remaining.
+Capped confirmations cannot be sent as an ordinary pass.
+For an explicitly approved extra correction, the equivalent
+`--pass-kind rewrite --user-requested-additional-fallback-rewrite` binds one
+call to the configured exact rewrite model and the exhausted candidate
+snapshot. A flagged, changed candidate at the rewrite-round limit is also
+eligible when the same bound rewrite route produced it and the exact model
+still has capacity under its explicit call limits. This does not change global
+limits or approve the candidate. The new candidate still requires confirmation.
 `collect-native-rewrite --awaiting-input <previous-output>/awaiting-input.jsonl` advances only the missing targets from an earlier collection. Supply the same full `--input` and manifest to validate provenance, and write to a new output directory so prior confirmation inputs and decisions remain unchanged.
 
 After an explicit targeted retranslation decision, `collect-native-rewrite --user-requested-language-integrity-recovery` accepts the completed translation manifest only for its exact sealed language-integrity retry queue. It preserves prior review attempts, checks both language and structural integrity, and sends only valid replacements to strong confirmation. It neither grants a model role nor accepts candidates for delivery.
 
+For mixed retry queues, `resume-native-review-queues
+--user-requested-language-retranslation` isolates the exhausted, unlocked
+language-risk rows with a failed rewrite at the current generation and
+available capacity on the exact configured native translation fallback.
+Other failures remain in their own queues. Use only the returned queue and
+route for preparation; the existing retranslation collector still checks
+the replacement and requires independent confirmation.
+
+An explicit request to try an additional, already-bound native repair model can
+use `resume-native-review-queues --user-requested-repair-provider <route>`.
+Core seals a single corrective attempt only for unlocked, exhausted language-risk
+rewrite retries, preserving all prior calls and model ceilings. The grant cannot
+be reset by coalescing again. It does not change global roles, dialogue-tone
+policy, or the original confirmation reviewer; valid corrections still require
+that review before delivery.
+
 `collect-native-translation-candidates` freezes verified successes from imported shards of an active translation pass without advancing the retry ledger. Pass the bound ordered input and manifest. Repeat `--previous` for the immutable review inputs already emitted by the same pass to exclude them from the new input and keep pending sibling waves independent.
 For already collected retries, `--retry-cohort <lineage.json>` can replace `--manifest` when `--input` is the corresponding immutable successful cohort source. Earlier exact candidate inputs from its constituent passes can be excluded with `--previous`.
+Use `--retain-completed-review` to omit source-matched targets from an
+earlier verified completion and exact candidates already locked by an
+independent approval. When rebuilding a context workset,
+`--previous-native-pass <manifest>` excludes only imported translation
+successes from that manifest; failed and unstarted targets stay eligible.
 
 Fallback routes default to three total judge attempts per target when no route-specific count is configured. `routing.review_attempt_limits` records explicit totals. Preserve explicit initial user/template model and count selections; a missing host binding or incompatible authorized transport leaves the exact request pending, not semantic failure or route exhaustion. Translation retries and triage coverage are separate policies.
 
@@ -83,7 +153,59 @@ game-l10n review-policy --workspace <workspace> --fallback-model <exact-requeste
 
 `review-policy` binds an explicitly selected model and count to a configured fallback route (or to the selected native review-fallback role) without changing provider mode or permissions. Presets supply defaults, not immutable topology. Missing host binding or incompatible transport preserves the exact request pending; advertised availability is not permission. A selection never implicitly changes API/native execution.
 
-When a user explicitly authorizes a separate strong judge for candidates authored by an exact model, `routing.review_candidate_model_routes` maps that original author model to one already-bound reviewer route. It replaces the strong-review chain only for those candidates, leaves triage and unrelated candidates unchanged, and rejects an unbound or same-model replacement. Existing per-model call accounting still applies.
+`routing.review_candidate_model_routes` maps the current candidate's exact author model (the latest bound rewrite, if any) to an already-bound strong-review route. It leaves triage and unrelated candidates unchanged. An explicit same-model mapping is allowed; its verdict is advisory rather than independent. Existing per-model call accounting still applies.
+
+For an explicitly requested same-model check after a failed native triage wave, `prepare-native-failed-triage-same-model` admits only the latest sealed, imported wave's failed candidates that the exact configured fallback model authored. The command does not change reviewer policy or retry the original wave. It prepares one check per target without failure splitting. Collection records verdicts separately in `same-model-review.json`; none can lock a candidate, satisfy independent review, or enter the approved package.
+An explicit request to confirm a correction with that same model uses
+`prepare-native-same-model-confirmation` on the signed confirmation input.
+Earlier checks and rewrites by the exact model still consume its call allowance.
+When a strong confirmation is denied before any worker starts, pass its
+exact sealed `--denied-dispatch` to that command. Only that denied wave's
+signed candidates can move to the configured fallback. No earlier
+same-model judgment is required, and the denial is not a semantic attempt.
+An explicit conditional disposition may append only the passing rows to the
+latest verified local package under user authority, not reviewer authority.
+The base must have a successful package receipt or the same verified
+archive and exact terminal worker evidence required by
+`reviewed-text-package-status` for `artifact_verified`.
+
+`prepare-packaged-draft-review --user-requested` binds only user-accepted
+entries actually shipped in the exact validated local ZIP. It retains
+earlier calls, excludes exact locked approvals, and uses the configured
+native fallback reviewer within the explicit per-target ceiling. One
+current-candidate `OK` with clean language, integrity, and engine controls
+is enough. The approval records whether the author used the same model.
+The scoped ceiling counts both judgments and rewrites by that exact model.
+A fresh finding can route a previously attempted candidate back to the
+same model for correction. An unchanged correction is not sent back for
+another judgment on the same finding.
+
+An explicit dialogue-tone re-review starts a new generation only for
+previously reviewed dialogue in the bound ZIP. Equal source, candidate,
+voice and context share one review; all physical positions remain bound.
+The scoped Sol route judges and corrects within the explicitly selected worker limits;
+it does not impose a hidden dialogue-specific concurrency ceiling.
+Only two actual failed semantic attempts permit the exact Qwen fallback;
+unstarted workers and an initial rewrite finding are not failures.
+Confirm changed dialogue before applying it to its exact-context group.
+The worker view omits historical attempts and receipt hashes but retains the
+current wording, contextual evidence, and exact findings to correct.
+
+After an explicitly authorized model-route change, collect the old dialogue
+manifest with `collect-native-review --tier strong --user-requested-model-replan`.
+All admitted workers must have terminal evidence. Collection retains exact
+historical approvals and attempts; only pending queues receive a new model
+scope for fresh manifests. Candidate generations and prior primary failure
+counts remain unchanged, so a transport migration cannot reset fallback routing.
+
+With explicit user authorization, `prepare-native-host-denied-triage-fallback`
+can review pooled, never-reviewed translation successes on the configured
+fallback after a sealed zero-start triage host denial. It records an advisory
+verdict, not an invented primary attempt or independent approval. Conditional
+delivery omits both flagged candidates and engine-control mismatches.
+After a conditional package, `stage-native-same-model-disposition --rewrite-only`
+can route the exact previously flagged subset for an expressly requested
+correction without reapplying or re-reviewing the already packaged rows.
 
 Record only tier values supplied by the user or starting template. Omitted values retain safe defaults. Positive worker counts and task sizes are bounded by actual host/model capacity and resource-safe scheduling, not arbitrary universal caps. User call limits replace model-name caps; existing selected limits remain unchanged.
 

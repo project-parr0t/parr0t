@@ -13,6 +13,7 @@ NATIVE_ROLE_ROUTES = {
     "triage": "native-triage",
     "strong-review": "native-strong-review",
     "context": "native-context",
+    "context-fallback": "native-context-fallback",
     "review-fallback": "native-review-fallback",
     "rewrite": "native-rewrite",
 }
@@ -98,6 +99,9 @@ def apply_native_role_models(config: dict[str, Any], models: dict[str, str]) -> 
     updated = deepcopy(config)
     routing = updated["routing"]
     for role in models:
+        if role == "context-fallback":
+            # Only an explicit failed-cohort recovery can select this binding.
+            continue
         if role == "translation-fallback":
             key = "translators"
             routes = routing.get(key, [])

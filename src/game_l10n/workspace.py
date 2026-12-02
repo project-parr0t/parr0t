@@ -925,9 +925,11 @@ def _sdk_runtime_binding(checkout: Path) -> dict[str, Any]:
             "dirty": False,
             **_portable_runtime_content_binding(checkout),
         }
-    status = _run_git(checkout, "status", "--porcelain").strip()
+    # Tests are not shipped runtime modules; editing them cannot change the executing SDK.
+    runtime_paths = ("--", ".", ":(exclude)tests")
+    status = _run_git(checkout, "status", "--porcelain", *runtime_paths).strip()
     diff = subprocess.run(
-        ["git", "diff", "--binary", "HEAD"],
+        ["git", "diff", "--binary", "HEAD", *runtime_paths],
         cwd=checkout,
         capture_output=True,
         check=False,
@@ -935,7 +937,7 @@ def _sdk_runtime_binding(checkout: Path) -> dict[str, Any]:
     )
     if diff.returncode != 0:
         raise ConfigurationError("Unable to fingerprint the SDK runtime checkout")
-    untracked = _run_git(checkout, "ls-files", "--others", "--exclude-standard").splitlines()
+    untracked = _run_git(checkout, "ls-files", "--others", "--exclude-standard", *runtime_paths).splitlines()
     dirty = hashlib.sha256(diff.stdout)
     for relative in sorted(item for item in untracked if item):
         path = checkout / relative
