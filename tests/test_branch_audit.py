@@ -470,13 +470,13 @@ class BranchAuditTests(unittest.TestCase):
             if command[:3] == [sys.executable, "-m", "pip"]:
                 environment = kwargs["env"]
                 self.assertEqual(environment["TMP"], environment["TEMP"])
-                self.assertTrue(Path(environment["TMP"]).is_relative_to(self.state))
-                self.assertTrue(Path(environment["PIP_CACHE_DIR"]).is_relative_to(self.state))
+                self.assertTrue(Path(environment["TMP"]).is_relative_to(self.state.resolve()))
+                self.assertTrue(Path(environment["PIP_CACHE_DIR"]).is_relative_to(self.state.resolve()))
             return actual_run(command, **kwargs)
         with patch("scripts.check_branches.subprocess.run", side_effect=inspect_environment):
             paths, key = provision_requirements(self.repo, self.state, plan, sys.executable)
         self.assertEqual(len(paths), 1)
-        self.assertTrue(paths[0].is_relative_to(self.state))
+        self.assertTrue(paths[0].is_relative_to(self.state.resolve()))
         self.assertTrue((paths[0] / ".parr0t-dependencies.json").is_file())
         self.assertEqual(provision_requirements(self.repo, self.state, plan, sys.executable), (paths, key))
         (paths[0] / "unexpected-file").write_text("changed", encoding="utf-8")
@@ -491,7 +491,7 @@ class BranchAuditTests(unittest.TestCase):
         plan = plan_branches(self.repo, "main", ["sdk-fixture-1.0"])[1]
         prior_state = self.root / "prior-state"
         stable_cache = self.root / "stable-cache"
-        paths, key = provision_requirements(self.repo, prior_state, plan, sys.executable)
+        paths, _ = provision_requirements(self.repo, prior_state, plan, sys.executable)
         actual_run = subprocess.run
         pip_calls = 0
 
@@ -501,12 +501,22 @@ class BranchAuditTests(unittest.TestCase):
                 pip_calls += 1
             return actual_run(command, **kwargs)
 
-        with patch("scripts.check_branches.subprocess.run", side_effect=count_pip):
-            reused, reused_key = provision_requirements(
-                self.repo, stable_cache, plan, sys.executable, reuse_states=[prior_state],
-            )
-        self.assertEqual(reused_key, key)
-        self.assertTrue(os.path.samefile(reused[0], paths[0]))
+        used = []
+
+        def check(snapshot, python, sdk, log, test_paths=None, dependency_paths=None):
+            if sdk:
+                used.extend(dependency_paths or [])
+            return self.passed(snapshot, python, sdk, log)
+
+        with patch("scripts.check_branches.subprocess.run", side_effect=count_pip), patch(
+            "scripts.check_branches.run_checks", side_effect=check
+        ):
+            for state in (prior_state, self.state):
+                report = audit_branches(self.repo, state, main_ref="main", refs=["sdk-fixture-1.0"],
+                                        jobs=1, cache_dir=stable_cache, force=True)
+                self.assertTrue(report["branches"][1]["passed"])
+                self.assertEqual(report["branches"][1]["dependency_mode"], "isolated")
+        self.assertEqual(used, paths * 2)
         self.assertEqual(pip_calls, 0)
 
     def test_declared_requirements_cannot_fall_back_to_ambient_packages(self) -> None:
