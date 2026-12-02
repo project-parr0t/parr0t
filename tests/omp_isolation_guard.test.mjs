@@ -596,9 +596,13 @@ describe("file-backed OMP host/message isolation", () => {
     expect(result.input.tasks[0]).not.toHaveProperty("tools");
     expect(input.tasks[0].sourceSession).toBe("");
     expect((await relay.call("wait", {}))?.block).not.toBe(true);
+    expect((await relay.call("read", { path: "xd://task" }))?.block).not.toBe(true);
+    expect((await relay.call("write", { path: "xd://task", content: "{}" })).block).toBe(true);
+    expect((await relay.call("read", { path: "xd://task/extra" })).block).toBe(true);
     const worker = await f.child(2);
     expect((await worker.call("task", input)).block).toBe(true);
     expect((await worker.call("wait", {})).block).toBe(true);
+    expect((await worker.call("read", { path: "xd://task" })).block).toBe(true);
     expect((await worker.emit("before_subagent_spawn", { invocationKind: "task" })).block).toBe(true);
     expect((await relay.emit("before_subagent_spawn", { invocationKind: "task" }))?.block).not.toBe(true);
     for (const patch of [{ tools: ["shared_writer"] }, { model: ["provider/exact-model"] }, { model: "@role" }, { sourceSession: "private-history" }, { history: [] }]) {

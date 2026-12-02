@@ -55,10 +55,21 @@ game-l10n sdk-activate --workspace <workspace>
 `reuse` requires either a clean runtime at the exact inventoried Git commit or an exact content match to the registered portable snapshot. `extend` requires provable ancestry; an unchanged portable snapshot may still be reused, but modifying it cannot establish ancestry and therefore needs a Git worktree for the extension. `derive-new` binds the new workspace adapter and the exact inventoried reference Git tree as repository data; no historical checkout or older framework executes. `private-new` binds the new workspace adapter. Generated pass-through tools never count as an adapter. The activation record fingerprints the current runtime and, when applicable, the workspace tool manifest; changing, moving, or replacing either invalidates it.
 
 A separate control-plane core may activate and validate the selected SDK without running from its checkout. For `reuse`/`extend`, activation defaults to the configured `sdk_root`; an explicit `--runtime-root` overrides it. Later checks validate the recorded SDK path and its complete binding, not the control-plane core's checkout. Changed executable SDK content, commit, worktree state or workspace tools invalidate activation; an explicit mismatching validation runtime is rejected. A derive-new reference is validated from its repository's pinned Git object, independently of that repository's checked-out HEAD.
+For Git runtime bindings, uncommitted changes confined to `tests/` do not
+invalidate activation. Runtime code, contracts, dependency files, other
+untracked files, the exact commit, and workspace adapter bytes remain bound.
+Portable snapshots remain exact-content bindings.
 
 The repository choice in the private game workspace is unrelated. `disabled` prohibits initializing or publishing that game workspace; it never blocks downloading, registering, or activating an SDK. A top-level agent must not turn that choice into a terminal blocker.
 
 Extraction, context analysis, translation, packing, and SDK promotion remain blocked until both selection and activation are valid. For `reuse`/`extend`, use the selected branch's engine commands; the generic workspace `run-tool` command is reserved for a bound `derive-new` or `private-new` adapter.
+
+Engine-specific audits, media registry discovery, and font application use the
+selected SDK's command surface. Core accepts only its current activated
+operation binding and exposes sealed categorical/count metadata through
+`sdk-operation-status --workspace <workspace> --relay <relay>`. Missing operation
+capability requires SDK preparation and reactivation; historical task and
+checkpoint bytes are preserved rather than executed through an older runtime.
 
 ## Read-only locale applicability probe
 
@@ -80,6 +91,9 @@ Older sealed outcomes remain readable without changing their receipts.
 Core requests repair only for pending or inconclusive inventory evidence.
 Both fresh inventory methods bind the resulting inventory route and current
 sealed evidence fingerprint.
+
+After a user reports missing dialogue, prepare the same isolated probe with `--verify-locale-display-coverage`. It must establish whether the catalog covers the actual dialogue storage and display consumers, even if loading and reversing the existing catalog work. A source-bound counterexample disproves the locale-only route; preserve the earlier proof as historical rather than relabeling it.
+
 For a malformed result wrapper, Core may reuse an ended worker's separately
 valid, exact-task locale proof, archive the bad wrapper and receipt, and seal
 the corrected metadata without re-running the probe. An invalid proof still
@@ -127,6 +141,46 @@ use that same purpose-specific lifecycle. An ended failed or stale successful
 preparation can be prepared again as a fresh attempt with the current requirements;
 an operationally blocked native launch instead resumes its bound task after host
 repair. Neither path overwrites discovery evidence or changes SDK selection.
+
+For a failed locale inventory runner, add `--prepare-locale-adapter` to the
+preparation command after the current source probe permits locale inventory.
+The task binds the current probe and sealed inventory failure categories for a
+bounded runner repair. Previously recorded extractor requirements remain intact.
+If the current probe disproves the locale route, proceed with display extraction
+without using the previously prepared locale-only runner.
+
+For prompt OMP and a prepared locale adapter, Core binds an activated
+`tools/locale_inventory_primary_worker.py` or `tools/locale_inventory_independent_worker.py`
+and requires the `locale-inventory-bound-task` preparation capability.
+Each runner takes the absolute immutable task JSON as its sole argument,
+uses only the sealed locale catalog scope, and writes the specified inventory
+and control envelope. The preparation fixture exercises both runners through
+that interface, including an unbound resource that must not enter inventory.
+If an older adapter lacks this capability or the role runner, follow the
+returned `--prepare-locale-adapter` action; do not fall back to model-driven scanning.
+
+`prepare-data-plane-task` returns `local_worker_argv` for this binding.
+Give the fresh isolated relay only the Core relay marker and the instruction
+to invoke the Core command `run-bound-locale-inventory --workspace <workspace>
+--relay <bound-relay>` with `parr0t_process`. It dispatches no model worker.
+Core runs the exact SDK role runner locally and seals its output, returning
+metadata only. The ordinary data-plane seal cannot substitute for this execution.
+
+An explicit dialogue-scope repair can use `--prepare-display-inventory` to
+qualify two separately implemented full-display drivers. The preparation
+exercises both drivers on known dialogue and non-display fixtures, without a
+live inventory scan. With a current unavailable locale proof, Core runs the
+activated display driver for each role through the same isolated local command.
+Their evidence-bound artifact paths are distinct from the previous inventory;
+reconcile the returned pair before beginning semantic work.
+The display attestation does not run locale-only or image/media fixtures.
+It neither refreshes nor invalidates claims made by those separate proofs.
+
+After repeated unchanged display reconciliation, explicit extractor preparation
+binds the existing inventory pair and its attestation for a bounded workspace
+adapter repair. Prove the new rule with fixtures without rewriting either
+inventory. Reconciliation then applies the repaired rule to the pending cached
+dependencies using both methods' independent evidence.
 
 Source-format discovery records `extractor_requirements` in `game-l10n.json`:
 `required_capabilities` and `required_formats` are nonempty unique categorical
@@ -192,6 +246,8 @@ changed, then run inside that isolated worker:
 ```text
 game-l10n check-extractor-preparation --workspace <workspace> --relay <bound-relay-path>
 ```
+
+After the exact proof validates, the check writes the bound success envelope itself. Do not construct or overwrite it manually. The native relay still seals it only after the actual worker termination.
 
 Core marks preparation pending before attempting checks and invokes each local
 runner as the current Python `-I -B <runner> <arguments>` followed by

@@ -671,8 +671,10 @@ export default function isolationGuard(pi) {
       if (!relay) fail("relay binding is unavailable");
       relay = relayFromPrompt(`PARR0T_OMP_RELAY=${relay.path}`, workspace);
       // OMP exposes deferred extension tools through their exact xd:// device.
-      // Only this owned device is admitted; execute() still validates role/argv.
+      // Only the owned process device can be invoked through a virtual write.
       if ((event.toolName === "read" || event.toolName === "write") && event.input.path === "xd://parr0t_exec") return;
+      if (ctx.agent.depth === 1 && event.toolName === "read" && event.input.path === "xd://task"
+          && Object.keys(event.input).every(key => key === "path" || key === "i")) return;
       if (!["parr0t_exec", "task", "wait", ...LOCAL_TOOLS].includes(event.toolName)) fail("tool is forbidden for subagents");
       if (["todo", "resolve", "reject"].includes(event.toolName)) return;
       if (["lsp", "ast_edit"].includes(event.toolName)) {

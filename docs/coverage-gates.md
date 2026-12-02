@@ -94,6 +94,16 @@ Run the gate before context analysis:
 game-l10n verify-inventory --workspace <workspace> --primary <primary.json> --independent <independent.json>
 ```
 
+When the user explicitly accepts skipping unresolved display dependencies,
+rerun `verify-inventory --current-pair --accept-unresolved-display` for the
+byte-bound existing pair. Older SDKs without cross-method dependency keys may
+bind identical recognized witness counts per method, not a unique union count.
+The approval applies only to that attestation: both methods must already agree
+on all active targets in order, and unresolved display dependencies must be the
+only remaining gap. The original inventories remain incomplete. Review and
+integrity checks still apply to every included target. Deliver any resulting
+package as a separate incomplete local artifact, never as full coverage.
+
 The attestation is bound to the primary path and content fingerprint. Changing either inventory invalidates downstream context and completion claims.
 
 Startup determines missing inventories from the canonical primary/independent paths or an existing attestation, not from whether `inputs/` contains arbitrary files. A staged original request is not extraction evidence and must not skip the primary inventory dispatch.
@@ -127,6 +137,14 @@ Corrected inventories require the ordinary `coverage.display_scope` declaration 
 All core context, translation, review, retry, correction, and native-pass ingestion uses `formats.read_segments`, which validates this bound correction and returns only eligible rows in canonical relative order. Adjacency is formed from those display rows, not retired control storage. Runtime coverage uses the same active denominator. SDK application and pack implementations must consume this same eligible scope and preserve retired source/control bytes; a correction is neither a translation failure nor `source_preserved`, and it never supplies runtime evidence or bypasses review, application, or pack verification.
 
 Pair verification reuses each document's validated active scope within the command. It reads, parses, indexes, and fingerprints a shared canonical basis once per resolved path, while each inventory still checks its own expected digest and occurrence/projection bindings. The attestation records the SHA-256 of the exact verified inputs. Reconciler preparation can reuse an unchanged projection baseline after hashing each distinct input once, without reparsing. A new pair verification still reads and validates the complete inputs, and downstream admission still checks freshness.
+
+After repairing the verifier, `verify-inventory --current-pair` rechecks
+the exact previously bound files and reports gate metadata only. It does not
+rerun the extractors or approve unresolved display text. An SDK revision may
+change the implementation fingerprint for the same named canonical method,
+but it must keep the historical basis and preserve every prior ID, source,
+physical key and relative order. Both proofs still bind the current methods
+and current implementations.
 
 ### Deterministic SDK projection repair
 
@@ -170,12 +188,54 @@ that runner in prompt OMP. The helper provides its exact argv and admits one
 invocation after verifying the runner digest. The worker cannot substitute
 inline Python or write a result with another tool. Ordinary reconciliation
 is unchanged when the option is absent; the option cannot rebind a live task.
+In prompt OMP, adding `--run-deterministic-inventory-in-relay` binds a
+model-free alternative if nested dispatch did not start the runner. The
+isolated relay invokes the returned `local_worker_argv` once. The Core
+checks the activated SDK runner digest and seals after it returns. Do not
+dispatch a model worker or synthesize a success if it produced no envelope.
 
 ## Context execution gate
 
 The context state records sealed successful work; refusal, capacity, timeout, malformed output, or operational error remains non-success. Each task binds a configured native route. Worker counts and chunk sizes use safe defaults but honor explicit bounds and available host/model capacity. Completed fragments remain reusable; continue unfinished claims and available independent work without requiring a whole no-progress route cycle. Stale output cannot be resealed, and only core sealing writes successful context state after evidence validation.
 
 Context admission consumes eligible display rows, not raw discovery. The context preflight's `semantic_required` default prevents unsupported context skipping; it is not an eligibility filter. SDKs must resolve format roles before materializing targets and provide only relevant target-bound context, retaining full parse evidence privately. See the mandatory extraction and independent-discovery acceptance rules in `docs/sdk-branch-contract.md`.
+
+When every currently eligible row is independently agreed in order and
+unresolved display bindings are the only incomplete gate, `prepare-data-plane-task
+--worker-role context_analyzer --context-agreed-work-cohort` admits context for
+that exact pair. It leaves the full inventory incomplete, writes context to a
+separate work-only output, and cannot attest delivery. Advance the unresolved
+bindings independently. After the full inventory is verified, reuse only
+cohort fragments whose exact rows, context inputs and model provenance still
+match.
+
+When residual recovery stops making progress, `--display-repair-family <reason>`
+on `prepare-data-plane-task --prepare-display-inventory` restricts the repair
+to that pending family. It must appear in both inventories of the current
+verified pair, and their bound input digests must still match. A prior partial
+reconciler receipt is not required for this focused path. Other dependencies
+remain pending and cannot be excluded on this basis.
+
+`export-context-workset` admits only completed fragments from the current
+sealed context wave or exact committed claims owned by independently ended
+slots. It carries target-focused typed evidence into native translation
+and review without waiting on unrelated live slots. Exclude earlier worksets
+by exact ID and source; retain a sealed reviewed result without a new call.
+Pending fragments stay pending, and this workset never attests package scope.
+`--deterministic-ui-only` instead exports the same inventory's exact positively
+classified static UI rows from the immutable preflight, even if no semantic
+slot has ended. An unclassified button remains in semantic analysis.
+`--include-committed-active` accepts only already committed, individually
+validated claims whose active slots have matching native launch evidence. It
+does not attest that a slot or wave has ended.
+Static UI export may also select an exact prepared `--context-relay`; it validates that task's own inventory and preflight instead of requiring an unrelated canonical context task. Only positively classified deterministic UI is exported, with the same previous-workset and completed-review exclusions.
+
+After explicit user approval to skip remaining context analysis, run
+`accept-incomplete-context --workspace <workspace> --expected-missing <chunks> --user-requested`.
+Core requires the current ended relay's receipt and exact missing count, merges
+only validated committed fragments, and records `user_accepted_partial`.
+The missing chunks stay unanalysed; their targets still require translation,
+review, and deterministic integrity checks.
 
 
 ## Existing translation review

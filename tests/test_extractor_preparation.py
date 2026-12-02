@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from game_l10n.cli import build_parser, main
+from game_l10n.cli import main
 from game_l10n.control_plane import establish_control_plane_entry
 from game_l10n.data_plane_task import prepare_data_plane_task, record_data_plane_failure, seal_data_plane_task
 from game_l10n.image_localization import record_image_localization_policy
@@ -451,6 +451,41 @@ class ExtractorPreparationTests(unittest.TestCase):
         self.assertEqual(json.loads((self.work / ATTESTATION_PATH).read_text())['status'], 'pending')
         self.assertEqual(preparation_state(self.work, self.config, self.activation)['status'], 'pending')
 
+    def test_activation_bound_local_check_does_not_seal_a_broken_fixture(self) -> None:
+        configure_native_runtime(self.work, 'omp', {}, omp_isolation='prompt')
+        self.requirements['required_capabilities'].append('display-inventory-bound-task')
+        self.requirements['required_formats'].append('active-locale-catalog')
+        self.config['extractor_requirements'] = deepcopy(self.requirements)
+        self._save_config()
+        self._stage()
+        self.profile['checks'][0]['capabilities'].append('display-inventory-bound-task')
+        (self.work / 'fixtures/stale-catalog.json').write_text('not the fixture output', encoding='utf-8')
+        self.profile['checks'].append({
+            'id': 'stale-legacy-catalog', 'format': 'active-locale-catalog', 'capabilities': ['ordered-strings'],
+            'runner': 'tools/check.py', 'cases': [{
+                'id': 'stale-catalog', 'input_path': 'fixtures/input.bin',
+                'expected_path': 'fixtures/stale-catalog.json',
+                'actual_path': '.game-l10n/preparation-output/stale-catalog.json',
+            }],
+        })
+        (self.work / PROFILE_PATH).write_text(json.dumps(self.profile), encoding='utf-8')
+        args = ('--worker-role', 'source_probe', '--purpose', PURPOSE,
+                '--prepare-display-inventory', '--verify-prepared-display-drivers')
+        first = self._cli('prepare-data-plane-task', *args)
+        self.assertEqual(self._cli('check-extractor-preparation', '--relay', first['relay_path'])['status'], 'success')
+        config = load_config(self.work)
+        self.assertEqual(require_extractor_preparation(self.work, config, self.activation, display_only=True)['status'], 'ready')
+        self.assertEqual(preparation_state(self.work, config, self.activation)['status'], 'pending')
+        (self.work / 'fixtures/expected.json').write_bytes(b'not the extracted text')
+        second = self._cli('prepare-data-plane-task', *args)
+        failure = self._cli('check-extractor-preparation', '--relay', second['relay_path'])
+        self.assertEqual(failure['status'], 'error')
+        self.assertEqual(failure['issue_codes'], ['integrity_invalid'])
+        self.assertEqual(self._cli('status')['extractor_preparation']['sealed_display_check_failure'],
+                         {'category': 'unexpected_fixture_output', 'check_id': 'binary-unicode', 'case_id': 'unicode'})
+        with self.assertRaises(ConfigurationError):
+            require_extractor_preparation(self.work, config, self.activation, display_only=True)
+
     def test_missing_format_or_capability_case_cannot_prove_readiness(self) -> None:
         self._stage()
         relay = self._prepare()
@@ -483,24 +518,12 @@ class ExtractorPreparationTests(unittest.TestCase):
                 self.assertEqual(result['extractor_preparation']['status'], 'pending')
             self.assertNotIn('Synthetic café', stream.getvalue())
 
-    def test_cli_exposes_bound_prepare_and_worker_check(self) -> None:
-        args = build_parser().parse_args(['prepare-data-plane-task', '--workspace', str(self.work),
-                                         '--worker-role', 'source_probe', '--purpose', PURPOSE])
-        self.assertEqual(args.purpose, PURPOSE)
-        args = build_parser().parse_args(['check-extractor-preparation', '--workspace', str(self.work), '--relay', 'relay.json'])
-        self.assertEqual(args.func.__name__, 'cmd_check_extractor_preparation')
 
     def test_worker_success_seals_only_current_core_validated_preparation(self) -> None:
-        relay_path = self._ready()
-        relay = json.loads(relay_path.read_text())
-        envelope_path = self.work / relay['expected_envelope']
-        envelope_path.write_text(json.dumps({
-            'schema': 'parr0t.control-envelope.v2', 'worker_role': 'source_probe',
-            'stage': 'discovery', 'status': 'success', 'target_ids': [],
-            'counts': {'total': 1, 'success': 1, 'pending': 0}, 'issue_codes': [],
-            'artifact_paths': [ATTESTATION_PATH], 'queue_transitions': [],
-            'route_evidence_path': '',
-        }))
+        self._stage()
+        relay_path = self._prepare()
+        checked = self._cli("check-extractor-preparation", "--relay", relay_path.relative_to(self.work).as_posix())
+        self.assertEqual(checked['counts'], {'checks': 1, 'cases': 1})
         receipt = seal_data_plane_task(self.work, relay_path, worker_ended=True)
         self.assertEqual(receipt['status'], 'success')
         self.assertEqual(receipt['worker_role'], 'source_probe')
