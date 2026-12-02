@@ -465,41 +465,62 @@ def validator_digest() -> str:
 
 
 def provision_requirements(repo: Path, state: Path, plan: dict, python: str, *, retry_failed: bool = False,
-                           reuse_states: list[Path] | None = None) -> tuple[list[Path], str]:
-    """Install one branch's declared Python test requirements outside Git."""
+                           reuse_states: list[Path] | None = None, allow_install: bool = True) -> tuple[list[Path], str]:
+    """Reuse an exact dependency tree, installing only when permitted."""
     requirements = plan.get("validation_requirements", [])
     if not requirements:
         return [], "none"
+    state = state.resolve()
     python_identity = subprocess.run(
         [python, "-c", "import json,sys;print(json.dumps([sys.executable,sys.version]))"],
         capture_output=True, check=True, text=True, shell=False,
     ).stdout
     key = digest(["parr0t.branch-dependencies.v1", requirements, python_identity])
     target = state / "dependencies" / key
-    marker = target / ".parr0t-dependencies.json"
-    failure_marker = state / "dependency-failures" / f"{key}.json"
+    locator = state / "dependency-origins" / f"{key}.path"
+    expected = {
+        "schema": "parr0t.branch-dependencies.v1",
+        "key": key,
+        "requirements": requirements,
+        "python": python_identity.strip(),
+    }
+    origins = [target, *(root.resolve() / "dependencies" / key for root in reuse_states or [])]
+    registered = None
     try:
-        evidence = json.loads(marker.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        evidence = None
-    if isinstance(evidence, dict) and evidence.get("key") == key:
-        current_content = dependency_tree_digest(target)
+        candidate = Path(locator.read_text(encoding="utf-8"))
+        if (candidate.is_absolute() and candidate.name == key and candidate.parent.name == "dependencies"
+                and candidate.resolve() == candidate):
+            registered = candidate
+            origins.append(candidate)
+    except FileNotFoundError:
+        pass
+    for origin in dict.fromkeys(origins):
+        marker = origin / ".parr0t-dependencies.json"
+        try:
+            evidence = json.loads(marker.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            continue
+        except ValueError:
+            raise ValueError("E_BRANCH_DEPENDENCY_STATE_UNTRUSTED") from None
+        if (origin.resolve() != origin or marker.is_symlink() or not isinstance(evidence, dict)
+                or any(evidence.get(field) != value for field, value in expected.items())):
+            raise ValueError("E_BRANCH_DEPENDENCY_STATE_UNTRUSTED")
+        current_content = dependency_tree_digest(origin)
         if evidence.get("content_digest") != current_content:
             raise ValueError("E_BRANCH_DEPENDENCY_STATE_CHANGED")
-        return [target], digest([key, current_content])
-    for reuse_state in reuse_states or []:
-        reused = reuse_state.resolve() / "dependencies" / key
-        reused_marker = reused / ".parr0t-dependencies.json"
-        try:
-            reused_evidence = json.loads(reused_marker.read_text(encoding="utf-8"))
-        except (OSError, ValueError, json.JSONDecodeError):
-            continue
-        if not isinstance(reused_evidence, dict) or reused_evidence.get("key") != key:
-            continue
-        current_content = dependency_tree_digest(reused)
-        if reused_evidence.get("content_digest") != current_content:
-            raise ValueError("E_BRANCH_DEPENDENCY_STATE_CHANGED")
-        return [reused], digest([key, current_content])
+        if origin != target and origin != registered:
+            locator.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(dir=locator.parent, delete=False, mode="w", encoding="utf-8") as handle:
+                temporary_locator = Path(handle.name)
+                handle.write(str(origin))
+            try:
+                temporary_locator.replace(locator)
+            finally:
+                temporary_locator.unlink(missing_ok=True)
+        return [origin], digest([key, current_content])
+    if not allow_install:
+        raise ValueError("E_BRANCH_DEPENDENCIES_NOT_PROVISIONED")
+    failure_marker = state / "dependency-failures" / f"{key}.json"
     if not retry_failed:
         try:
             failure = json.loads(failure_marker.read_text(encoding="utf-8"))
@@ -556,11 +577,7 @@ def provision_requirements(repo: Path, state: Path, plan: dict, python: str, *, 
     content_digest = dependency_tree_digest(staging)
     staging_marker = staging / ".parr0t-dependencies.json"
     staging_marker.write_text(json.dumps({
-        "schema": "parr0t.branch-dependencies.v1",
-        "key": key,
-        "content_digest": content_digest,
-        "requirements": requirements,
-        "python": python_identity.strip(),
+        **expected, "content_digest": content_digest,
     }, indent=2) + "\n", encoding="utf-8")
     target.parent.mkdir(parents=True, exist_ok=True)
     staging.replace(target)
@@ -809,14 +826,12 @@ def audit_branches(repo: Path, state: Path, *, main_ref: str = "origin/main", re
                 "E_BRANCH_EXTERNAL_TOOL_MISSING:" + ",".join(missing_environment_files)
             )
             paths, package_key = [], "missing-external-tool"
-        elif plan.get("validation_requirements") and not provision_dependencies:
-            dependency_errors[plan["content_digest"]] = "E_BRANCH_DEPENDENCIES_NOT_PROVISIONED"
-            paths, package_key = [], "not-provisioned"
-        elif provision_dependencies and plan.get("validation_requirements"):
+        elif plan.get("validation_requirements"):
             try:
                 paths, package_key = provision_requirements(
                     repo, cache_state, plan, python, retry_failed=force,
                     reuse_states=([state] if state != cache_state else []),
+                    allow_install=provision_dependencies,
                 )
             except (OSError, ValueError, subprocess.SubprocessError) as error:
                 dependency_errors[plan["content_digest"]] = str(error)
@@ -972,7 +987,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--jobs", type=int, choices=range(1, 9), default=DEFAULT_VALIDATION_JOBS)
     parser.add_argument("--force", action="store_true", help="Ignore previous passing validation")
     parser.add_argument("--provision-dependencies", action="store_true",
-                        help="Install required branch-declared Python test dependencies into the external state directory")
+                        help="Allow installing missing declared environments; exact cached environments are reused without this flag")
     args = parser.parse_args(argv)
     cache_dir = args.cache_dir or default_cache_dir(args.repo)
     report = audit_branches(args.repo, args.state_dir, main_ref=args.main_ref, refs=args.ref,
