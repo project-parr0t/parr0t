@@ -679,7 +679,7 @@ class ContextWorkerExecutionTests(unittest.TestCase):
         relay = json.loads((self.output / "relay.json").read_text(encoding="utf-8"))
         self.assertNotIn("launch_contract", relay)
 
-    def test_fresh_completed_snapshot_runs_only_finalizer_and_reuses_fragments(self) -> None:
+    def test_completed_inventory_scope_change_runs_only_finalizer_and_reuses_fragments(self) -> None:
         self.assert_round_trip()
         fragments = {
             path: path.read_bytes()
@@ -687,7 +687,17 @@ class ContextWorkerExecutionTests(unittest.TestCase):
         }
         old_task = self.task_path.read_bytes()
         old_task_path = self.task_path
+        original_inventory = self.task["source_inventory_fingerprint"]
+        for inventory_path in (self.work / "inputs/primary.json", self.work / "inputs/independent.json"):
+            inventory = json.loads(inventory_path.read_bytes())
+            inventory["implementation_fingerprint"] += "-updated"
+            inventory_path.write_text(json.dumps(inventory), encoding="utf-8")
+        save_inventory_attestation(self.work, self.work / "inputs/primary.json", self.work / "inputs/independent.json")
         self.prepare_snapshot("synthetic completed context")
+        self.assertNotEqual(self.task["source_inventory_fingerprint"], original_inventory)
+        _, manifest = _load_context_manifest(self.work, self.task)
+        self.assertEqual({chunk["binding"]["source_inventory_fingerprint"] for chunk in manifest["chunks"]},
+                         {original_inventory})
         self.assertEqual(self.task["context_parallelism"]["max_workers"], 0)
         self.assertEqual(self.task["context_parallelism"]["pending_chunks"], 0)
         self.run_command("claim-context-chunk", slot=1, success=False)

@@ -89,13 +89,23 @@ def resolve_native_model(work_dir: Path, host: str, model: str) -> str:
 
 
 def match_omp_model(
-    work_dir: Path, requested: str, *, provider: str | None, eligible: list[str]
+    work_dir: Path, requested: str = "", *, provider: str | None, eligible: list[str],
+    default_role: str | None = None,
 ) -> dict:
-    """Match catalog identities within the controller's observed host grants."""
+    """Match exact requests or evidenced role-family versions within observed host grants."""
     from difflib import SequenceMatcher
-    from .model_policy import exact_native_model
+    from .model_policy import NATIVE_ROLE_FAMILIES, exact_native_model, native_role_models
 
     requested = requested.strip()
+    if default_role is not None:
+        if requested or default_role not in NATIVE_ROLE_FAMILIES:
+            raise ValueError("E_NATIVE_MODEL_MATCH_INVALID")
+        requested = NATIVE_ROLE_FAMILIES[default_role]
+        config_path = work_dir / "game-l10n.json"
+        if config_path.is_file():
+            explicit = native_role_models(json.loads(config_path.read_text(encoding="utf-8"))).get(default_role)
+            if explicit is not None:
+                requested, default_role = explicit, None
     if (not requested or any(ord(char) < 32 for char in requested)
             or (provider is not None and (not exact_native_model(provider) or "/" in provider))
             or not all(exact_native_model(model) and "/" in model for model in eligible)):
@@ -111,6 +121,23 @@ def match_omp_model(
         for model in allowed
         if model == row["selector"] or model.startswith((row["selector"] + ":", row["selector"] + "@"))
     }
+    if default_role is not None:
+        versions: dict[tuple[int, ...], set[str]] = {}
+        for selector, identity in rows:
+            match = re.fullmatch(r"gpt-(\d+(?:\.\d+)*)-" + requested + r"(?:[:@].+)?", identity)
+            if match is None:
+                continue
+            version = [int(part) for part in match[1].split(".")]
+            while len(version) > 1 and version[-1] == 0:
+                version.pop()
+            versions.setdefault(tuple(version), set()).add(selector)
+        candidates = sorted(versions[max(versions)]) if versions else []
+        return {
+            "status": "exact" if len(candidates) == 1 else "confirmation_required" if candidates else "pending",
+            "model": candidates[0] if len(candidates) == 1 else None,
+            "candidates": candidates if len(candidates) != 1 else [],
+            "default_role": default_role, "family": requested,
+        }
     if any(selector == requested for selector, _ in rows):
         return {"status": "exact", "model": requested, "candidates": []}
     exact = sorted({selector for selector, identity in rows if identity == requested})

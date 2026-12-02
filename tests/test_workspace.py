@@ -215,7 +215,7 @@ class WorkspaceTests(unittest.TestCase):
             self.assertEqual(config["native_workflow"]["external_provider_roles"], [])
             self.assertEqual(config["routing"]["rewriters"], ["native-sol"])
             self.assertEqual(config["routing"]["reviewers"], ["native-sol"])
-            self.assertEqual(config["routing"]["translators"], ["native-luna", "native-sol"])
+            self.assertEqual(config["routing"]["translators"], ["native-luna"])
             from game_l10n.language_policy import target_language_policy
             policy = target_language_policy(work)
             self.assertEqual(policy["target_language"], "fr")
@@ -2211,6 +2211,57 @@ class WorkspaceTests(unittest.TestCase):
             with redirect_stdout(output):
                 cmd_status(SimpleNamespace(workspace=str(work)))
             status = json.loads(output.getvalue())
+            context = work / "context" / "context-pack.json"
+            context.parent.mkdir(exist_ok=True)
+            context.write_text("{}", encoding="utf-8")
+            import hashlib
+            checkpoint = {
+                "schema": "parr0t.context-state.v2", "status": "success",
+                "source_inventory_fingerprint": "previous-inventory",
+                "output_sha256": hashlib.sha256(context.read_bytes()).hexdigest(),
+                "output_size": context.stat().st_size,
+                "attestation": {"segment_count": 1},
+                "execution": {"status": "success", "total_parts": 1, "completed_parts": 1,
+                              "parts": [{"status": "success"}]},
+            }
+            state_path = work / ".game-l10n" / "context-state.json"
+            state_path.write_text(json.dumps(checkpoint), encoding="utf-8")
+            mismatch_output = StringIO()
+            with redirect_stdout(mismatch_output):
+                mismatch_code = cmd_status(SimpleNamespace(workspace=str(work)))
+            mismatch = json.loads(mismatch_output.getvalue())
+            self.assertEqual(mismatch_code, 0)
+            self.assertEqual(mismatch["next_actions"], ["reconcile_context_inventory_scope"])
+            self.assertIn("CONTEXT_INVENTORY_SCOPE_MISMATCH", mismatch["state_issue_codes"])
+            self.assertFalse(mismatch["context_checkpoint"]["dispatch_allowed"])
+            self.assertEqual(mismatch["context_checkpoint"]["completed_parts"], 1)
+            self.assertFalse(mismatch["data_plane_task"]["dispatch_allowed"])
+            self.assertTrue(mismatch["data_plane_task"]["reconciliation_required"])
+            self.assertEqual(mismatch["data_plane_task"]["prepare_command"],
+                             "game-l10n prepare-data-plane-task --workspace <workspace> --worker-role context_analyzer --context-reconcile-only")
+            self.assertEqual(json.loads(state_path.read_bytes()), checkpoint)
+            partial = {**checkpoint, "status": "user_accepted_partial",
+                       "execution": {**checkpoint["execution"], "status": "user_accepted_partial", "total_parts": 2},
+                       "user_context_skip": {"authority": "user_requested", "skipped_binding_ids": ["unfinished"]}}
+            state_path.write_text(json.dumps(partial), encoding="utf-8")
+            partial_output = StringIO()
+            with redirect_stdout(partial_output):
+                cmd_status(SimpleNamespace(workspace=str(work)))
+            self.assertEqual(json.loads(partial_output.getvalue())["context_checkpoint"]["status"],
+                             "partial_other_inventory_scope")
+            for changes in (
+                {"output_sha256": "stale-output"},
+                {"execution": {**checkpoint["execution"], "completed_parts": 0}},
+                {"schema": "parr0t.context-state.unknown"},
+            ):
+                with self.subTest(stale=list(changes)):
+                    state_path.write_text(json.dumps({**checkpoint, **changes}), encoding="utf-8")
+                    stale_output = StringIO()
+                    with redirect_stdout(stale_output):
+                        cmd_status(SimpleNamespace(workspace=str(work)))
+                    stale = json.loads(stale_output.getvalue())
+                    self.assertIsNone(stale["context_checkpoint"])
+                    self.assertEqual(stale["next_actions"], ["analyze_complete_script_context"])
 
         self.assertEqual(
             status["next_actions"], ["analyze_complete_script_context"]

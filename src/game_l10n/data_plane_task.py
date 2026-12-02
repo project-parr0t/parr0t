@@ -267,6 +267,7 @@ def _validate_context_fragment(
         or payload.get("binding") != binding
         or not isinstance(provider, str)
         or not provider
+        or (binding.get("semantic_route") is not None and provider != binding["semantic_route"])
         or not isinstance(context_part, dict)
         or payload.get("result_id")
         != stable_hash(
@@ -345,8 +346,9 @@ def _write_context_manifest(
     semantic_route: str = "",
     runtime_model: str = "",
     source_policies: list[dict[str, Any]] | None = None,
-    reusable_inventory_fingerprints: frozenset[str] = frozenset(),
-) -> tuple[Path, dict[str, Any]]:
+    retained_binding_ids: frozenset[str] = frozenset(),
+    reconcile_only: bool = False,
+) -> tuple[Path | None, dict[str, Any]]:
     semantic = semantic_context_segments(segments, preflight)
     resolved_mode = (
         infer_context_mode(segments)
@@ -364,7 +366,9 @@ def _write_context_manifest(
     if content_source_policy is not None:
         policies[content_source_policy["policy_digest"]] = content_source_policy
     reusable: list[tuple[int, int, dict[str, Any], list[dict[str, Any]], Path]] = []
+    invalidations: dict[str, int] = {}
     for binding_id, candidates in fragment_index.items():
+        rejection = "fragment_invalid"
         for _, payload in candidates:
             binding = payload.get("binding", {}) if isinstance(payload, dict) else {}
             ids = (
@@ -375,18 +379,34 @@ def _write_context_manifest(
             if (
                 not isinstance(ids, list)
                 or not ids
+                or any(not isinstance(item_id, str) for item_id in ids)
                 or any(item_id not in by_id for item_id in ids)
                 or [positions[item_id] for item_id in ids]
                 != list(range(positions[ids[0]], positions[ids[0]] + len(ids)))
             ):
+                rejection = "evidence_scope_or_order_changed"
                 continue
             chunk = [by_id[item_id] for item_id in ids]
             original_policy = policies.get(binding.get("content_source_policy_digest"))
-            if binding.get("content_source_policy_digest") is not None and original_policy is None:
+            if original_policy is None and (
+                binding.get("content_source_policy_digest") is not None or content_source_policy is not None
+            ):
+                rejection = "source_policy_unavailable"
+                continue
+            if binding_id not in retained_binding_ids and (
+                binding.get("semantic_route", "") != semantic_route
+                or binding.get("runtime_model", "") != runtime_model
+            ):
+                rejection = "selected_route_or_model_changed"
                 continue
             original_inventory = binding.get("source_inventory_fingerprint")
-            if original_inventory != source_inventory_fingerprint and original_inventory not in reusable_inventory_fingerprints:
+            if not isinstance(original_inventory, str) or not original_inventory:
+                rejection = "inventory_provenance_missing"
                 continue
+            # Inventory scope is provenance, not the reusable unit. Revalidate
+            # exact rows and all inputs, retaining the original inventory/model.
+            # A different model is eligible only through the predecessor manifest,
+            # never by treating arbitrary cached provenance as a current selection.
             expected_binding = _context_binding(
                 chunk,
                 source_inventory_fingerprint=original_inventory,
@@ -398,6 +418,13 @@ def _write_context_manifest(
                 runtime_model=str(binding.get("runtime_model", "")),
             )
             if binding_id != expected_binding["binding_id"]:
+                rejection = next((reason for field, reason in (
+                    ("source_digest", "source_or_neighbours_changed"),
+                    ("localization_inputs_digest", "locked_localization_changed"),
+                    ("context_preflight_policy_version", "preflight_policy_changed"),
+                    ("context_mode", "context_mode_changed"),
+                    ("context_contract_fingerprints", "context_contracts_changed"),
+                ) if binding.get(field) != expected_binding.get(field)), "binding_invalid")
                 continue
             rows = [_context_row(item) for item in chunk]
             found = _find_context_fragment(
@@ -411,9 +438,14 @@ def _write_context_manifest(
                     (positions[ids[0]], -len(ids), expected_binding, rows, found[0])
                 )
                 break
+        else:
+            if reconcile_only:
+                invalidations[rejection] = invalidations.get(rejection, 0) + 1
     covered: set[str] = set()
     units: list[dict[str, Any]] = []
-    for source_index, _, binding, rows, fragment_path in sorted(reusable):
+    for source_index, _, binding, rows, fragment_path in sorted(
+        reusable, key=lambda item: (item[0], item[1], item[2]["binding_id"])
+    ):
         ids = set(binding["ordered_evidence_ids"])
         if ids & covered:
             continue
@@ -439,6 +471,21 @@ def _write_context_manifest(
             current.append(segment)
     if current:
         pending_runs.append(current)
+    if reconcile_only:
+        return None, {
+            "source_records": len(segments),
+            "semantic_records": len(semantic),
+            "deterministic_records": len(segments) - len(semantic),
+            "validated_reusable_records": len(covered),
+            "validated_reusable_chunks": len(units),
+            "pending_records": len(semantic) - len(covered),
+            "pending_chunks": sum(1 for run in pending_runs for _ in context_chunks(run, chunk_chars)),
+            "cached_bindings_examined": len(fragment_index),
+            "invalidation_reasons": invalidations,
+            "invalidation_reason_unit": "cached_binding_first_failed_check_not_unique_records",
+            "pending_reason": "no_valid_reusable_fragment_for_current_binding",
+            "chunk_chars": chunk_chars,
+        }
     for run in pending_runs:
         for chunk in context_chunks(run, chunk_chars):
             binding = _context_binding(
@@ -513,6 +560,91 @@ def _write_context_manifest(
     )
     _atomic_json(path, manifest)
     return path, {**manifest, "chunks": units}
+
+
+def _context_reconciliation_report(
+    work_dir: Path, config: dict[str, Any], output_dir: Path,
+) -> dict[str, Any]:
+    """Validate private context inputs deterministically; never prepare or dispatch a task."""
+    require_control_plane_ready(work_dir)
+    require_control_plane_entry(work_dir)
+    attestation_path = work_dir / ".game-l10n/inventory-attestation.json"
+    attestation = json.loads(attestation_path.read_bytes())
+    primary = Path(attestation["primary_path"]).resolve()
+    if not is_within(primary, work_dir):
+        raise ConfigurationError("E_CONTEXT_RECONCILIATION_INVENTORY_INVALID")
+    verified = require_inventory_attestation(work_dir, primary, config=config)
+    prior: dict[str, Any] = {}
+    retained = frozenset()
+    observation: dict[str, Any] = {"status": "no_prepared_task", "termination_state": "not_applicable"}
+    relay_path = _active_data_plane_dir(output_dir) / "relay.json"
+    if relay_path.is_file():
+        relay, prior = _load_bound_data_plane_relay(work_dir, relay_path)
+        if prior.get("worker_role") != "context_analyzer":
+            raise ConfigurationError("E_CONTEXT_RECONCILIATION_TASK_INVALID")
+        _, manifest = _load_context_manifest(work_dir, prior, expand_chunks=False)
+        retained = frozenset(chunk["binding_id"] for chunk in manifest["chunks"])
+        execution = _relay_execution_summary(work_dir, relay)
+        admissions: dict[str, int] = {}
+        contract = relay.get("launch_contract", {})
+        if contract.get("host") == "omp":
+            from .native_runtime import _omp_admission_path, _read_omp_admission
+
+            digest = _digest(relay_path)
+            for task_key in contract["tasks"]:
+                admission_path = _omp_admission_path(work_dir, digest, task_key)
+                if admission_path.is_file():
+                    state = _read_omp_admission(admission_path, digest, task_key)["state"]
+                    admissions[state] = admissions.get(state, 0) + 1
+        active = any(admissions.get(state, 0) for state in ("reserved", "started", "ending"))
+        active = active or bool(execution["unterminated_slots"]) or (
+            execution["finalizer_started"] and not execution["finalizer_terminal"]
+        )
+        observation = {
+            "status": "prepared_task_observed", "task_id": prior["task_id"],
+            "termination_state": ("not_terminal" if active else "terminal"
+                                  if execution["tracking_required"] and execution["complete"]
+                                  else "not_established"),
+            "required_workers": execution["required_workers"],
+            "started_workers": execution["started_workers"],
+            "terminal_workers": execution["terminal_workers"],
+            "unstarted_slots": len(execution["unstarted_slots"]),
+            "unterminated_slots": len(execution["unterminated_slots"]),
+            "finalizer_started": execution["finalizer_started"],
+            "finalizer_terminal": execution["finalizer_terminal"],
+            "execution_complete": execution["complete"],
+            "host_admission_states": admissions,
+        }
+    routes = config.get("routing", {}).get("context_analyzers", [])
+    if not routes:
+        raise ConfigurationError("E_DATA_PLANE_TASK_ROUTE: context analysis requires configured routes")
+    route = prior.get("context_route") if prior.get("context_route") in routes else routes[0]
+    runtime = native_runtime(work_dir)
+    model = str(runtime["models"].get(route, route)) if runtime else route
+    policy = (validate_content_source_policy(prior["content_source_policy"])
+              if prior.get("content_source_policy") else content_source_policy(
+                  work_dir, task_kind="localization_context", route="data-plane:context_analyzer"))
+    chunk_chars = int(config.get("routing", {}).get("context_chunk_chars", 30000))
+    if chunk_chars <= 0:
+        raise ConfigurationError("E_DATA_PLANE_TASK_ROUTE: context chunk size must be positive")
+    segments = read_segments(primary)
+    _, counts = _write_context_manifest(
+        work_dir, segments=segments, preflight=build_context_preflight(segments),
+        source_inventory_fingerprint=verified["primary_fingerprint"],
+        context_mode=str(config.get("project", {}).get("context_mode", ContextMode.AUTO.value)),
+        chunk_chars=chunk_chars, contract_fingerprints=context_contract_fingerprints(),
+        localization=_context_localization(work_dir, config), content_source_policy=policy,
+        semantic_route=route, runtime_model=model,
+        source_policies=prior.get("context_source_policies", []), retained_binding_ids=retained,
+        reconcile_only=True,
+    )
+    return {
+        "status": "reconciled", "worker_role": "context_analyzer", "dispatch_allowed": False,
+        "semantic_execution_performed": False, "task_prepared": False,
+        "source_inventory_fingerprint": verified["primary_fingerprint"],
+        "coverage_complete": counts["pending_records"] == 0,
+        "counts": counts, "current_task_execution": observation,
+    }
 
 DATA_PLANE_PROFILES: dict[str, dict[str, str]] = {
     "source_probe": {
@@ -4720,9 +4852,6 @@ def prepare_data_plane_task(
         if priority is not None:
             cohort_only = True
         output_state = ".game-l10n/context-state.json"
-        reusable_inventory_fingerprints = set(previous_task.get("context_agreed_reuse_fingerprints", ()))
-        if previous_task.get("context_work_cohort_only") is True:
-            reusable_inventory_fingerprints.add(previous_task["source_inventory_fingerprint"])
         if cohort_only:
             cohort_dir = f".game-l10n/context-progress/agreed/{verified['primary_fingerprint']}"
             if priority is not None:
@@ -4736,8 +4865,6 @@ def prepare_data_plane_task(
             private_payload["output_artifact"] = _relative(work_dir, artifact)
             private_payload["context_work_cohort_only"] = True
             private_payload["context_finalize_bound_scope"] = True
-        if reusable_inventory_fingerprints:
-            private_payload["context_agreed_reuse_fingerprints"] = sorted(reusable_inventory_fingerprints)
         context_mode = str(
             config.get("project", {}).get("context_mode", ContextMode.AUTO.value)
         )
@@ -4847,6 +4974,10 @@ def prepare_data_plane_task(
             source_policies[previous_source_policy["policy_digest"]] = validate_content_source_policy(previous_source_policy)
         source_policies[source_policy["policy_digest"]] = source_policy
         private_payload["context_source_policies"] = list(source_policies.values())
+        retained_binding_ids = frozenset()
+        if previous_task.get("input_context_manifest"):
+            _, previous_manifest = _load_context_manifest(work_dir, previous_task, expand_chunks=False)
+            retained_binding_ids = frozenset(chunk["binding_id"] for chunk in previous_manifest["chunks"])
         context_manifest_path, context_manifest = _write_context_manifest(
             work_dir,
             segments=context_segments,
@@ -4860,7 +4991,7 @@ def prepare_data_plane_task(
             semantic_route=worker_route,
             runtime_model=runtime_model,
             source_policies=list(source_policies.values()),
-            reusable_inventory_fingerprints=frozenset(reusable_inventory_fingerprints),
+            retained_binding_ids=retained_binding_ids,
         )
         _, pending_context_chunks = _context_progress(work_dir, context_manifest)
         if context_finalizer_only and (pending_context_chunks
@@ -4894,7 +5025,7 @@ def prepare_data_plane_task(
                     content_source_policy=source_policy, semantic_route=alternative,
                     runtime_model=alternative_model,
                     source_policies=list(source_policies.values()),
-                    reusable_inventory_fingerprints=frozenset(reusable_inventory_fingerprints),
+                    retained_binding_ids=retained_binding_ids,
                 )
                 _, alternative_pending = _context_progress(work_dir, alternative_manifest)
                 alternative_binding = stable_hash({

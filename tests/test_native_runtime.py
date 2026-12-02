@@ -607,6 +607,67 @@ class NativeRuntimeTests(unittest.TestCase):
         self.assertIsNone(ambiguous["model"])
         self.assertEqual(ambiguous["candidates"], ["approved/luna-v6", "other/luna-v6"])
 
+    def test_default_role_matches_numeric_catalog_version_without_replacing_explicit_choices(self) -> None:
+        from game_l10n.native_host import MODEL_SNAPSHOT_PATH, MODEL_SNAPSHOT_SCHEMA, match_omp_model
+
+        path = self.root / MODEL_SNAPSHOT_PATH
+        path.parent.mkdir(parents=True, exist_ok=True)
+        identities = ["gpt-6.9-sol", "gpt-6.10-sol", "gpt-7-sol", "gpt-9-luna", "gpt-6-astra"]
+        path.write_text(json.dumps({
+            "schema": MODEL_SNAPSHOT_SCHEMA, "host": "omp", "session_id": "fixture", "process_id": 1,
+            "models": [{"provider": "approved", "id": identity, "selector": f"approved/{identity}"}
+                       for identity in identities],
+        }), encoding="utf-8")
+        eligible = [f"approved/{identity}" for identity in identities if identity != "gpt-7-sol"]
+        for role, expected in (("logic", "gpt-6-astra"), ("orchestration", "gpt-6.10-sol"),
+                               ("strong-review", "gpt-6.10-sol"), ("rewrite", "gpt-6.10-sol"),
+                               ("translation", "gpt-9-luna"), ("triage", "gpt-9-luna")):
+            with self.subTest(role=role):
+                output = StringIO()
+                arguments = ["native-model-match", "--workspace", str(self.root), "--default-role", role]
+                for model in eligible:
+                    arguments.extend(["--eligible-model", model])
+                with redirect_stdout(output):
+                    self.assertEqual(main(arguments), 0)
+                result = json.loads(output.getvalue())
+                self.assertEqual((result["status"], result["model"]), ("exact", f"approved/{expected}"))
+        self.assertEqual(match_omp_model(self.root, "gpt-6.9-sol", provider=None, eligible=eligible)["model"],
+                         "approved/gpt-6.9-sol")
+        selected = "approved/gpt-6.9-sol"
+        (self.root / "game-l10n.json").write_text(json.dumps({
+            "model_policy": {"source": "user_prompt", "native_roles": {"orchestration": selected}},
+        }), encoding="utf-8")
+        self.assertEqual(match_omp_model(self.root, provider=None, eligible=eligible,
+                                        default_role="orchestration")["model"], selected)
+        self.assertIsNone(match_omp_model(self.root, provider=None,
+                                         eligible=["approved/gpt-6.10-sol"],
+                                         default_role="orchestration")["model"])
+
+    def test_default_role_keeps_missing_or_ambiguous_evidence_unbound(self) -> None:
+        from game_l10n.native_host import MODEL_SNAPSHOT_PATH, MODEL_SNAPSHOT_SCHEMA, match_omp_model
+
+        path = self.root / MODEL_SNAPSHOT_PATH
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({
+            "schema": MODEL_SNAPSHOT_SCHEMA, "host": "omp", "session_id": "fixture", "process_id": 1,
+            "models": [{"provider": provider, "id": identity, "selector": f"{provider}/{identity}"}
+                       for provider, identity in (("first", "gpt-6.1-sol"), ("second", "gpt-6.1.0-sol"),
+                                                  ("first", "sol-fast"), ("first", "gpt-9-solution"))],
+        }), encoding="utf-8")
+        eligible = ["first/gpt-6.1-sol@route:high", "second/gpt-6.1.0-sol:low"]
+        result = match_omp_model(self.root, provider=None, eligible=eligible, default_role="rewrite")
+        self.assertEqual((result["status"], result["model"]), ("confirmation_required", None))
+        self.assertEqual(result["candidates"], eligible)
+        self.assertEqual(match_omp_model(self.root, provider="first", eligible=eligible,
+                                        default_role="rewrite")["model"], eligible[0])
+        for grants in ([], ["first/sol-fast", "first/gpt-9-solution"], ["first/gpt-99-sol"]):
+            with self.subTest(grants=grants):
+                result = match_omp_model(self.root, provider=None, eligible=grants, default_role="rewrite")
+                self.assertEqual((result["status"], result["model"]), ("pending", None))
+        for role in ("translation-fallback", "review-fallback", "context"):
+            with self.subTest(role=role), self.assertRaisesRegex(ValueError, "E_NATIVE_MODEL_MATCH_INVALID"):
+                match_omp_model(self.root, provider=None, eligible=eligible, default_role=role)
+
     def test_missing_host_metadata_never_guesses_a_provider_prefix(self) -> None:
         with self.assertRaisesRegex(ValueError, "E_NATIVE_MODEL_METADATA_REQUIRED"):
             configure_native_runtime(self.root, "omp", {"native-custom": "gpt-6.1-sol"})

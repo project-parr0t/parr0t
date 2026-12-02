@@ -198,6 +198,14 @@ dispatch a model worker or synthesize a success if it produced no envelope.
 
 The context state records sealed successful work; refusal, capacity, timeout, malformed output, or operational error remains non-success. Each task binds a configured native route. Worker counts and chunk sizes use safe defaults but honor explicit bounds and available host/model capacity. Completed fragments remain reusable; continue unfinished claims and available independent work without requiring a whole no-progress route cycle. Stale output cannot be resealed, and only core sealing writes successful context state after evidence validation.
 
+To identify unfinished context without running analysis, use
+`prepare-data-plane-task --worker-role context_analyzer --context-reconcile-only`.
+Core validates exact current inputs and reusable fragments privately and returns
+aggregate reusable/pending record and chunk counts, categorical invalidation
+reasons, and the existing task's recorded termination state. It creates no task,
+claim, launch or context output and grants no dispatch permission. Pending
+coverage is not authority to start semantic analysis merely to measure it.
+
 Context admission consumes eligible display rows, not raw discovery. The context preflight's `semantic_required` default prevents unsupported context skipping; it is not an eligibility filter. SDKs must resolve format roles before materializing targets and provide only relevant target-bound context, retaining full parse evidence privately. See the mandatory extraction and independent-discovery acceptance rules in `docs/sdk-branch-contract.md`.
 
 When every currently eligible row is independently agreed in order and

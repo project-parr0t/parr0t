@@ -5,9 +5,22 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from dataclasses import replace
+from unittest.mock import patch
+from contextlib import redirect_stdout
+from io import StringIO
+
 from game_l10n.control_plane import establish_control_plane_entry
+from game_l10n.content_source_policy import content_source_policy
 from game_l10n.coverage import save_inventory_attestation
 from game_l10n.data_plane_task import (
+    _context_binding,
+    _context_localization,
+    _context_progress,
+    _context_reconciliation_report,
+    _load_context_manifest,
+    _write_context_manifest,
+    finalize_context_fragments,
     _context_claim_status,
     claim_context_chunk,
     commit_context_fragment,
@@ -17,6 +30,7 @@ from game_l10n.data_plane_task import (
 )
 from game_l10n.errors import ConfigurationError
 from game_l10n.formats import read_segments
+from game_l10n.context_analysis import build_context_preflight
 from game_l10n.store import stable_hash
 from tests import context_result_provenance
 
@@ -200,6 +214,156 @@ class ContextClaimBindingTests(unittest.TestCase):
         workset = self.work / "ready.json"
         export_context_workset(self.work, workset, retained={}, previous=[], config=self.config)
         self.assertEqual([segment.id for segment in read_segments(workset)], ["synthetic-0", "synthetic-1"])
+
+    def test_inventory_growth_reuses_exact_fragments_without_certifying_missing_coverage(self) -> None:
+        path, claim = self.claim()
+        commit_context_fragment(self.work, self.task_path, path, self.result(claim))
+        original_task = json.loads(self.task_path.read_bytes())
+        fragment_path = next((self.work / ".game-l10n/context-progress/fragments").glob("*/*.json"))
+        original_fragment = fragment_path.read_bytes()
+        primary = self.work / "inputs/primary.json"
+        independent = self.work / "inputs/independent.json"
+        for inventory_path in (primary, independent):
+            inventory = json.loads(inventory_path.read_bytes())
+            inventory["segments"].append({"id": "synthetic-2", "source": "SYNTHETIC NEW LABEL " + "." * 2200})
+            inventory_path.write_text(json.dumps(inventory), encoding="utf-8")
+        save_inventory_attestation(self.work, primary, independent)
+        output = self.work / ".game-l10n/data-plane/expanded-context"
+        prepare_data_plane_task(self.work, output, worker_role="context_analyzer",
+                                config=self.config, sdk_activation={"status": "active"})
+        task_path = output / "task.json"
+        task = json.loads(task_path.read_bytes())
+        _, manifest = _load_context_manifest(self.work, task)
+        complete, pending = _context_progress(self.work, manifest)
+        self.assertEqual([row[0]["binding"]["ordered_evidence_ids"] for row in complete], [["synthetic-0"]])
+        self.assertEqual({target for chunk in pending for target in chunk["binding"]["ordered_evidence_ids"]},
+                         {"synthetic-1", "synthetic-2"})
+        self.assertEqual(complete[0][0]["binding"]["source_inventory_fingerprint"],
+                         original_task["source_inventory_fingerprint"])
+        self.assertNotEqual(task["source_inventory_fingerprint"], original_task["source_inventory_fingerprint"])
+        claimed = claim_context_chunk(self.work, task_path, slot=1)
+        new_claim = json.loads((self.work / claimed["claim_path"]).read_bytes())
+        self.assertEqual([row["id"] for row in new_claim["rows"]], ["synthetic-1"])
+        final = finalize_context_fragments(self.work, task_path)
+        self.assertEqual((final["status"], final["success"], final["pending"]), ("partial", 1, 2))
+        self.assertFalse((self.work / task["output_artifact"]).exists())
+        self.assertEqual(fragment_path.read_bytes(), original_fragment)
+
+    def test_reconciliation_reports_exact_coverage_without_preparing_or_running_work(self) -> None:
+        from game_l10n.cli import main
+        self.config["provider_preset"] = "custom"
+        self.config["project"]["target_language"] = "ko"
+        self.output = self.work / ".game-l10n/data-plane/report-fixture"
+        prepare_data_plane_task(self.work, self.output, worker_role="context_analyzer",
+                                config=self.config, sdk_activation={"status": "active"})
+        self.task_path = self.output / "task.json"
+
+        path, claim = self.claim()
+        commit_context_fragment(self.work, self.task_path, path, self.result(claim))
+        (self.work / "game-l10n.json").write_text(json.dumps(self.config), encoding="utf-8")
+        before = {path.relative_to(self.work): path.read_bytes() for path in self.work.rglob("*") if path.is_file()}
+        stdout = StringIO()
+        with redirect_stdout(stdout):
+            code = main(["prepare-data-plane-task", "--workspace", str(self.work),
+                         "--worker-role", "context_analyzer", "--output", str(self.output), "--context-reconcile-only"])
+        self.assertEqual(code, 0)
+        report = json.loads(stdout.getvalue())
+        self.assertFalse(report["dispatch_allowed"])
+        self.assertFalse(report["task_prepared"])
+        self.assertFalse(report["coverage_complete"])
+        self.assertEqual({key: report["counts"][key] for key in (
+            "semantic_records", "validated_reusable_records", "validated_reusable_chunks", "pending_records", "pending_chunks")},
+            {"semantic_records": 2, "validated_reusable_records": 1, "validated_reusable_chunks": 1,
+             "pending_records": 1, "pending_chunks": 1})
+        self.assertNotIn("relay_path", report)
+        self.assertNotIn("synthetic-0", stdout.getvalue())
+        self.assertNotIn(claim["rows"][0]["source"], stdout.getvalue())
+        after = {path.relative_to(self.work): path.read_bytes() for path in self.work.rglob("*") if path.is_file()}
+        self.assertEqual(after, before)
+        record_data_plane_relay_event(self.work, self.output / "relay.json", event="worker-started", slot=1)
+        changed_config = {**self.config, "project": {**self.config["project"], "style_guide": "SYNTHETIC CHANGED STYLE"}}
+        changed = _context_reconciliation_report(self.work, changed_config, self.output)
+        self.assertEqual(changed["counts"]["validated_reusable_records"], 0)
+        self.assertEqual(changed["counts"]["pending_records"], 2)
+        self.assertEqual(changed["counts"]["invalidation_reasons"], {"locked_localization_changed": 1})
+        self.assertEqual(changed["current_task_execution"]["termination_state"], "not_terminal")
+
+    def test_inventory_scope_reuse_rejects_changed_analysis_inputs(self) -> None:
+        path, claim = self.claim()
+        commit_context_fragment(self.work, self.task_path, path, self.result(claim))
+        task = json.loads(self.task_path.read_bytes())
+        segments = read_segments(self.work / "inputs/primary.json")
+        options = {
+            "segments": segments, "source_inventory_fingerprint": "expanded-inventory",
+            "context_mode": "functional", "chunk_chars": 2048,
+            "contract_fingerprints": task["context_contract_fingerprints"],
+            "localization": _context_localization(self.work, self.config),
+            "content_source_policy": task["content_source_policy"],
+            "semantic_route": claim["binding"]["semantic_route"],
+            "runtime_model": claim["binding"]["runtime_model"],
+        }
+        def manifest(**changes):
+            values = {**options, **changes}
+            _, result = _write_context_manifest(self.work, preflight=build_context_preflight(values["segments"]),
+                                                **values)
+            return _context_progress(self.work, result)
+
+        self.assertEqual(len(manifest()[0]), 1)
+        for field in ("source", "previous", "next", "speaker", "scene", "metadata"):
+            value = {"changed": True} if field == "metadata" else "SYNTHETIC CHANGED INPUT"
+            with self.subTest(field=field):
+                changed = [replace(segments[0], **{field: value}), segments[1]]
+                self.assertEqual(manifest(segments=changed)[0], [])
+        for changes in (
+            {"context_mode": "hybrid"},
+            {"contract_fingerprints": {"context": "changed-contract"}},
+            {"localization": {**options["localization"], "project": replace(
+                options["localization"]["project"], style_guide="SYNTHETIC CHANGED STYLE")}},
+            {"content_source_policy": content_source_policy(
+                self.work, task_kind="localization_context", route="data-plane:other-scope")},
+            {"runtime_model": "fixture/incompatible-selection"},
+            {"semantic_route": "native-different-selection"},
+        ):
+            with self.subTest(changes=list(changes)):
+                self.assertEqual(manifest(**changes)[0], [])
+        with patch("game_l10n.data_plane_task.CONTEXT_PREFLIGHT_POLICY_VERSION", "changed-policy"):
+            self.assertEqual(manifest()[0], [])
+
+    def test_scope_reuse_rejects_wrong_or_missing_model_provenance(self) -> None:
+        path, claim = self.claim()
+        commit_context_fragment(self.work, self.task_path, path, self.result(claim))
+        fragment_path = next((self.work / ".game-l10n/context-progress/fragments").glob("*/*.json"))
+        original = fragment_path.read_bytes()
+        original_task = json.loads(self.task_path.read_bytes())
+        for failure in ("model", "provider", "legacy"):
+            with self.subTest(failure=failure):
+                fragment = json.loads(original)
+                if failure == "model":
+                    fragment["content_provenance"]["model"] = "fixture/not-the-selected-model"
+                elif failure == "provider":
+                    fragment["provider"] = "native-not-the-selected-route"
+                else:
+                    fragment.pop("content_provenance")
+                    fragment["binding"] = _context_binding(
+                        read_segments(self.work / "inputs/primary.json")[:1],
+                        source_inventory_fingerprint=original_task["source_inventory_fingerprint"],
+                        resolved_context_mode="functional",
+                        contract_fingerprints=original_task["context_contract_fingerprints"],
+                        localization=_context_localization(self.work, self.config),
+                    )
+                    fragment["binding_id"] = fragment["binding"]["binding_id"]
+                fragment["result_id"] = stable_hash({key: fragment[key] for key in (
+                    "binding", "provider", "context_part", "content_provenance") if key in fragment})
+                fragment_path.write_text(json.dumps(fragment), encoding="utf-8")
+                output = self.work / f".game-l10n/data-plane/rejected-provenance-{failure}"
+                prepare_data_plane_task(self.work, output, worker_role="context_analyzer",
+                                        config=self.config, sdk_activation={"status": "active"})
+                task_path = output / "task.json"
+                task = json.loads(task_path.read_bytes())
+                self.assertEqual(task["context_parallelism"]["completed_chunks"], 0)
+                claimed = claim_context_chunk(self.work, task_path, slot=1)
+                new_claim = json.loads((self.work / claimed["claim_path"]).read_bytes())
+                self.assertEqual([row["id"] for row in new_claim["rows"]], ["synthetic-0"])
 
 
 if __name__ == "__main__":

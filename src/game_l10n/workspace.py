@@ -1303,14 +1303,11 @@ def initialize_workspace(
         }
         config["routing"] = {
             "context_analyzers": ["native-sol", "native-luna"],
-            "translators": ["native-luna", "native-sol", *fallback],
-            "translator_retries": {
-                "native-luna": 0,
-                "native-sol": 0,
-            },
+            "translators": ["native-luna", *fallback],
+            "translator_retries": {"native-luna": 0},
             "review_triagers": ["native-luna"],
             "reviewers": ["native-sol", *fallback],
-            "rewriters": fallback or ["native-sol"],
+            "rewriters": ["native-sol"],
             "strong_review_sample_percent": 5.0,
             "strong_review_high_risk_categories": [
                 "allusion",

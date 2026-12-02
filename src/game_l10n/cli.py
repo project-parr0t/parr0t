@@ -249,6 +249,11 @@ STATUS_ACTION_CONTRACTS: dict[str, tuple[str, ...]] = {
         "docs/provider-protocol.md",
         "docs/control-plane-contract.md",
     ),
+    "reconcile_context_inventory_scope": (
+        "docs/coverage-gates.md",
+        "docs/provider-protocol.md",
+        "docs/control-plane-contract.md",
+    ),
     "resume_authorized_failure_queue": (
         "docs/coverage-gates.md",
         "docs/fallback-routing.md",
@@ -352,6 +357,7 @@ STATUS_DATA_PLANE_ROLES = {
     "reconcile_inventory_identity_namespace": "inventory_reconciler",
     "resolve_source_inventory_gaps": "inventory_reconciler",
     "analyze_complete_script_context": "context_analyzer",
+    "reconcile_context_inventory_scope": "context_analyzer",
     "verify_requested_ui_image_scope": "image_ui_inventory",
     "run_requested_ui_image_localization": "image_localizer",
 }
@@ -405,6 +411,11 @@ def _status_data_plane_task(work_dir: Path, action: str) -> dict[str, Any] | Non
             "game-l10n record-data-plane-relay-event --workspace <workspace> "
             "--relay <relay-path> --event <event> [--slot <slot>]"
         )
+        if action == "reconcile_context_inventory_scope":
+            task["dispatch_allowed"] = False
+            task["prepare_command"] += " --context-reconcile-only"
+            task["reconciliation_required"] = True
+            task["reuse_policy"] = "validate_exact_fragments_then_dispatch_only_pending_chunks"
     if receipt is not None and receipt.get("status") != "success":
         task["last_receipt"] = receipt
         task["continuation_required"] = True
@@ -1938,6 +1949,21 @@ def cmd_recover_image_candidate_check(args: argparse.Namespace) -> int:
 def cmd_prepare_data_plane_task(args: argparse.Namespace) -> int:
     work_dir = Path(args.workspace).resolve()
     config = load_config(work_dir)
+    if getattr(args, "context_reconcile_only", False):
+        from .data_plane_task import _context_reconciliation_report
+
+        allowed = {"command", "func", "workspace", "worker_role", "output", "context_reconcile_only"}
+        if (args.worker_role != "context_analyzer" or any(
+                value not in (None, False, "", []) for key, value in vars(args).items() if key not in allowed)):
+            raise ConfigurationError("E_CONTEXT_RECONCILIATION_OPTIONS: report only accepts a context task directory")
+        output = _path_in_workspace(work_dir, args.output) if args.output else data_plane_receipt_path(
+            work_dir, "context_analyzer").parent
+        try:
+            result = _context_reconciliation_report(work_dir, config, output)
+        except (GameL10nError, ValueError, OSError, KeyError, TypeError):
+            raise ConfigurationError("E_CONTEXT_RECONCILIATION_INVALID") from None
+        print(json.dumps(result, ensure_ascii=False))
+        return 0
     runtime_isolation(work_dir, native_runtime(work_dir, required=True))
     purpose = getattr(args, "purpose", "")
     if not purpose and getattr(args, "image_review_from", None):
@@ -2432,8 +2458,9 @@ def cmd_native_runtime(args: argparse.Namespace) -> int:
 def cmd_native_model_match(args: argparse.Namespace) -> int:
     from .native_host import match_omp_model
 
-    result = match_omp_model(Path(args.workspace).resolve(), args.requested,
-                             provider=args.provider, eligible=args.eligible_model)
+    result = match_omp_model(Path(args.workspace).resolve(), args.requested or "",
+                             provider=args.provider, eligible=args.eligible_model,
+                             default_role=getattr(args, "default_role", None))
     print(json.dumps(result, ensure_ascii=False))
     return 0
 
@@ -4251,6 +4278,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         }, ensure_ascii=False))
         return 0
     config = load_config(work_dir)
+    context_checkpoint = None
     target_language_policy = public_target_language_policy(work_dir, config)
     image_localization = public_image_localization_state(work_dir)
     contract_base = config.get("sdk_root")
@@ -4557,6 +4585,31 @@ def cmd_status(args: argparse.Namespace) -> int:
                         state_issue_codes.append(context_issue)
                         action = "repair_invalid_workspace_state"
                     elif (
+                        context_state is not None
+                        and isinstance(context_state.get("source_inventory_fingerprint"), str)
+                        and context_state["source_inventory_fingerprint"] != inventory_state["primary_fingerprint"]
+                        and _context_state_valid(
+                            context_state, context_path, None,
+                            context_state["source_inventory_fingerprint"],
+                        )
+                    ):
+                        # This is completed work for another scope, not missing
+                        # analysis or proof of coverage of the active inventory.
+                        context_checkpoint = {
+                            "status": ("partial_other_inventory_scope"
+                                       if context_state["status"] == "user_accepted_partial"
+                                       else "completed_other_inventory_scope"),
+                            "source_inventory_fingerprint": context_state["source_inventory_fingerprint"],
+                            "active_inventory_fingerprint": inventory_state["primary_fingerprint"],
+                            "completed_parts": context_state["execution"]["completed_parts"],
+                            "total_parts": context_state["execution"]["total_parts"],
+                            "analyzed_segments": context_state.get("attestation", {}).get("segment_count"),
+                            "active_inventory_segments": inventory_state.get("primary_segments"),
+                            "dispatch_allowed": False,
+                        }
+                        state_issue_codes.append("CONTEXT_INVENTORY_SCOPE_MISMATCH")
+                        action = "reconcile_context_inventory_scope"
+                    elif (
                         context_state is None
                         or not _context_state_valid(
                             context_state,
@@ -4723,7 +4776,7 @@ def cmd_status(args: argparse.Namespace) -> int:
                 action = "repair_native_checkpoint_metadata"
                 state_issue_codes.extend(native_resume["issue_codes"])
     parallel_work = []
-    if (action == "analyze_complete_script_context"
+    if (action in {"analyze_complete_script_context", "reconcile_context_inventory_scope"}
             and sdk_activation.get("status") == "active" and native_resume is not None):
         # Prepared manifests retain their own input/context bindings. A missing
         # global context checkpoint must not hide independently runnable cohorts.
@@ -4795,6 +4848,7 @@ def cmd_status(args: argparse.Namespace) -> int:
                 "local_artifact": local_artifact,
                 "native_resume": native_resume,
                 "inventory_gate": inventory_gate,
+                "context_checkpoint": context_checkpoint,
                 "failure_queue": failure_resume,
                 "state_issue_codes": state_issue_codes,
                 "data_plane_task": _status_data_plane_task(work_dir, action),
@@ -5851,7 +5905,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     native_match = sub.add_parser("native-model-match", help="Find an exact OMP selector or candidates requiring confirmation")
     native_match.add_argument("--workspace", required=True)
-    native_match.add_argument("--requested", required=True)
+    from .model_policy import NATIVE_ROLE_FAMILIES
+    model_request = native_match.add_mutually_exclusive_group(required=True)
+    model_request.add_argument("--requested", help="Exact user model request; never replaced by a newer default")
+    model_request.add_argument("--default-role", choices=sorted(NATIVE_ROLE_FAMILIES),
+                               help="Resolve an unspecified role from approved compatible catalog versions; no fallback default")
     native_match.add_argument("--provider", help="Restrict results to this exact OMP provider")
     native_match.add_argument("--eligible-model", action="append", default=[],
                               help="Exact selector observed in effective operator grants; repeat to restrict candidates")
@@ -6408,6 +6466,10 @@ def build_parser() -> argparse.ArgumentParser:
     data_plane_prepare.add_argument(
         "--context-agreed-work-cohort", action="store_true",
         help="Analyze agreed eligible rows while unrelated unresolved display bindings stay held; does not enable delivery",
+    )
+    data_plane_prepare.add_argument(
+        "--context-reconcile-only", action="store_true",
+        help="Report exact reusable and pending context coverage without preparing or dispatching workers",
     )
     data_plane_prepare.add_argument(
         "--content-source-grant",
