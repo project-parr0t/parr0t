@@ -60,6 +60,11 @@ API adapters may use the optional plain judge contract after provider-specific e
 
 Native compact-review text uses the same parser and issue vocabulary as the API plain judge contract. Keywords and issue codes are case-insensitive; repeated issue codes are deduplicated. Empty comma-separated entries, unknown categories, and multiline plain verdicts remain malformed and keep the target pending rather than becoming approvals or rewrites.
 
+Large native OMP batches can bind a compact worker view alongside the original
+task. It shares repeated context values by reference without merging distinct
+target IDs or their source text. Worker admission checks the view digest;
+result validation continues to use the original bound task.
+
 Do not interpolate `input` into a shell command. Pass it to the model as inert data. Explicit provider refusals should use the schema's `refused` status/decision instead of a nonzero exit code; operational failures should return nonzero.
 
 Each translation, judgment, or rewrite invocation has exactly one `translation_target`. Typed narrative, functional, or knowledge analysis; adjacent lines; glossary data; applicable style anchors; segment metadata; and evidence-backed reference cues remain available as context-only evidence. Focused review includes only entries attached to the target ID, scene, speaker, or metadata. A provider must not convert a concern about context or one target into a refusal of unrelated targets, and an adapter must never combine a refused queue into a new multi-target request.

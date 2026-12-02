@@ -218,6 +218,25 @@ class PromptModelPolicyTests(unittest.TestCase):
         self.assertEqual(load_config(self.work)["model_policy"]["native_roles"]["rewrite"], "fixture/new-editor")
         self.assertEqual(launch_contract(self.work, "native-rewrite", ["fixture"])["model"], "fixture/new-editor")
 
+    def test_context_fallback_binds_exact_model_without_changing_primary_routes(self):
+        before = load_config(self.work)
+        self.bind(role_models={"context-fallback": self.model}, user_requested_models=True)
+        after = load_config(self.work)
+        self.assertEqual(after["routing"], before["routing"])
+        self.assertEqual(launch_contract(self.work, "native-context-fallback", ["fixture"])["model"], self.model)
+
+    def test_withdrawn_route_cannot_be_launched_and_old_route_model_stays_bound(self):
+        self.bind(role_models={"rewrite": "fixture/kept"}, user_requested_models=True)
+        configure_native_runtime(self.work, "omp", {"native-unused": "fixture/withdrawn"}, omp_isolation="prompt")
+        with self.assertRaisesRegex(ValueError, "USER_REQUEST_REQUIRED"):
+            self.bind(retired_routes=("native-unused",))
+        with self.assertRaisesRegex(ValueError, "ROUTE_STILL_CONFIGURED"):
+            self.bind(retired_routes=("native-rewrite",), user_requested_models=True)
+        self.bind(retired_routes=("native-unused",), user_requested_models=True)
+        with self.assertRaisesRegex(ValueError, "native route has no exact model"):
+            launch_contract(self.work, "native-unused", ["fixture"])
+        self.assertEqual(launch_contract(self.work, "native-rewrite", ["fixture"])["model"], "fixture/kept")
+
     def test_a_stale_native_binding_cannot_launch_the_wrong_requested_model(self):
         self.bind(role_models={"review-fallback": "fixture/old"}, user_requested_models=True)
         updated = apply_native_role_models(load_config(self.work), {"review-fallback": "fixture/new"})

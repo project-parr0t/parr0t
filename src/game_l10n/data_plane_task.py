@@ -4,12 +4,19 @@ import hashlib
 import json
 import os
 import re
+import runpy
 import stat
+import sys
+from contextlib import chdir, redirect_stderr, redirect_stdout
 from dataclasses import asdict, fields
 from pathlib import Path
 from typing import Any
 
 from .context_analysis import (
+    _BASE_SYSTEM_PROMPT,
+    _MODE_SYSTEM_PROMPTS,
+    _SCHEMAS,
+    CONTEXT_DISPOSITION_DETERMINISTIC_UI,
     CONTEXT_PREFLIGHT_POLICY_VERSION,
     CONTEXT_PREFLIGHT_SCHEMA,
     CONTEXT_STATE_SCHEMA,
@@ -26,6 +33,7 @@ from .context_analysis import (
     validate_context_part,
 )
 from .content_source_policy import (
+    direct_model_provenance,
     content_source_policy,
     validate_content_source_policy,
     validate_output_provenance,
@@ -43,6 +51,8 @@ from .errors import ConfigurationError, ControlEnvelopeIssueCodeError, ProviderE
 from .extractor_preparation import (
     ACTION as EXTRACTOR_PREPARATION_ACTION,
     ATTESTATION_PATH as EXTRACTOR_ATTESTATION_PATH,
+    DISPLAY_ATTESTATION_PATH,
+    DISPLAY_CAPABILITY,
     PURPOSE as EXTRACTOR_PREPARATION_PURPOSE,
     apply_extractor_requirements,
     require_extractor_preparation,
@@ -51,6 +61,7 @@ from .extractor_preparation import (
 from .formats import load_dataclass_list, read_segments
 from .image_localization import (
     SCOPE_PATH as IMAGE_SCOPE_PATH,
+    _ImageSources,
     public_image_localization_state,
     require_image_localization_requested,
     verify_image_localization_results,
@@ -334,6 +345,7 @@ def _write_context_manifest(
     semantic_route: str = "",
     runtime_model: str = "",
     source_policies: list[dict[str, Any]] | None = None,
+    reusable_inventory_fingerprints: frozenset[str] = frozenset(),
 ) -> tuple[Path, dict[str, Any]]:
     semantic = semantic_context_segments(segments, preflight)
     resolved_mode = (
@@ -372,9 +384,12 @@ def _write_context_manifest(
             original_policy = policies.get(binding.get("content_source_policy_digest"))
             if binding.get("content_source_policy_digest") is not None and original_policy is None:
                 continue
+            original_inventory = binding.get("source_inventory_fingerprint")
+            if original_inventory != source_inventory_fingerprint and original_inventory not in reusable_inventory_fingerprints:
+                continue
             expected_binding = _context_binding(
                 chunk,
-                source_inventory_fingerprint=source_inventory_fingerprint,
+                source_inventory_fingerprint=original_inventory,
                 resolved_context_mode=resolved_mode,
                 contract_fingerprints=contract_fingerprints,
                 localization=localization,
@@ -448,6 +463,20 @@ def _write_context_manifest(
                 }
             )
     units.sort(key=lambda item: int(item["source_index"]))
+    chunk_index = []
+    for unit in units:
+        body = json.dumps(unit, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        digest = hashlib.sha256(body).hexdigest()
+        chunk_path = work_dir / ".game-l10n/context-progress/chunks" / f"{digest}.json"
+        if chunk_path.resolve() != chunk_path:
+            raise ConfigurationError("E_CONTEXT_MANIFEST_INVALID: redirected chunk payload")
+        if not chunk_path.is_file():
+            _atomic_bytes(chunk_path, body)
+        chunk_index.append({
+            "binding_id": unit["binding_id"],
+            "initial_status": unit["initial_status"],
+            "payload_sha256": digest,
+        })
     unsigned = {
         "schema": CONTEXT_WORK_MANIFEST_SCHEMA,
         "source_inventory_fingerprint": source_inventory_fingerprint,
@@ -472,7 +501,7 @@ def _write_context_manifest(
         "source_records": len(segments),
         "semantic_records": len(semantic),
         "deterministic_records": len(segments) - len(semantic),
-        "chunks": units,
+        "chunks": chunk_index,
     }
     manifest = {**unsigned, "manifest_id": stable_hash(unsigned)}
     path = (
@@ -483,7 +512,7 @@ def _write_context_manifest(
         / f"{manifest['manifest_id']}.json"
     )
     _atomic_json(path, manifest)
-    return path, manifest
+    return path, {**manifest, "chunks": units}
 
 DATA_PLANE_PROFILES: dict[str, dict[str, str]] = {
     "source_probe": {
@@ -709,6 +738,8 @@ def _sdk_image_candidates(
     work_dir: Path, config: dict[str, Any] | None = None,
     sdk_activation: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], set[str]] | None:
+    from .extractor_preparation import IMAGE_CANDIDATE_ATTESTATION_PATH, IMAGE_CANDIDATE_SCHEMA
+
     if not (work_dir / "inputs/image-inspection-candidates.json").is_file():
         return None
     try:
@@ -717,6 +748,15 @@ def _sdk_image_candidates(
             config = load_config(work_dir)
         if "bounded-image-font-candidate-discovery" not in (config.get("extractor_requirements") or {}).get("required_capabilities", []):
             return None
+        scoped_evidence = work_dir / IMAGE_CANDIDATE_ATTESTATION_PATH
+        if scoped_evidence.is_file():
+            try:
+                scoped = json.loads(scoped_evidence.read_bytes())
+                if (scoped.get("schema") == IMAGE_CANDIDATE_SCHEMA
+                        and scoped.get("selection_sha256") == stable_hash(config["sdk_selection"])):
+                    return _validated_image_candidate_preparation(work_dir, config, scoped)
+            except (ConfigurationError, OSError, ValueError, KeyError, TypeError, AttributeError):
+                pass
         evidence = json.loads((work_dir / EXTRACTOR_ATTESTATION_PATH).read_text(encoding="utf-8"))
         activation = sdk_activation if sdk_activation is not None else evidence["binding"]["activation"]
         require_extractor_preparation(work_dir, config, activation)
@@ -982,22 +1022,281 @@ def _image_inventory_candidates(
     return discovery, inputs
 
 
+
+
 def _operational_failure_path(relay_path: Path, task_id: str) -> Path:
     return relay_path.with_name(f"operational-failure-{task_id}.json")
 
 
+def _recover_context_seed_scope(work_dir: Path, task: dict, priority: dict) -> tuple[dict, list[Segment]]:
+    issue = "E_CONTEXT_FALLBACK_SCOPE_INVALID"
+    manifest_path, preflight_path, inventory_path = (
+        (work_dir / task[key]).resolve()
+        for key in ("input_context_manifest", "input_context_preflight", "input_inventory")
+    )
+    if (not all(is_within(path, work_dir) for path in (manifest_path, preflight_path, inventory_path))
+            or _digest(manifest_path) != task["context_manifest_sha256"]
+            or _digest(preflight_path) != task["context_preflight_sha256"]):
+        raise ConfigurationError(issue)
+    _, manifest = _load_context_manifest(work_dir, task)
+    preflight = json.loads(preflight_path.read_bytes())
+    ids = {target for chunk in manifest["chunks"] for target in chunk["binding"]["ordered_evidence_ids"]}
+    ids.update(row["target_id"] for row in preflight["overrides"])
+    segments = [segment for segment in read_segments(inventory_path) if segment.id in ids]
+    targets = {segment.id: hashlib.sha256(segment.source.encode("utf-8")).hexdigest() for segment in segments}
+    fingerprint = stable_hash([priority["sha256"], "context-seeds", targets])
+    if (len(targets) != len(ids) or len(segments) != manifest["source_records"]
+            or not task["output_artifact"].endswith(f"/missing-dialogue-{fingerprint}/context-pack.json")
+            or any(priority["targets"].get(key) != digest for key, digest in targets.items())
+            or build_context_preflight(segments) != preflight):
+        raise ConfigurationError(issue)
+    return {**priority, "sha256": fingerprint, "targets": targets}, segments
+
+
+def _context_denial_without_host_admission(work_dir: Path, relay_path: Path) -> bool:
+    from .native_runtime import _load_launch_evidence, _omp_admission_path
+
+    _, binding, ledger = _load_launch_evidence(work_dir, relay_path)
+    if (not binding.get("worker_dispatches") or ledger["workers"]
+            or ledger.get("issue_code") != "E_NATIVE_WORKER_MODEL_UNAVAILABLE"
+            or ledger.get("model_failure_code") != "host_dispatch_denied"):
+        return False
+    fingerprint = _digest(relay_path)
+    for task in binding["tasks"]:
+        path = _omp_admission_path(work_dir, fingerprint, task)
+        if os.path.lexists(path) or any(path.parent.glob(f"{path.name}.failed-*")):
+            return False
+    return True
+
+
+def _context_admission_recovery(
+    work_dir, proof, prior, prior_receipt, prior_receipt_path, *, unobserved_denial=False,
+):
+    from .native_pass import (
+        _load_task_manifest, _native_control_plan_fingerprint, _validated_native_wave_relay_receipt,
+    )
+    from .native_runtime import _ledger_path, _load_launch_evidence
+
+    issue = "E_CONTEXT_RECOVERY_PROOF_INVALID"
+    execution = prior_receipt.get("execution", {})
+    before = prior.get("launch_contract") or {}
+    required_issue = "E_NATIVE_WORKER_MODEL_UNAVAILABLE" if unobserved_denial else "E_NATIVE_WORKER_NOT_STARTED"
+    if (prior_receipt.get("issue_codes") != [required_issue]
+            or execution.get("complete") is not True or execution.get("started_workers") != 0
+            or not before or before.get("host") != "omp"):
+        raise ConfigurationError(issue)
+    relay, after, _ = _load_launch_evidence(work_dir, proof)
+    if (relay.get("schema") != "parr0t.native-wave-relay.v1"
+            or any(after.get(key) != before.get(key) for key in (
+                "host", "model", "transport", "message_isolation", "host_policy_fingerprint",
+            )) or _ledger_path(work_dir, proof).stat().st_mtime_ns <= prior_receipt_path.stat().st_mtime_ns):
+        raise ConfigurationError(issue)
+    launch = native_launch_summary(work_dir, proof)
+    if launch["issue_codes"] or not launch["started_workers"]:
+        raise ConfigurationError(issue)
+    require_native_workers_ended(work_dir, proof, require_terminal_evidence=True)
+    manifest = _load_task_manifest(work_dir, work_dir / relay["manifest"])
+    receipt = _validated_native_wave_relay_receipt(
+        work_dir, _native_control_plan_fingerprint(manifest), relay["wave"],
+        manifest=manifest, launch_evidence=launch,
+    )
+    if receipt.get("issue_codes") or work_dir / receipt["dispatch"] != proof:
+        raise ConfigurationError(issue)
+    return receipt["receipt_fingerprint"]
+
+
+def _context_finalizer_recovery(receipt: dict, *, repaired_scope: bool = False) -> bool:
+    execution = receipt.get("execution", {})
+    counts = receipt.get("counts", {})
+    required = execution.get("required_workers")
+    if not (
+        execution.get("complete") is True
+        and counts.get("total", 0) > 0 and counts.get("success") == counts["total"]
+        and counts.get("error") == counts.get("pending") == 0
+    ):
+        return False
+    if (repaired_scope and receipt.get("issue_codes") == ["task_incomplete"]
+            and execution.get("finalizer_started") is True and execution.get("finalizer_terminal") is True):
+        return required == execution.get("started_workers") == execution.get("terminal_workers") == 0
+    return (
+        receipt.get("issue_codes") == ["relay_execution_incomplete"]
+        and type(required) is int and required > 0
+        and execution.get("started_workers") == execution.get("terminal_workers") == required
+        and execution.get("finalizer_started") is False and execution.get("finalizer_terminal") is False
+    )
+
+
+def _context_fallback_recovery_width(receipt, baseline):
+    execution = receipt.get("execution", {})
+    required = execution.get("required_workers")
+    started = execution.get("started_workers")
+    unstarted = execution.get("terminal_unstarted_slots")
+    success = receipt.get("counts", {}).get("success")
+    if (receipt.get("issue_codes") not in (["relay_execution_incomplete"], ["E_NATIVE_WORKER_NOT_STARTED"])
+            or execution.get("complete") is not True
+            or type(required) is not int or type(started) is not int or not 0 <= started < required
+            or required < 2 or execution.get("terminal_workers") != started
+            or execution.get("unterminated_slots") or execution.get("unstarted_slots")
+            or not isinstance(unstarted, list) or len(unstarted) != required - started
+            or any(type(slot) is not int or not 1 <= slot <= required for slot in unstarted)
+            or len(set(unstarted)) != len(unstarted) or type(success) is not int):
+        return None
+    if started == 0:
+        return 1 if success == baseline else None
+    return started if success > baseline else None
+
+
+def _context_host_policy_recovery_width(binding, receipt, runtime, baseline, *, newer_admission=False):
+    execution = receipt.get("execution", {})
+    required = execution.get("required_workers")
+    policy = runtime.get("host_policy_fingerprint")
+    if (binding.get("host") != "omp" or runtime.get("host") != "omp"
+            or binding.get("transport", "collaboration") != "collaboration"
+            or runtime.get("transport", "collaboration") != "collaboration"
+            or not binding.get("model") or runtime.get("models", {}).get(binding.get("route")) != binding["model"]
+            or not policy or (policy == binding.get("host_policy_fingerprint") and not newer_admission)
+            or execution.get("complete") is not True or execution.get("started_workers") != 0
+            or execution.get("terminal_workers") != 0 or execution.get("unterminated_slots")
+            or execution.get("unstarted_slots") or type(required) is not int or required < 1
+            or execution.get("terminal_unstarted_slots") != list(range(1, required + 1))
+            or receipt.get("counts", {}).get("success") != baseline):
+        return None
+    return 1 if newer_admission else required
+
+
+def _compacted_context_ceiling(task, receipt):
+    old = task.get("context_chunk_chars")
+    execution = receipt.get("execution", {})
+    if (type(old) is not int or old <= MIN_CONTEXT_CHUNK_CHARS
+            or task.get("compacted_context_input")
+            or receipt.get("issue_codes") != ["context_execution_incomplete"]
+            or execution.get("complete") is not True or not execution.get("started_workers")
+            or receipt.get("counts", {}).get("success") != 0):
+        raise ConfigurationError("E_CONTEXT_INPUT_REPAIR_INVALID")
+    return max(MIN_CONTEXT_CHUNK_CHARS, old // 2)
+
+
 ENGINE_MEDIA_BINDINGS_PURPOSE = "engine_media_bindings"
+IMAGE_COHORT_DRAFT_PURPOSE = "image_cohort_draft"
 IMAGE_COHORT_REVIEW_PURPOSE = "image_cohort_visual_review"
+IMAGE_COHORT_REVISION_PURPOSE = "image_cohort_revision"
 LOCALE_LOCAL_PACKAGE_PURPOSE = "locale_local_package"
 VERIFIED_PARTIAL_PACKAGE_PURPOSE = "verified_partial_local_package"
 _PURPOSE_ROLES = {
     EXTRACTOR_PREPARATION_PURPOSE: "source_probe",
     ENGINE_MEDIA_BINDINGS_PURPOSE: "image_ui_inventory",
+    IMAGE_COHORT_DRAFT_PURPOSE: "image_localizer",
     IMAGE_COHORT_REVIEW_PURPOSE: "image_localizer",
+    IMAGE_COHORT_REVISION_PURPOSE: "image_localizer",
     LOCALE_PROBE_PURPOSE: "source_probe",
     LOCALE_LOCAL_PACKAGE_PURPOSE: "source_probe",
     VERIFIED_PARTIAL_PACKAGE_PURPOSE: "source_probe",
 }
+
+
+def _reviewed_package_binding(work_dir: Path, input_path: Path) -> dict[str, Any]:
+    from .coverage import require_inventory_attestation
+
+    binding = json.loads(input_path.read_bytes())
+    inventory = work_dir / binding["inventory"]
+    result = work_dir / binding["result"]
+    if (binding.get("schema") != "parr0t.reviewed-text-package-input.v1"
+            or type(binding.get("reviewed")) is not int or binding["reviewed"] < 0
+            or not (binding["reviewed"] or binding.get("user_accepted"))
+            or any(path.resolve() != path or not is_within(path, work_dir) for path in (inventory, result))
+            or _digest(result) != binding["result_sha256"]):
+        raise ConfigurationError("E_REVIEWED_TEXT_PACKAGE_INPUT")
+    state = require_inventory_attestation(work_dir, inventory)
+    if (not state.get("user_display_skip") or state["user_display_skip"] != binding.get("display_skip")
+            or state["primary_fingerprint"] != binding.get("inventory_fingerprint")):
+        raise ConfigurationError("E_REVIEWED_TEXT_PACKAGE_INPUT")
+    _package_user_approval_rows(work_dir, binding)
+    return {**binding, "inventory_sha256": _digest(inventory)}
+
+
+def _package_user_approval_rows(
+    work_dir: Path, binding: dict[str, Any], *, appended_only: bool = False,
+) -> dict[str, str]:
+    if "user_accepted" not in binding:
+        return {}
+    count = binding["user_accepted"]
+    if type(count) is not int or count < 1:
+        raise ConfigurationError("E_REVIEWED_TEXT_PACKAGE_INPUT")
+    reference = binding.get("acceptance_receipt", {})
+    path = work_dir / reference.get("path", "")
+    if (path.resolve() != path or not is_within(path, work_dir)
+            or not path.is_file() or _digest(path) != reference.get("sha256")):
+        raise ConfigurationError("E_REVIEWED_TEXT_PACKAGE_INPUT")
+    proof = json.loads(path.read_bytes())
+    targets = proof.get("targets")
+    if not isinstance(targets, dict) or len(targets) != count:
+        raise ConfigurationError("E_REVIEWED_TEXT_PACKAGE_INPUT")
+    if proof.get("schema") == "parr0t.integrity-snapshot-user-acceptance.v1":
+        if (binding.get("current_snapshot") is not True or binding.get("base_package")
+                or proof.get("inventory_fingerprint") != binding["inventory_fingerprint"]
+                or proof.get("result_sha256") != binding["result_sha256"]):
+            raise ConfigurationError("E_REVIEWED_TEXT_PACKAGE_INPUT")
+        return targets
+    reference = binding.get("base_package", {})
+    path = work_dir / reference.get("path", "")
+    if (proof.get("schema") != "parr0t.same-model-user-acceptance.v1"
+            or path.resolve() != path or not is_within(path, work_dir)
+            or not path.is_file() or _digest(path) != reference.get("sha256")):
+        raise ConfigurationError("E_REVIEWED_TEXT_PACKAGE_INPUT")
+    appended = proof.get("appended", list(targets))
+    if (not isinstance(appended, list) or not appended or any(not isinstance(item, str) for item in appended)
+            or len(set(appended)) != len(appended) or not set(appended).issubset(targets)):
+        raise ConfigurationError("E_REVIEWED_TEXT_PACKAGE_INPUT")
+    if appended_only:
+        return {key: targets[key] for key in appended}
+    return targets
+
+
+def _check_reviewed_text_archive(work_dir: Path, artifact: Path, binding: dict[str, Any]) -> None:
+    from zipfile import ZipFile
+
+    from .coverage import _inventory_document
+    from .filesystem_package import validate_filesystem_package
+    from .formats import read_translation_results
+    from .native_review import _approved_package_row
+    from .release_checkpoint import CHECKPOINT_NAME, LOCAL_INTEGRITY_SCHEMA
+
+    if (_digest(work_dir / binding["inventory"]) != binding["inventory_sha256"]
+            or _digest(work_dir / binding["result"]) != binding["result_sha256"]):
+        raise ConfigurationError("E_REVIEWED_TEXT_PACKAGE_INPUT")
+    package = validate_filesystem_package(artifact)
+    with ZipFile(artifact) as archive:
+        checkpoint = json.loads(archive.read(CHECKPOINT_NAME))
+        payload_names = [name for name in archive.namelist() if name.startswith("payload/")]
+    rows = read_translation_results(work_dir / binding["result"])
+    user_rows = _package_user_approval_rows(work_dir, binding)
+    entries = checkpoint["entries"]
+    if (len(rows) != binding["reviewed"] + len(user_rows)
+            or set(user_rows) != {row.segment_id for row in rows if row.status == "accepted_unreviewed"}):
+        raise ConfigurationError("E_REVIEWED_TEXT_PACKAGE_BINDING")
+    if binding.get("current_snapshot") is True:
+        # Only older snapshots allowed omission of an entire unavailable file.
+        files = {name.removeprefix("payload/") for name in payload_names}
+        selected = {row.segment_id for row in rows}
+        document = _inventory_document(work_dir / binding["inventory"])
+        included = {
+            row["id"] for row in document.active_rows
+            if row["id"] in selected and row["metadata"].get("file") in files
+        }
+        if binding.get("require_selected_files") is True:
+            if included != selected:
+                raise ConfigurationError("E_REVIEWED_TEXT_PACKAGE_BINDING")
+        else:
+            rows = [row for row in rows if row.segment_id in included]
+    if (package["checkpoint_schema"] != LOCAL_INTEGRITY_SCHEMA
+            or not checkpoint["release_id"].startswith("partial-")
+            or checkpoint["source_inventory"]["fingerprint"] != binding["inventory_fingerprint"]
+            or len(entries) != len(rows)
+            or any(entry["id"] != row.segment_id or entry["target"] != row.text
+                   or entry["source_sha256"] != hashlib.sha256(row.source.encode("utf-8")).hexdigest()
+                   or entry["status"] != row.status or not _approved_package_row(work_dir, row, user_rows)
+                   for entry, row in zip(entries, rows))):
+        raise ConfigurationError("E_REVIEWED_TEXT_PACKAGE_BINDING")
 
 
 def data_plane_receipt_path(work_dir: Path, worker_role: str, *, purpose: str = "") -> Path:
@@ -1007,6 +1306,385 @@ def data_plane_receipt_path(work_dir: Path, worker_role: str, *, purpose: str = 
     if purpose and _PURPOSE_ROLES.get(purpose) != worker_role:
         raise ConfigurationError("E_DATA_PLANE_TASK_PURPOSE: unsupported bound worker purpose")
     return work_dir / ".game-l10n" / "data-plane" / (purpose or worker_role) / "receipt.json"
+
+
+def _data_plane_relay_receipt_path(
+    work_dir: Path, relay: dict[str, Any], task: dict[str, Any],
+) -> Path:
+    if task.get("verified_partial_package", {}).get("user_accepted") or task.get("sdk_operation") or task.get(
+        "image_inspection_requested_scope"
+    ):
+        stage = (work_dir / relay["task_path"]).parent
+        if stage.parent.name == "launch-revisions":
+            stage = stage.parent.parent
+        return stage / "receipt.json"
+    return data_plane_receipt_path(work_dir, relay["worker_role"], purpose=task.get("purpose", ""))
+
+
+def _cached_preview_discovery(work_dir: Path, roots: list[str]) -> tuple[dict[str, Any], dict[str, str]]:
+    from .image_localization import _current_scope
+
+    stage = data_plane_receipt_path(work_dir, "image_ui_inventory").parent
+    _, task = _load_bound_data_plane_relay(work_dir, _active_data_plane_dir(stage) / "relay.json")
+    scope = _current_scope(work_dir)
+    if (not scope or task.get("source_roots") != roots or task.get("purpose")
+            or task.get("image_inspection_requested_scope") or not task.get("input_image_candidates")):
+        raise ConfigurationError("E_IMAGE_COHORT_BASE_REQUIRED")
+    path = (work_dir / task["input_image_candidates"]).resolve()
+    if not is_within(path, work_dir) or _digest(path) != task["input_image_candidates_sha256"]:
+        raise ConfigurationError("E_IMAGE_CANDIDATE_INPUT_CHANGED")
+    discovery = json.loads(path.read_bytes())
+    if stable_hash(discovery) != scope.get("candidate_discovery", {}).get("digest"):
+        raise ConfigurationError("E_IMAGE_COHORT_BASE_REQUIRED")
+    return discovery, {
+        "input_image_candidates": task["input_image_candidates"],
+        "input_image_candidates_sha256": task["input_image_candidates_sha256"],
+        "input_image_inventory": scope["inventory_path"],
+        "input_image_inventory_sha256": scope["inventory_sha256"],
+    }
+
+
+def _selected_image_candidates(task: dict[str, Any]) -> dict[int, dict[str, str]] | None:
+    assets = task["bound_local_assets"]
+    if "image_candidate_ordinals" in task:
+        return dict(zip(task["image_candidate_ordinals"], assets, strict=True))
+    if preview := task.get("image_preview"):
+        return {n: assets[n - 1] for sheet in preview["sheets"] for n in sheet["asset_ordinals"]}
+    return None
+
+
+def _image_cohort_observations(
+    work_dir: Path, task: dict[str, Any], artifact_paths: list[str],
+    coverage: dict[str, Any], positives: dict[str, Any], *, sealing: bool = False,
+) -> set[str] | None:
+    name = task.get("image_cohort_observations")
+    if name not in artifact_paths:
+        return None
+    error = "E_IMAGE_COHORT_OBSERVATIONS_INVALID"
+    path = work_dir / name
+    body = path.read_bytes()
+    payload = json.loads(body)
+    sidecar = path.with_suffix(".sha256.txt")
+    digest = hashlib.sha256(body).hexdigest()
+    if (path.resolve() != path or (sidecar.exists() and sidecar.read_text(encoding="ascii") != digest)
+            or (not sealing and not sidecar.is_file()) or not isinstance(payload, dict)
+            or set(payload) != {"schema", "task_id", "records"}
+            or payload["schema"] != "parr0t.image-cohort-observations.v1" or payload["task_id"] != task["task_id"]
+            or not isinstance(payload["records"], list)):
+        raise ConfigurationError(error)
+    selected = _selected_image_candidates(task)
+    if selected is None:
+        raise ConfigurationError(error)
+    ordinals = set(selected)
+    partitions: dict[str, set[str]] = {key: set() for key in ("confirmed", "no_text", "uncertain", "unexamined")}
+    for item in payload["records"]:
+        if (not isinstance(item, dict) or set(item) != {"ordinal", "decision"}
+                or type(item["ordinal"]) is not int or item["ordinal"] not in ordinals
+                or not isinstance(item["decision"], str) or item["decision"] not in partitions):
+            raise ConfigurationError(error)
+        ordinal = item["ordinal"]
+        ordinals.remove(ordinal)
+        partitions[item["decision"]].add(selected[ordinal]["path"])
+    if (ordinals or partitions["confirmed"] != positives.keys()
+            or len(partitions["no_text"]) != coverage["non_ui_asset_count"]
+            or len(partitions["uncertain"]) != coverage["uncertain_asset_count"]
+            or len(partitions["unexamined"]) != coverage.get("unexamined_asset_count", 0)):
+        raise ConfigurationError(error)
+    if sealing:
+        _atomic_bytes(sidecar, digest.encode("ascii"))
+    return partitions["no_text"]
+
+
+def _image_cohort_report(
+    work_dir: Path, task: dict[str, Any], artifact: Path,
+    *, checked_sources: _ImageSources | None = None,
+) -> tuple[dict[str, Any], dict[str, str], dict[str, dict[str, Any]]]:
+    from .image_localization import _validate_inventory
+
+    _, report, _, sources = _validate_inventory(
+        work_dir, artifact, [Path(item) for item in task["source_roots"]], checked_sources=checked_sources,
+    )
+    bound = task["bound_local_assets"]
+    selected = _selected_image_candidates(task)
+    if selected is not None:
+        bound = selected.values()
+    allowed = {entry["path"]: entry["sha256"] for entry in bound}
+    found = {str((sources.roots[row["source_root_index"]] / row["relative_path"]).resolve()): row
+             for row in report["assets"]}
+    coverage = report["coverage"]
+    if (coverage.get("requested_scope") != task["image_inspection_requested_scope"]
+            or coverage["candidate_asset_count"] > len(allowed) or len(found) != len(report["assets"])
+            or any(allowed.get(path) != row["source_sha256"] for path, row in found.items())):
+        raise ConfigurationError("E_IMAGE_INSPECTION_SCOPE_INVALID")
+    return coverage, allowed, found
+
+
+def _collect_image_cohorts(work_dir: Path, base: Path, cohorts: list[Path]) -> dict[str, Any]:
+    from .image_localization import (
+        INVENTORY_SCHEMA, _current_scope, _image_sources, _validate_inventory, _verify_image_ui_inventory,
+    )
+
+    _, base_task = _load_bound_data_plane_relay(work_dir, base)
+    if (base_task["worker_role"] != "image_ui_inventory" or base_task.get("purpose")
+            or base_task.get("image_inspection_requested_scope") or not base_task.get("input_image_candidates")):
+        raise ConfigurationError("E_IMAGE_COHORT_BASE_REQUIRED")
+    discovery_path = (work_dir / base_task["input_image_candidates"]).resolve()
+    if not is_within(discovery_path, work_dir) or _digest(discovery_path) != base_task["input_image_candidates_sha256"]:
+        raise ConfigurationError("E_IMAGE_CANDIDATE_INPUT_CHANGED")
+    discovery = json.loads(discovery_path.read_bytes())
+    roots = [Path(path) for path in base_task["source_roots"]]
+    sources = _image_sources(work_dir, roots)
+    scope = _current_scope(work_dir, checked_sources=sources)
+    if not scope or stable_hash(discovery) != scope.get("candidate_discovery", {}).get("digest"):
+        raise ConfigurationError("E_IMAGE_COHORT_BASE_REQUIRED")
+    candidates = {row["path"]: row["sha256"] for row in discovery["bound_local_assets"]}
+    _, previous, _, _ = _validate_inventory(
+        work_dir, work_dir / scope["inventory_path"], roots, checked_sources=sources,
+    )
+    found = {str((sources.roots[row["source_root_index"]] / row["relative_path"]).resolve()): row
+             for row in previous["assets"]}
+    previous_ids: set[str] = set()
+    if previous["method"] == "sealed_image_cohort_join":
+        prior_index = (work_dir / scope["inventory_path"]).with_suffix(".cohorts.json")
+        prior_ids = json.loads(prior_index.read_bytes())
+        if (not isinstance(prior_ids, list) or any(not isinstance(item, str) for item in prior_ids)
+                or stable_hash([scope["candidate_discovery"]["digest"], sorted(prior_ids)])
+                != previous["implementation_fingerprint"]):
+            raise ConfigurationError("E_IMAGE_COHORT_BINDING_INVALID")
+        previous_ids.update(prior_ids)
+    negative: set[str] = set()
+    observed_no_text: set[str] = set()
+    sealed = set()
+    recovered = 0
+    for relay_path in cohorts:
+        relay, task = _load_bound_data_plane_relay(work_dir, relay_path)
+        if (not task.get("image_inspection_requested_scope") or task["source_roots"] != base_task["source_roots"]
+                or task["image_inspection_requested_scope"] != discovery["requested_scope"] or relay["task_id"] in sealed):
+            raise ConfigurationError("E_IMAGE_COHORT_BINDING_INVALID")
+        receipt_path = _data_plane_relay_receipt_path(work_dir, relay, task)
+        receipt = json.loads(receipt_path.read_bytes())
+        artifact = work_dir / task["output_artifact"]
+        expected = task["output_artifact"]
+        if (receipt.get("task_id") != relay["task_id"] or not receipt.get("execution", {}).get("complete")):
+            raise ConfigurationError("E_IMAGE_COHORT_BINDING_INVALID")
+        observations = task.get("image_cohort_observations")
+        recovering = (
+            observations is not None and receipt.get("status") == "error"
+            and receipt.get("issue_codes") == ["malformed_response", "invalid_envelope_issue_codes"]
+            and receipt.get("artifact_paths") == []
+        )
+        if recovering:
+            if _relay_execution_summary(work_dir, relay) != receipt["execution"]:
+                raise ConfigurationError("E_IMAGE_COHORT_BINDING_INVALID")
+            if "launch_contract" in relay:
+                require_native_workers_ended(work_dir, relay_path)
+                if native_launch_evidence(work_dir, relay_path)["issue_codes"]:
+                    raise ConfigurationError("E_IMAGE_COHORT_BINDING_INVALID")
+            paths = [expected, observations]
+            if any((work_dir / name).resolve() != work_dir / name or not (work_dir / name).is_file()
+                   for name in paths):
+                raise ConfigurationError("E_IMAGE_COHORT_BINDING_INVALID")
+            observation_digest = _digest(work_dir / observations)
+            recovery = {"task_id": relay["task_id"], "rejected_receipt_sha256": _digest(receipt_path),
+                        "report_sha256": _digest(artifact), "observations_sha256": observation_digest}
+            recovery_path = artifact.with_suffix(".recovered-cohort.json")
+            if (recovery_path.resolve() != recovery_path
+                    or (recovery_path.exists() and json.loads(recovery_path.read_bytes()) != recovery)):
+                raise ConfigurationError("E_IMAGE_COHORT_BINDING_INVALID")
+        else:
+            paths = receipt.get("artifact_paths", [])
+            if (receipt.get("status") != "partial" or expected not in paths
+                    or artifact.with_suffix(".sha256.txt").read_text(encoding="ascii") != _digest(artifact)):
+                raise ConfigurationError("E_IMAGE_COHORT_BINDING_INVALID")
+        coverage, allowed, positives = _image_cohort_report(work_dir, task, artifact, checked_sources=sources)
+        if recovering and coverage["candidate_asset_count"] != len(allowed):
+            raise ConfigurationError("E_IMAGE_COHORT_BINDING_INVALID")
+        if any(candidates.get(path) != digest for path, digest in allowed.items()):
+            raise ConfigurationError("E_IMAGE_COHORT_BINDING_INVALID")
+        if any(_digest(Path(path)) != digest for path, digest in allowed.items() if path not in positives):
+            raise ConfigurationError("E_IMAGE_CANDIDATE_DISCOVERY_STALE")
+        if any(path in negative or (path in found and found[path] != row) for path, row in positives.items()):
+            raise ConfigurationError("E_IMAGE_COHORT_CONFLICT")
+        found.update(positives)
+        counts = receipt["counts"]
+        examined_no_text = _image_cohort_observations(work_dir, task, paths, coverage, positives, sealing=recovering)
+        if examined_no_text is not None:
+            observed_no_text.update(examined_no_text)
+        if examined_no_text is None and (
+            counts.get("success", 0) == len(allowed) == coverage["candidate_asset_count"]
+            and not counts.get("error") and not counts.get("pending") and coverage["declared_complete"]
+            and not coverage["uncertain_asset_count"] and not coverage.get("unexamined_asset_count", 0)
+        ):
+            examined_no_text = allowed.keys() - positives.keys()
+        if examined_no_text is not None:
+            if found.keys() & examined_no_text:
+                raise ConfigurationError("E_IMAGE_COHORT_CONFLICT")
+            negative.update(examined_no_text)
+        if recovering:
+            if recovery["report_sha256"] != _digest(artifact) or observation_digest != _digest(work_dir / observations):
+                raise ConfigurationError("E_IMAGE_COHORT_BINDING_INVALID")
+            _atomic_json(recovery_path, recovery)
+            recovered += 1
+        sealed.add(relay["task_id"])
+    if not previous_ids.issubset(sealed):
+        raise ConfigurationError("E_IMAGE_COHORT_PREDECESSOR_REQUIRED")
+    raster_formats = {".png", ".webp", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".ico"}
+    witnessed = {(Path(path).suffix.casefold(), candidates[path]) for path in observed_no_text}
+    contradicted = {candidates[path] for path in found}
+    identical_no_text = 0
+    for path, digest in candidates.items():
+        if path in found or path in negative or digest in contradicted:
+            continue
+        target = Path(path)
+        suffix = target.suffix.casefold()
+        if suffix in raster_formats and (suffix, digest) in witnessed:
+            if target.resolve() != target or _digest(target) != digest:
+                raise ConfigurationError("E_IMAGE_CANDIDATE_DISCOVERY_STALE")
+            negative.add(path)
+            identical_no_text += 1
+    total = len(candidates) + len(discovery["unexamined_sources"])
+    pending = total - len(found) - len(negative)
+    joined = {
+        "schema": INVENTORY_SCHEMA, "method": "sealed_image_cohort_join",
+        "implementation_fingerprint": stable_hash([scope["candidate_discovery"]["digest"], sorted(sealed)]),
+        "coverage": {"requested_scope": discovery["requested_scope"], "declared_complete": pending == 0,
+                     "candidate_asset_count": total, "confirmed_ui_text_asset_count": len(found),
+                     "non_ui_asset_count": len(negative), "uncertain_asset_count": 0, "unexamined_asset_count": pending},
+        "assets": [found[path] for path in candidates if path in found],
+    }
+    output = work_dir / ".game-l10n/image-cohort-joins" / (stable_hash(joined) + ".json")
+    if output.resolve() != output:
+        raise ConfigurationError("E_IMAGE_COHORT_BINDING_INVALID")
+    _atomic_json(output, joined)
+    _atomic_bytes(output.with_suffix(".cohorts.json"), json.dumps(sorted(sealed)).encode("utf-8"))
+    result = _verify_image_ui_inventory(
+        work_dir, output, game_roots=roots, candidate_discovery=discovery,
+        checked_sources=sources, previous_scope=scope,
+    )
+    formats: dict[str, int] = {}
+    source_kinds: dict[str, int] = {}
+    for row in joined["assets"]:
+        label = row["format"].casefold()
+        label = label if label in {"png", "webp", "jpg", "jpeg", "gif", "bmp", "tif", "tiff"} else "other"
+        formats[label] = formats.get(label, 0) + 1
+        kind = "loose_source" if sources.roots[row["source_root_index"]] in sources.game_roots else "derived_source"
+        source_kinds[kind] = source_kinds.get(kind, 0) + 1
+    outstanding = [index for index, asset in enumerate(candidates, 1) if asset not in found and asset not in negative]
+    return {**result, "classified_assets": len(found) + len(negative), "unexamined_assets": pending,
+            "sealed_cohorts": len(sealed), "recovered_cohorts": recovered, "target_formats": formats,
+            "target_source_kinds": source_kinds,
+            "identical_no_text_reuses": identical_no_text,
+            "unexamined_candidate_ordinals": outstanding}
+
+
+def _selected_image_draft_scope(work: Path, scope: dict, ordinals: list[int]) -> dict:
+    inventory_path = work / scope["inventory_path"]
+    if (inventory_path.resolve() != inventory_path or not is_within(inventory_path, work)
+            or _digest(inventory_path) != scope["inventory_sha256"]):
+        raise ConfigurationError("E_IMAGE_SCOPE_STALE")
+    inventory = json.loads(inventory_path.read_bytes())
+    assets = inventory["assets"]
+    if not ordinals or any(type(n) is not int or not 1 <= n <= len(assets) for n in ordinals
+                           ) or ordinals != sorted(set(ordinals)):
+        raise ConfigurationError("E_IMAGE_COHORT_DRAFT_REQUIRED")
+    selected = [assets[n - 1] for n in ordinals]
+    subset = {**inventory, "assets": selected, "coverage": {
+        "requested_scope": inventory["coverage"]["requested_scope"], "declared_complete": False,
+        "candidate_asset_count": len(selected), "confirmed_ui_text_asset_count": len(selected),
+        "non_ui_asset_count": 0, "uncertain_asset_count": 0, "unexamined_asset_count": 0,
+    }}
+    path = work / ".game-l10n/image-cohort-draft-subsets" / (stable_hash(subset) + ".json")
+    if path.resolve() != path or (path.exists() and json.loads(path.read_bytes()) != subset):
+        raise ConfigurationError("E_IMAGE_SCOPE_STALE")
+    if not path.exists():
+        _atomic_json(path, subset)
+    return {**scope, "inventory_path": _relative(work, path), "inventory_sha256": _digest(path),
+            "target_count": len(selected), "region_count": sum(len(row["text_regions"]) for row in selected)}
+
+
+def _png_draft_progress(work_dir: Path, task: dict[str, Any]) -> dict[str, Any]:
+    binding = task.get("windows_png_text_draft")
+    if not binding or task.get("purpose") != IMAGE_COHORT_DRAFT_PURPOSE:
+        raise ConfigurationError("E_PNG_DRAFT_NOT_BOUND")
+    inventory = (work_dir / task["input_image_inventory"]).resolve()
+    plan_path = work_dir / binding["plan"]
+    result_path = work_dir / task["output_artifact"]
+    if (not is_within(inventory, work_dir) or _digest(inventory) != task["input_image_inventory_sha256"]
+            or any(path.resolve() != path or not is_within(path, work_dir) for path in (plan_path, result_path))):
+        raise ConfigurationError("E_PNG_DRAFT_NOT_BOUND")
+    targets = json.loads(inventory.read_bytes())["assets"]
+    expected = {asset["id"]: {row["id"]: row["source_text_sha256"] for row in asset["text_regions"]}
+                for asset in targets}
+    state = {"expected_assets": len(expected), "expected_regions": sum(map(len, expected.values())),
+             "bound_plan_assets": 0, "bound_plan_regions": 0, "matched_transcriptions": 0,
+             "result_present": result_path.is_file(),
+             "draft_attestation_present": result_path.with_suffix(".draft-attestation.json").is_file(),
+             "plan_status": "missing"}
+    if binding.get("failure"):
+        failure = work_dir / binding["failure"]
+        if failure.resolve() == failure and is_within(failure, work_dir) and failure.is_file():
+            report = json.loads(failure.read_bytes())
+            if (isinstance(report, dict) and report.get("task_id") == task["task_id"]
+                    and isinstance(report.get("code"), str) and re.fullmatch(r"E_PNG_DRAFT_[A-Z_]+", report["code"])):
+                state["render_issue"] = report["code"]
+                asset = report.get("asset_ordinal")
+                regions = report.get("region_ordinals")
+                if (type(asset) is int and 1 <= asset <= len(targets) and isinstance(regions, list)
+                        and all(type(n) is int and 1 <= n <= len(targets[asset - 1]["text_regions"]) for n in regions)):
+                    key = "fit_failure" if report["code"] == "E_PNG_DRAFT_TEXT_FIT_FAILED" else "background_failure"
+                    state[key] = {"asset_ordinal": asset, "region_ordinals": regions}
+    if binding.get("background_profile"):
+        diagnostic = work_dir / binding["background_profile"]
+        if diagnostic.resolve() == diagnostic and is_within(diagnostic, work_dir) and diagnostic.is_file():
+            report = json.loads(diagnostic.read_bytes())
+            rows = report.get("profiles") if isinstance(report, dict) else None
+            exact = binding["background_failure"]
+            flags = {"flat_border", "horizontal_edges_match", "vertical_edges_match"}
+            if (isinstance(rows, list) and report.get("task_id") == task["task_id"]
+                    and report.get("asset_ordinal") == exact["asset_ordinal"]
+                    and len(rows) == len(exact["region_ordinals"]) and all(
+                        isinstance(row, dict) and set(row) == flags | {"ordinal", "alpha"}
+                        and type(row["ordinal"]) is int and row["ordinal"] == n
+                        and row["alpha"] in {"opaque", "transparent", "mixed"}
+                        and all(type(row[key]) is bool for key in flags)
+                        for n, row in zip(exact["region_ordinals"], rows, strict=True)
+                    )):
+                state["background_profile"] = {"asset_ordinal": exact["asset_ordinal"], "profiles": rows}
+    if binding.get("prior_plan"):
+        state["plan_reused"] = True
+        plan_path = work_dir / binding["prior_plan"]["path"]
+        if plan_path.resolve() != plan_path or not is_within(plan_path, work_dir) or _digest(plan_path) != binding["prior_plan"]["sha256"]:
+            raise ConfigurationError("E_PNG_DRAFT_PLAN_INVALID")
+    if not plan_path.is_file():
+        return state
+    state["plan_status"] = "invalid"
+    try:
+        plan = json.loads(plan_path.read_bytes())
+    except (OSError, ValueError):
+        return state
+    if (not isinstance(plan, dict) or plan.get("task_id") != binding.get("prior_plan", {}).get("task_id", task["task_id"])
+            or plan.get("schema") != binding["schema"] or not isinstance(plan.get("assets"), list)):
+        return state
+    state["plan_status"] = "present"
+    seen = set()
+    for asset in plan["assets"]:
+        if not isinstance(asset, dict) or not isinstance(asset.get("id"), str) or not isinstance(asset.get("regions"), list):
+            continue
+        asset_id = asset["id"]
+        if asset_id not in expected or asset_id in seen:
+            continue
+        seen.add(asset_id)
+        state["bound_plan_assets"] += 1
+        regions = dict(expected[asset_id])
+        for row in asset["regions"]:
+            if not isinstance(row, dict) or not isinstance(row.get("id"), str) or not isinstance(row.get("source"), str):
+                continue
+            digest = regions.pop(row["id"], None)
+            if digest is not None:
+                state["bound_plan_regions"] += 1
+                if hashlib.sha256(row["source"].encode("utf-8")).hexdigest() == digest:
+                    state["matched_transcriptions"] += 1
+    return state
 
 
 def _active_data_plane_dir(stage_dir: Path) -> Path:
@@ -1151,8 +1829,33 @@ def _load_context_task(work_dir: Path, task_path: Path) -> dict[str, Any]:
     return task
 
 
+def _load_one_context_chunk(work_dir: Path, entry: Any) -> dict[str, Any]:
+    if not isinstance(entry, dict):
+        raise ConfigurationError("E_CONTEXT_MANIFEST_INVALID: invalid chunk index entry")
+    if "payload_sha256" not in entry:
+        return entry  # Earlier sealed manifests embed their exact rows.
+    digest = entry["payload_sha256"]
+    if (set(entry) != {"binding_id", "initial_status", "payload_sha256"} or not isinstance(digest, str)
+            or re.fullmatch(r"[a-f0-9]{64}", digest) is None):
+        raise ConfigurationError("E_CONTEXT_MANIFEST_INVALID: invalid chunk payload digest")
+    path = work_dir / ".game-l10n/context-progress/chunks" / f"{digest}.json"
+    try:
+        if path.resolve() != path:
+            raise ConfigurationError("E_CONTEXT_MANIFEST_INVALID: redirected chunk payload")
+        body = path.read_bytes()
+        if hashlib.sha256(body).hexdigest() != digest:
+            raise ConfigurationError("E_CONTEXT_MANIFEST_INVALID: changed chunk payload")
+        chunk = json.loads(body)
+    except (OSError, ValueError) as exc:
+        raise ConfigurationError("E_CONTEXT_MANIFEST_INVALID: unreadable chunk payload") from exc
+    if (not isinstance(chunk, dict) or chunk.get("binding_id") != entry["binding_id"]
+            or chunk.get("initial_status") != entry["initial_status"]):
+        raise ConfigurationError("E_CONTEXT_MANIFEST_INVALID: invalid bound chunk payload")
+    return chunk
+
+
 def _load_context_manifest(
-    work_dir: Path, task: dict[str, Any]
+    work_dir: Path, task: dict[str, Any], *, expand_chunks: bool = True,
 ) -> tuple[Path, dict[str, Any]]:
     path = (work_dir / str(task["input_context_manifest"])).resolve()
     try:
@@ -1184,7 +1887,175 @@ def _load_context_manifest(
         )
     ):
         raise ConfigurationError("E_CONTEXT_MANIFEST_INVALID: manifest binding is invalid")
+    if expand_chunks:
+        manifest["chunks"] = [_load_one_context_chunk(work_dir, entry) for entry in chunks]
     return path, manifest
+
+def export_context_workset(
+    work_dir: Path, output: Path, *, retained: dict[str, str], previous: list[Path], config: dict[str, Any],
+    include_committed_active: bool = False,
+) -> dict[str, Any]:
+    """Bind sealed context or independently validated committed claims."""
+    from .prompts import _shared_context
+
+    require_control_plane_ready(work_dir)
+    require_control_plane_entry(work_dir)
+    receipt_path = data_plane_receipt_path(work_dir, "context_analyzer")
+    relay_path = config.get("_context_workset_relay") or (_active_data_plane_dir(receipt_path.parent) / "relay.json")
+    relay, task = _load_bound_data_plane_relay(work_dir, relay_path)
+    if task.get("worker_role") != "context_analyzer":
+        raise ConfigurationError("E_CONTEXT_TASK_INVALID: expected a context relay")
+    receipt = current_data_plane_receipt(work_dir, "context_analyzer")
+    sealed = (
+        receipt is not None
+        and receipt["status"] in {"partial", "success"}
+        and receipt.get("execution", {}).get("complete") is True
+        and json.loads(receipt_path.read_bytes()).get("task_id") == task["task_id"]
+    )
+    if (output.suffix != ".json" or output.resolve() != output
+            or not is_within(output, work_dir) or output.exists()):
+        raise ConfigurationError("E_CONTEXT_WORKSET_OUTPUT_INVALID")
+    _, manifest = _load_context_manifest(work_dir, task, expand_chunks=False)
+    index = _context_fragment_index(work_dir)
+    applicable = {**manifest, "chunks": [
+        _load_one_context_chunk(work_dir, item) for item in manifest["chunks"] if item["binding_id"] in index
+    ]}
+    complete, _ = _context_progress(work_dir, applicable)
+    if sealed:
+        if len(complete) != receipt["counts"]["success"]:
+            raise ConfigurationError("E_CONTEXT_WORKSET_FRAGMENT_SEAL_MISMATCH")
+    else:
+        lifecycle = _validated_relay_lifecycle(work_dir, relay)
+        qualified_slots = {
+            int(slot) for slot, state in (lifecycle or {}).get("worker_states", {}).items()
+            if state == "ended"
+        }
+        if include_committed_active:
+            launch = native_launch_summary(work_dir, relay_path)
+            if set(launch["issue_codes"]) - {"E_NATIVE_WORKER_NOT_STARTED"}:
+                raise ConfigurationError("E_CONTEXT_WORKSET_ACTIVE_LAUNCH_UNVERIFIED")
+            unstarted = set(launch["unstarted_tasks"])
+            qualified_slots.update(
+                int(slot) for slot, state in (lifecycle or {}).get("worker_states", {}).items()
+                if state == "running" and f"worker-{slot}" not in unstarted
+            )
+        if not qualified_slots:
+            return {"status": "context_workset_waiting_for_ended_slots"}
+        claim_root = work_dir / ".game-l10n/context-progress/claims" / task["task_id"]
+        qualified_fragments = []
+        for item in complete:
+            chunk, fragment_path, _ = item
+            claim_path = claim_root / chunk["binding_id"] / "claim.json"
+            if not claim_path.is_file():
+                continue
+            claim = json.loads(claim_path.read_bytes())
+            if (claim.get("status") != "committed"
+                    or claim.get("slot") not in qualified_slots
+                    or claim.get("fragment_path") != _relative(work_dir, fragment_path)):
+                continue
+            _require_context_claim_binding(
+                work_dir, task, manifest, claim_path, claim, require_active_owner=False
+            )
+            qualified_fragments.append(item)
+        complete = qualified_fragments
+    prior = {}
+    for path in previous:
+        value = json.loads(path.read_bytes())
+        if value.get("schema") != "parr0t.context-qualified-workset.v1":
+            raise ConfigurationError("E_CONTEXT_WORKSET_PREDECESSOR_INVALID")
+        for segment in read_segments(path):
+            prior[segment.id] = segment.source
+    loc = _context_localization(work_dir, config)
+    characters = {character.name: character for character in loc["characters"]}
+    rows = []
+    skipped = 0
+    cohort = config.get("_missing_dialogue_cohort")
+    target_hashes = cohort["targets"] if cohort is not None else None
+    for chunk, _, fragment in sorted(complete, key=lambda entry: entry[0]["source_index"]):
+        segments = [_segment_from_context_row(row) for row in chunk["rows"]]
+        inputs = _chunk_localization(segments, loc).get("localization_inputs")
+        if (stable_hash(inputs) if inputs else None) != chunk["binding"].get("localization_inputs_digest"):
+            raise ConfigurationError("E_CONTEXT_WORKSET_LOCALIZATION_CHANGED")
+        pack = merge_context_parts([fragment["context_part"]], manifest["resolved_context_mode"])
+        for segment in segments:
+            if target_hashes is not None and target_hashes.get(segment.id) != hashlib.sha256(segment.source.encode("utf-8")).hexdigest():
+                continue
+            if retained.get(segment.id) == segment.source or prior.get(segment.id) == segment.source:
+                skipped += 1
+                continue
+            focus = _shared_context(loc["project"], segment, loc["glossary"], characters.get(segment.speaker),
+                                    pack, focused=True)
+            evidence = {key: focus[key] for key in (
+                "localization_context", "narrative_context", "functional_context",
+                "knowledge_context", "relevant_reference_cues", "character", "glossary",
+            ) if focus[key]}
+            rows.append({**asdict(segment), "metadata": {
+                **segment.metadata,
+                "parr0t_focused_context": evidence,
+                "parr0t_context_fragment_id": fragment["result_id"],
+            }})
+    if not rows:
+        return {"status": "no_new_context_qualified_targets", "retained": skipped}
+    _atomic_json(output, {
+        "schema": "parr0t.context-qualified-workset.v1",
+        "adjacency": "bound",
+        "context_manifest_id": manifest["manifest_id"],
+        "segments": rows,
+    })
+    return {"status": "ready", "input": _relative(work_dir, output), "targets": len(rows),
+            "retained": skipped, "qualified_fragments": len(complete)}
+
+
+def export_deterministic_ui_workset(
+    work_dir: Path, output: Path, *, retained: dict[str, str], previous: list[Path],
+    context_relay: Path | None = None,
+) -> dict[str, Any]:
+    """Export independently agreed static UI without waiting for semantic work."""
+    require_control_plane_ready(work_dir)
+    require_control_plane_entry(work_dir)
+    if (output.suffix != ".json" or output.resolve() != output
+            or not is_within(output, work_dir) or output.exists()):
+        raise ConfigurationError("E_CONTEXT_WORKSET_OUTPUT_INVALID")
+    if context_relay is None:
+        receipt_path = data_plane_receipt_path(work_dir, "context_analyzer")
+        context_relay = _active_data_plane_dir(receipt_path.parent) / "relay.json"
+    _, task = _load_bound_data_plane_relay(work_dir, context_relay)
+    if task.get("worker_role") != "context_analyzer":
+        raise ConfigurationError("E_CONTEXT_WORKSET_PREDECESSOR_INVALID")
+    _, manifest = _load_context_manifest(work_dir, task, expand_chunks=False)
+    preflight_path = (work_dir / task["input_context_preflight"]).resolve()
+    inventory_path = (work_dir / task["input_inventory"]).resolve()
+    if (not is_within(preflight_path, work_dir) or not is_within(inventory_path, work_dir)
+            or not preflight_path.is_file() or not inventory_path.is_file()
+            or _digest(preflight_path) != task["context_preflight_sha256"]
+            or task["context_contract_fingerprints"] != context_contract_fingerprints()):
+        raise ConfigurationError("E_CONTEXT_WORKSET_PREFLIGHT_CHANGED")
+    preflight = json.loads(preflight_path.read_bytes())
+    deterministic = CONTEXT_DISPOSITION_DETERMINISTIC_UI
+    if preflight["counts"][deterministic] == 0:
+        return {"status": "no_deterministic_ui_targets", "targets": 0}
+    segments = read_segments(inventory_path)
+    if build_context_preflight(segments) != preflight:
+        raise ConfigurationError("E_CONTEXT_WORKSET_PREFLIGHT_CHANGED")
+    prior = {}
+    for path in previous:
+        if json.loads(path.read_bytes()).get("schema") != "parr0t.context-qualified-workset.v1":
+            raise ConfigurationError("E_CONTEXT_WORKSET_PREDECESSOR_INVALID")
+        prior.update((segment.id, segment.source) for segment in read_segments(path))
+    eligible = {item["target_id"] for item in preflight["overrides"] if item["disposition"] == deterministic}
+    rows = [asdict(segment) for segment in segments if segment.id in eligible
+            and retained.get(segment.id) != segment.source and prior.get(segment.id) != segment.source]
+    if not rows:
+        return {"status": "no_new_context_qualified_targets", "targets": 0, "retained": len(eligible)}
+    _atomic_json(output, {
+        "schema": "parr0t.context-qualified-workset.v1",
+        "adjacency": "bound",
+        "context_manifest_id": manifest["manifest_id"],
+        "segments": rows,
+    })
+    return {"status": "ready", "input": _relative(work_dir, output), "targets": len(rows),
+            "retained": len(eligible) - len(rows), "qualified_fragments": 0}
+
 
 
 def _context_progress(
@@ -1240,6 +2111,41 @@ def _context_safe_counts(
     }
 
 
+def _context_claim_status(work_dir: Path, relay_path: Path) -> dict[str, Any]:
+    require_control_plane_ready(work_dir)
+    _, task = _load_bound_data_plane_relay(work_dir, relay_path)
+    if task["worker_role"] != "context_analyzer":
+        raise ConfigurationError("E_CONTEXT_TASK_INVALID")
+    _, manifest = _load_context_manifest(work_dir, task, expand_chunks=False)
+    root = work_dir / ".game-l10n/context-progress/claims" / task["task_id"]
+    counts = dict.fromkeys(("unclaimed", "claimed", "committed", "failed", "invalid"), 0)
+    issues: dict[str, int] = {}
+    occupied: set[int] = set()
+    for chunk in manifest["chunks"]:
+        path = root / chunk["binding_id"] / "claim.json"
+        if not path.is_file():
+            counts["unclaimed"] += 1
+            continue
+        try:
+            if path.resolve() != path:
+                raise ValueError()
+            claim = json.loads(path.read_bytes())
+            _require_context_claim_binding(work_dir, task, manifest, path, claim, require_active_owner=False)
+            status, issue = claim.get("status"), claim.get("issue_code")
+            if status not in {"claimed", "committed", "failed"} or (
+                issue not in CONTEXT_RESULT_ISSUE_CODES if status == "failed" else issue != ""
+            ):
+                raise ValueError()
+        except (OSError, TypeError, ValueError, ConfigurationError):
+            counts["invalid"] += 1
+            continue
+        occupied.add(claim["slot"])
+        counts[status] += 1
+        if issue:
+            issues[issue] = issues.get(issue, 0) + 1
+    return {"claims": counts, "slots_with_valid_claims": len(occupied), "issue_codes": issues}
+
+
 def _require_context_claim_binding(
     work_dir: Path,
     task: dict[str, Any],
@@ -1248,6 +2154,7 @@ def _require_context_claim_binding(
     claim: dict[str, Any],
     *,
     slot: int | None = None,
+    require_active_owner: bool = True,
 ) -> None:
     if not isinstance(claim, dict):
         raise ConfigurationError("E_CONTEXT_FRAGMENT_INVALID: claim binding is invalid")
@@ -1263,6 +2170,7 @@ def _require_context_claim_binding(
         or chunk is None
     ):
         raise ConfigurationError("E_CONTEXT_FRAGMENT_INVALID: claim ownership is invalid")
+    chunk = _load_one_context_chunk(work_dir, chunk)
     claim_root = work_dir / ".game-l10n/context-progress/claims" / task["task_id"]
     expected_path = claim_root / chunk["binding_id"] / "claim.json"
     unsigned = {
@@ -1279,20 +2187,24 @@ def _require_context_claim_binding(
     }
     if chunk.get("localization_inputs"):
         unsigned["localization_inputs"] = chunk["localization_inputs"]
-    try:
-        owner = json.loads((claim_root / "slots" / f"slot-{claim_slot}.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        raise ConfigurationError("E_CONTEXT_FRAGMENT_INVALID: claim owner is unavailable") from exc
     if (
         claim_path.resolve() != expected_path.resolve()
         or set(claim) != set(unsigned) | {"claim_id", "status", "issue_code", "fragment_path"}
         or any(claim.get(key) != value for key, value in unsigned.items())
         or claim.get("claim_id") != stable_hash(unsigned)
-        or not isinstance(owner, dict)
-        or not isinstance(owner.get("active_claim_path"), str)
-        or (work_dir / owner["active_claim_path"]).resolve() != expected_path.resolve()
     ):
         raise ConfigurationError("E_CONTEXT_FRAGMENT_INVALID: claim is not bound to this task and slot")
+    if require_active_owner:
+        try:
+            owner = json.loads((claim_root / "slots" / f"slot-{claim_slot}.json").read_bytes())
+        except (OSError, ValueError) as exc:
+            raise ConfigurationError("E_CONTEXT_FRAGMENT_INVALID: claim owner is unavailable") from exc
+        if (
+            not isinstance(owner, dict)
+            or not isinstance(owner.get("active_claim_path"), str)
+            or (work_dir / owner["active_claim_path"]).resolve() != expected_path.resolve()
+        ):
+            raise ConfigurationError("E_CONTEXT_FRAGMENT_INVALID: claim is not bound to this task and slot")
 
 
 def claim_context_chunk(
@@ -1306,7 +2218,7 @@ def claim_context_chunk(
     max_workers = int(task.get("context_parallelism", {}).get("max_workers", 0))
     if isinstance(slot, bool) or slot < 1 or slot > max_workers:
         raise ConfigurationError("E_CONTEXT_CLAIM_INVALID: slot is not bound to this task")
-    _, manifest = _load_context_manifest(work_dir, task)
+    _, manifest = _load_context_manifest(work_dir, task, expand_chunks=False)
     claim_root = (
         work_dir
         / ".game-l10n"
@@ -1345,13 +2257,16 @@ def claim_context_chunk(
                 "claim_path": active_relative,
                 "record_count": len(existing["rows"]),
             }
-    chunks = list(manifest["chunks"])
+    chunks = manifest["chunks"]
     start = max(0, int(slot_state["cursor"]) + 1)
     for ordinal in range(start, len(chunks)):
         chunk = chunks[ordinal]
         if chunk.get("initial_status") == "complete":
             continue
         claim_dir = claim_root / str(chunk["binding_id"])
+        if claim_dir.exists():
+            continue
+        chunk = _load_one_context_chunk(work_dir, chunk)
         try:
             claim_dir.mkdir(parents=True, exist_ok=False)
         except FileExistsError:
@@ -1414,7 +2329,7 @@ def commit_context_fragment(
     require_control_plane_ready(work_dir)
     require_control_plane_entry(work_dir)
     task = _load_context_task(work_dir, task_path)
-    _, manifest = _load_context_manifest(work_dir, task)
+    _, manifest = _load_context_manifest(work_dir, task, expand_chunks=False)
     resolved_claim = claim_path.resolve()
     resolved_result = result_path.resolve()
     if (
@@ -1569,6 +2484,32 @@ def _context_fragment_routes(
     ]
 
 
+def _context_attestation_inputs(
+    work_dir: Path, task: dict[str, Any], manifest: dict[str, Any] | None,
+) -> tuple[list[Segment], dict[str, Any]]:
+    source = (work_dir / task["input_inventory"]).resolve()
+    if not is_within(source, work_dir) or not source.is_file():
+        raise ConfigurationError("E_CONTEXT_FINALIZE_INVALID: bound context inventory is missing")
+    segments = read_segments(source)
+    if not task.get("context_work_cohort_only"):
+        return segments, build_context_preflight(segments)
+    preflight_path = (work_dir / task["input_context_preflight"]).resolve()
+    if manifest is None or not is_within(preflight_path, work_dir):
+        raise ConfigurationError("E_CONTEXT_FINALIZE_INVALID: missing scoped context bindings")
+    body = preflight_path.read_bytes()
+    preflight = json.loads(body)
+    if (hashlib.sha256(body).hexdigest() != task["context_preflight_sha256"]
+            or stable_hash(preflight) != manifest["preflight_digest"]):
+        raise ConfigurationError("E_CONTEXT_FINALIZE_INVALID: scoped context preflight changed")
+    targets = {target for chunk in manifest["chunks"] for target in chunk["binding"]["ordered_evidence_ids"]}
+    targets.update(row["target_id"] for row in preflight["overrides"])
+    segments = [segment for segment in segments if segment.id in targets]
+    if (len(segments) != len(targets) or len(segments) != manifest["source_records"]
+            or build_context_preflight(segments) != preflight):
+        raise ConfigurationError("E_CONTEXT_FINALIZE_INVALID: scoped context inventory changed")
+    return segments, preflight
+
+
 def finalize_context_fragments(
     work_dir: Path, task_path: Path
 ) -> dict[str, Any]:
@@ -1601,9 +2542,7 @@ def finalize_context_fragments(
         _atomic_json(envelope_path, envelope)
         return {"status": "partial", **envelope["counts"]}
     pack, complete, manifest = _expected_context_pack_from_fragments(work_dir, task)
-    source_path = (work_dir / str(task["input_inventory"])).resolve()
-    segments = read_segments(source_path)
-    expected_preflight = build_context_preflight(segments)
+    segments, expected_preflight = _context_attestation_inputs(work_dir, task, manifest)
     attestation = context_attestation_for_mode(
         segments,
         pack,
@@ -1644,6 +2583,79 @@ def finalize_context_fragments(
     }
     _atomic_json(envelope_path, envelope)
     return {"status": "success", **envelope["counts"]}
+
+
+def accept_incomplete_context(work_dir: Path, *, expected_missing: int) -> dict[str, Any]:
+    """Seal a partial context pack from existing fragments, without rerunning a worker."""
+    from .language_policy import language_binding
+    from .workspace import load_config
+
+    require_control_plane_ready(work_dir)
+    require_control_plane_entry(work_dir)
+    receipt_path = data_plane_receipt_path(work_dir, "context_analyzer")
+    relay_path = _active_data_plane_dir(receipt_path.parent) / "relay.json"
+    relay, task = _load_bound_data_plane_relay(work_dir, relay_path)
+    receipt = current_data_plane_receipt(work_dir, "context_analyzer")
+    receipt_body = receipt_path.read_bytes()
+    if (
+        receipt is None or receipt["status"] not in {"error", "partial"}
+        or receipt.get("execution", {}).get("complete") is not True
+        or json.loads(receipt_body).get("task_id") != task["task_id"]
+    ):
+        raise ConfigurationError("E_CONTEXT_SKIP_TERMINAL_RECEIPT_REQUIRED")
+    if "launch_contract" in relay:
+        require_native_workers_ended(work_dir, relay_path)
+
+    config = load_config(work_dir)
+    source = work_dir / task["input_inventory"]
+    inventory = require_inventory_attestation(work_dir, source, config=config)
+    if (inventory["primary_fingerprint"] != task["source_inventory_fingerprint"]
+            or task["language_binding"] != language_binding(work_dir, config)):
+        raise ConfigurationError("E_CONTEXT_SKIP_SOURCE_CHANGED")
+    _, manifest = _load_context_manifest(work_dir, task)
+    complete, pending = _context_progress(work_dir, manifest)
+    if (
+        expected_missing <= 0 or not complete or len(pending) != expected_missing
+        or receipt["counts"]["pending"] != expected_missing
+        or receipt["counts"]["success"] != len(complete)
+    ):
+        raise ConfigurationError("E_CONTEXT_SKIP_SCOPE_CHANGED")
+
+    complete.sort(key=lambda item: int(item[0]["source_index"]))
+    pack = merge_context_parts([item[2]["context_part"] for item in complete],
+                               str(manifest["resolved_context_mode"]))
+    artifact_path = (work_dir / task["output_artifact"]).resolve()
+    state_path = (work_dir / task["output_state"]).resolve()
+    if not is_within(artifact_path, work_dir) or not is_within(state_path, work_dir):
+        raise ConfigurationError("E_CONTEXT_SKIP_OUTPUT_INVALID")
+    if state_path.is_file() and json.loads(state_path.read_bytes()).get("status") == "success":
+        raise ConfigurationError("E_CONTEXT_SKIP_ALREADY_COMPLETE")
+    _atomic_json(artifact_path, asdict(pack))
+    body = artifact_path.read_bytes()
+    skip = {
+        "authority": "user_requested",
+        "receipt_sha256": hashlib.sha256(receipt_body).hexdigest(),
+        "manifest_id": manifest["manifest_id"],
+        "skipped_binding_ids": [chunk["binding_id"] for chunk in pending],
+        "skipped_segment_count": sum(len(chunk["rows"]) for chunk in pending),
+    }
+    state = {
+        "schema": CONTEXT_STATE_SCHEMA,
+        "status": "user_accepted_partial",
+        "source_inventory_fingerprint": inventory["primary_fingerprint"],
+        "output_sha256": hashlib.sha256(body).hexdigest(),
+        "output_size": len(body),
+        "user_context_skip": skip,
+        "execution": {
+            "status": "user_accepted_partial",
+            "total_parts": len(manifest["chunks"]),
+            "completed_parts": len(complete),
+            "parts": [{"status": "success", "result_id": item[2]["result_id"]} for item in complete],
+        },
+    }
+    _atomic_json(state_path, state)
+    return {"status": state["status"], "completed_parts": len(complete),
+            "skipped_parts": len(pending), "skipped_segments": skip["skipped_segment_count"]}
 
 
 def _with_state_fingerprint(payload: dict[str, Any]) -> dict[str, Any]:
@@ -1900,6 +2912,29 @@ def _safe_execution_summary(value: Any) -> dict[str, Any] | None:
     return dict(value)
 
 
+_SDK_FAILURE_SITES = frozenset({
+    "display_inventory_task.py", "display_source.py", "display_inventory_primary.py",
+    "display_inventory_independent.py", "data_plane_task.py",
+    "reconcile_inventory_worker.py", "display_inventory_repair.py",
+})
+_SDK_FAILURE_TYPES = frozenset({
+    "ValueError", "KeyError", "IndexError", "TypeError", "ConfigurationError",
+    "FileNotFoundError", "PermissionError", "UnicodeDecodeError", "OSError", "JSONDecodeError",
+})
+
+
+def _local_display_failure(receipt: Path, task_id: str) -> dict[str, Any] | None:
+    try:
+        value = json.loads(receipt.with_name("sealed-display-failure.json").read_bytes())
+        if (set(value) != {"task_id", "site", "line", "category"} or value["task_id"] != task_id
+                or value["site"] not in _SDK_FAILURE_SITES or value["category"] not in _SDK_FAILURE_TYPES | {"unknown"}
+                or type(value["line"]) is not int or not 1 <= value["line"] <= 100_000):
+            return None
+        return {key: value[key] for key in ("site", "line", "category")}
+    except (OSError, ValueError, TypeError):
+        return None
+
+
 def current_data_plane_receipt(
     work_dir: Path, worker_role: str, *, purpose: str = ""
 ) -> dict[str, Any] | None:
@@ -1928,6 +2963,12 @@ def current_data_plane_receipt(
         "control_generation",
     }
     current_required = legacy_required | {"execution"}
+    if isinstance(payload, dict) and "sdk_metadata_sha256" in payload:
+        if (not isinstance(payload["sdk_metadata_sha256"], str)
+                or re.fullmatch(r"[a-f0-9]{64}", payload["sdk_metadata_sha256"]) is None):
+            return None
+        legacy_required = legacy_required | {"sdk_metadata_sha256"}
+        current_required = current_required | {"sdk_metadata_sha256"}
     schema = payload.get("schema") if isinstance(payload, dict) else None
     safe_execution = (
         _safe_execution_summary(payload.get("execution"))
@@ -1958,10 +2999,16 @@ def current_data_plane_receipt(
         and isinstance(counts.get(key, 0), int)
         and not isinstance(counts.get(key, 0), bool)
     }
+    local_failure = (
+        _local_display_failure(path, payload["task_id"])
+        if worker_role in {"primary_inventory", "independent_inventory", "inventory_reconciler"}
+        and payload["status"] == "error" else None
+    )
     return {
         "status": payload.get("status"),
         "issue_codes": list(payload["issue_codes"]),
         "counts": safe_counts,
+        **({"display_failure": local_failure} if local_failure is not None else {}),
         **(
             {"execution": safe_execution}
             if schema == DATA_PLANE_RECEIPT_SCHEMA and safe_execution is not None
@@ -2007,7 +3054,7 @@ def current_locale_probe(
         payload = json.loads(body)
         code = validate_locale_probe(payload, task["task_id"], {
             **receipt, "issue_codes": [], "target_ids": [], "route_evidence_path": "",
-        })
+        }, require_display_coverage=task.get("locale_display_coverage_recheck", False))
         if public["issue_codes"] != [code] or (public.get("execution") or {}).get("complete") is not True:
             return pending
         checks = payload["checks"]
@@ -2051,7 +3098,8 @@ def _recover_locale_envelope(
             "issue_codes": [], "artifact_paths": [task["output_artifact"]],
             "queue_transitions": [], "route_evidence_path": "",
         }
-        validate_locale_probe(payload, task["task_id"], envelope)
+        validate_locale_probe(payload, task["task_id"], envelope,
+                              require_display_coverage=task.get("locale_display_coverage_recheck", False))
         old_envelope = envelope_path.read_bytes()
     except (ConfigurationError, OSError, ValueError):
         return None
@@ -2336,6 +3384,28 @@ def _inventory_worker_execution(
     return execution
 
 
+_LOCALE_TASK_RUNNER = "locale-inventory-bound-task"
+
+
+def _locale_inventory_relay_command(work_dir: Path, relay_path: Path) -> list[str]:
+    return [*core_runtime()["cli_argv"], "run-bound-locale-inventory",
+            "--workspace", str(work_dir), "--relay", _relative(work_dir, relay_path)]
+
+
+def _reconciler_script_argv(work_dir: Path, relay_path: Path, relay: dict, task: dict, activation: dict) -> list[str]:
+    name = "reconcile_inventory_worker.py"
+    manifest = (activation.get("workspace_tools") or {}).get("manifest", [])
+    runner = next((entry for entry in manifest if entry["path"] == name), None)
+    script = work_dir / "tools" / name
+    if runner is None or script.resolve() != script or _digest(script) != runner["sha256"]:
+        raise ConfigurationError("E_DISPLAY_RECONCILER_CHANGED")
+    execution = _inventory_worker_execution(work_dir, native_runtime(work_dir), runner)
+    if execution != task.get("worker_execution"):
+        raise ConfigurationError("E_DISPLAY_RECONCILER_CHANGED")
+    substitution = {"<relay>": _relative(work_dir, relay_path), "<task-sha256>": relay["task_sha256"]}
+    return [substitution.get(arg, arg) for arg in execution["deterministic_worker"]["argv"][3:]]
+
+
 def prepare_data_plane_task(
     work_dir: Path,
     output_dir: Path,
@@ -2356,7 +3426,11 @@ def prepare_data_plane_task(
     image_preview_index: Path | None = None,
     image_preview_sheets: list[int] | None = None,
     image_preview_ordinals: list[int] | None = None,
+    image_candidate_ordinals: list[int] | None = None,
+    image_draft_plan_from: Path | None = None,
+    image_draft_asset_ordinals: list[int] | None = None,
     image_review_from: Path | None = None,
+    image_revision_from: Path | None = None,
 ) -> dict[str, Any]:
     """Prepare one exact, private discovery, inventory, or context worker task.
 
@@ -2370,6 +3444,9 @@ def prepare_data_plane_task(
     if user_requested_partial_package != (purpose == VERIFIED_PARTIAL_PACKAGE_PURPOSE):
         raise ConfigurationError("E_PARTIAL_PACKAGE_USER_AUTHORIZATION_REQUIRED")
     runtime = native_runtime(work_dir)
+    prompt_omp = bool(runtime and runtime["host"] == "omp"
+                      and runtime.get("omp_isolation") == "prompt"
+                      and runtime.get("transport", "collaboration") == "collaboration")
     isolation = runtime_isolation(work_dir, runtime) if runtime else None
     isolation_fingerprint = stable_hash(isolation) if isolation is not None else None
     control_generation = int(control_plane_state(work_dir).get("generation", 0))
@@ -2377,6 +3454,9 @@ def prepare_data_plane_task(
     if profile is None:
         raise ConfigurationError("E_DATA_PLANE_TASK_ROLE: unsupported data-plane role")
     runner = None
+    local_reconciler = config.get("_run_deterministic_inventory_in_relay") is True
+    if local_reconciler and (not deterministic_inventory_worker or not prompt_omp or worker_role != "inventory_reconciler"):
+        raise ConfigurationError("E_DATA_PLANE_TASK_ROLE: local inventory command requires the bound deterministic reconciler")
     if deterministic_inventory_worker:
         if worker_role != "inventory_reconciler" or not runtime or runtime["host"] != "omp" or runtime.get("omp_isolation") != "prompt":
             raise ConfigurationError("E_DATA_PLANE_TASK_ROLE: deterministic inventory worker requires prompt OMP reconciliation")
@@ -2392,8 +3472,17 @@ def prepare_data_plane_task(
         or image_preview_index is None or not image_preview_sheets
     ):
         raise ConfigurationError("E_WINDOWS_IMAGE_PREVIEW_BINDING_INVALID")
+    if image_candidate_ordinals is not None and (
+        worker_role != "image_ui_inventory" or purpose or inspection_assets is not None
+        or image_preview_index is not None or not image_candidate_ordinals
+    ):
+        raise ConfigurationError("E_IMAGE_INSPECTION_SCOPE_INVALID")
     if purpose == EXTRACTOR_PREPARATION_PURPOSE:
-        profile = {**profile, "artifact": EXTRACTOR_ATTESTATION_PATH}
+        profile = {**profile, "artifact": (
+            DISPLAY_ATTESTATION_PATH if config.get("_prepare_display_inventory") is True else EXTRACTOR_ATTESTATION_PATH
+        )}
+        if name := config.get("_sdk_operation", {}).get("artifact_name"):
+            profile["artifact"] = _relative(work_dir, output_dir / name)
     if purpose or (
         worker_role in {"primary_inventory", "independent_inventory"}
         and preparation_required(work_dir, config)
@@ -2402,8 +3491,8 @@ def prepare_data_plane_task(
         current_activation = require_sdk_activation(work_dir, config)
         if sdk_activation != current_activation:
             raise ConfigurationError("E_DATA_PLANE_TASK_SDK_ACTIVATION: current activation is required")
-        if not purpose:
-            require_extractor_preparation(work_dir, config, current_activation)
+    if prepare_display_application and (purpose != EXTRACTOR_PREPARATION_PURPOSE or prepare_locale_adapter):
+        raise ConfigurationError("E_DISPLAY_APPLICATION_PREPARATION_PURPOSE")
     if prepare_locale_adapter:
         if purpose != EXTRACTOR_PREPARATION_PURPOSE:
             raise ConfigurationError("E_LOCALE_ADAPTER_PREPARATION_PURPOSE")
@@ -2411,14 +3500,16 @@ def prepare_data_plane_task(
         if probe is None or probe["inventory_status"] != "applicable":
             raise ConfigurationError("E_LOCALE_ADAPTER_APPLICABILITY_REQUIRED")
         previous = config.get("extractor_requirements") or {}
+        capabilities = {"locale-ordered-inventory", "locale-value-roundtrip"}
+        if prompt_omp:
+            capabilities.add(_LOCALE_TASK_RUNNER)
         requirements = {
             **previous,
-            "required_capabilities": sorted(set(previous.get("required_capabilities", ()))
-                                            | {"locale-ordered-inventory", "locale-value-roundtrip"}),
+            "required_capabilities": sorted(set(previous.get("required_capabilities", ())) | capabilities),
             "required_formats": sorted(set(previous.get("required_formats", ())) | {"active-locale-catalog"}),
             "source_metadata": {
-                **previous.get("source_metadata", {}),
                 "locale_catalog_adapter": {"evidence_fingerprint": probe["evidence_fingerprint"]},
+                **previous.get("source_metadata", {}),
             },
         }
         path = work_dir / ".game-l10n" / "data-plane" / (
@@ -2426,7 +3517,28 @@ def prepare_data_plane_task(
         )
         _atomic_json(path, requirements)
         config = {**config, "extractor_requirements": apply_extractor_requirements(work_dir, path, _digest(path))}
+    prepare_display_inventory = config.get("_prepare_display_inventory") is True
+    verify_prepared_display_drivers = config.get("_verify_prepared_display_drivers") is True
+    if verify_prepared_display_drivers and (not prepare_display_inventory or not prompt_omp):
+        raise ConfigurationError("E_DISPLAY_INVENTORY_PREPARATION_PURPOSE")
+    display_capability = DISPLAY_CAPABILITY
+    if prepare_display_inventory:
+        if purpose != EXTRACTOR_PREPARATION_PURPOSE or prepare_locale_adapter or prepare_display_application:
+            raise ConfigurationError("E_DISPLAY_INVENTORY_PREPARATION_PURPOSE")
+        previous = config.get("extractor_requirements") or {}
+        requirements = {
+            **previous,
+            "required_capabilities": sorted(set(previous.get("required_capabilities", ())) | {display_capability}),
+        }
+        path = work_dir / ".game-l10n" / "data-plane" / (
+            "display-inventory-requirements-" + stable_hash(requirements) + ".json"
+        )
+        _atomic_json(path, requirements)
+        config = {**config, "extractor_requirements": apply_extractor_requirements(work_dir, path, _digest(path))}
+
+    full_display_inventory = False
     locale_probe = None
+    locale_task_runner = None
     if worker_role in {"primary_inventory", "independent_inventory"}:
         locale_probe = current_locale_probe(work_dir, config, sdk_activation or {})
         if locale_probe is not None and locale_probe["inventory_status"] not in {"applicable", "unavailable"}:
@@ -2434,6 +3546,31 @@ def prepare_data_plane_task(
                 "status": "pending", "worker_role": worker_role, "dispatch_allowed": False,
                 "next_action": "verify_locale_applicability", "issue_codes": [locale_probe["issue_code"]],
             }
+        requirements = config.get("extractor_requirements") or {}
+        if (prompt_omp and locale_probe and locale_probe["inventory_status"] == "applicable"
+                and requirements.get("source_metadata", {}).get("locale_catalog_adapter") is not None):
+            name = f"locale_inventory_{worker_role.removesuffix('_inventory')}_worker.py"
+            manifest = ((sdk_activation or {}).get("workspace_tools") or {}).get("manifest", [])
+            runner = next((entry for entry in manifest if entry["path"] == name), None)
+            if _LOCALE_TASK_RUNNER not in requirements.get("required_capabilities", ()) or runner is None:
+                return {
+                    "status": "pending", "worker_role": worker_role, "dispatch_allowed": False,
+                    "next_action": "prepare_and_validate_extractors",
+                    "issue_codes": ["locale_inventory_bound_runner_required"],
+                    "prepare_args": ["--worker-role", "source_probe", "--purpose", EXTRACTOR_PREPARATION_PURPOSE,
+                                     "--prepare-locale-adapter"],
+                }
+            locale_task_runner = {"path": "tools/" + name, "sha256": runner["sha256"]}
+        if (prompt_omp and locale_probe and locale_probe["inventory_status"] == "unavailable"
+                and display_capability in requirements.get("required_capabilities", ())):
+            full_display_inventory = True
+            name = f"display_inventory_{worker_role.removesuffix('_inventory')}_worker.py"
+            manifest = ((sdk_activation or {}).get("workspace_tools") or {}).get("manifest", [])
+            runner = next((entry for entry in manifest if entry["path"] == name), None)
+            if runner is None:
+                raise ConfigurationError("E_DISPLAY_INVENTORY_RUNNER_MISSING")
+            locale_task_runner = {"path": "tools/" + name, "sha256": runner["sha256"]}
+        require_extractor_preparation(work_dir, config, sdk_activation or {}, display_only=full_display_inventory)
     output_dir = output_dir.resolve()
     if not is_within(output_dir, work_dir):
         raise ConfigurationError("E_DATA_PLANE_TASK_PATH: output must stay inside the workspace")
@@ -2472,6 +3609,8 @@ def prepare_data_plane_task(
         )
     if (image_review_from is not None) != (purpose == IMAGE_COHORT_REVIEW_PURPOSE):
         raise ConfigurationError("E_WEBP_VISUAL_REVIEW_BINDING_INVALID")
+    if (image_revision_from is not None) != (purpose == IMAGE_COHORT_REVISION_PURPOSE):
+        raise ConfigurationError("E_WEBP_VISUAL_REVIEW_BINDING_INVALID")
     webp_review = None
     if image_review_from is not None:
         from .windows_webp_review import ERROR, _binding
@@ -2485,14 +3624,30 @@ def prepare_data_plane_task(
             raise ConfigurationError(ERROR)
         webp_review = _binding(work_dir, image_review_from)
     image_draft_scope = None
-    if worker_role in {"image_ui_inventory", "image_localizer"} and webp_review is None:
+    webp_revision = None
+    if image_revision_from is not None:
+        from .windows_webp_review import _revision_scope
+
+        require_image_localization_requested(work_dir)
+        image_draft_scope, webp_revision = _revision_scope(work_dir, image_revision_from, [Path(root) for root in roots])
+    if worker_role in {"image_ui_inventory", "image_localizer"} and webp_review is None and webp_revision is None:
         if worker_role == "image_localizer":
             require_image_localization_requested(work_dir)
         else:
             from .image_localization import require_image_inspection_requested
 
             require_image_inspection_requested(work_dir)
-        if purpose != ENGINE_MEDIA_BINDINGS_PURPOSE:
+        if purpose == IMAGE_COHORT_DRAFT_PURPOSE:
+            from .image_localization import _current_scope
+
+            image_draft_scope = _current_scope(work_dir)
+            if not image_draft_scope or image_draft_scope["status"] != "scope_incomplete" or not image_draft_scope["target_count"]:
+                raise ConfigurationError("E_IMAGE_COHORT_DRAFT_REQUIRED")
+            if image_draft_asset_ordinals is not None:
+                if image_draft_plan_from is None:
+                    raise ConfigurationError("E_PNG_DRAFT_REPLAY_BINDING_INVALID")
+                image_draft_scope = _selected_image_draft_scope(work_dir, image_draft_scope, image_draft_asset_ordinals)
+        elif purpose != ENGINE_MEDIA_BINDINGS_PURPOSE:
             image_state = public_image_localization_state(work_dir)
             allowed_states = (
                 {"scope_required", "scope_incomplete", "inspection_only"}
@@ -2500,8 +3655,25 @@ def prepare_data_plane_task(
             )
             if image_state.get("status") not in allowed_states:
                 raise ConfigurationError("E_IMAGE_TASK_STATE: image data-plane task is not the next required action")
+    if image_draft_asset_ordinals is not None and purpose != IMAGE_COHORT_DRAFT_PURPOSE:
+        raise ConfigurationError("E_IMAGE_COHORT_DRAFT_REQUIRED")
 
+    canonical_receipt = data_plane_receipt_path(work_dir, worker_role, purpose=purpose)
+    scoped_image = worker_role == "image_ui_inventory" and not purpose and stage_dir != canonical_receipt.parent
+    if image_candidate_ordinals is not None and not scoped_image:
+        raise ConfigurationError("E_IMAGE_INSPECTION_SCOPE_INVALID")
+    if scoped_image and (
+        stage_dir.parent != canonical_receipt.parent.parent
+        or stage_dir.name.casefold() in DATA_PLANE_PROFILES
+        or stage_dir.name.casefold() in _PURPOSE_ROLES
+    ):
+        raise ConfigurationError("E_DATA_PLANE_TASK_PATH: custom image scope requires a separate data-plane stage")
     artifact_relative = profile["artifact"]
+    if full_display_inventory:
+        fingerprint = locale_probe["evidence_fingerprint"]
+        if not re.fullmatch(r"[a-f0-9]{64}", fingerprint):
+            raise ConfigurationError("E_INVENTORY_LOCALE_PROBE_MISMATCH")
+        artifact_relative = f".game-l10n/data-plane/display-inventory/{fingerprint}/{worker_role}.json"
     if worker_role == "context_analyzer":
         artifact_relative = str(
             config.get("files", {}).get("context_pack", artifact_relative)
@@ -2530,10 +3702,19 @@ def prepare_data_plane_task(
     previous_receipt_closes = False
     runtime_repaired = False
     retry_repaired_runtime = False
+    context_recovery = None
+    recovered_context_segments = None
+    context_recovery_wave = config.get("_context_recovery_wave")
+    compact_context_input = config.get("_compact_failed_context_input") is True
+    repaired_context_ceiling = None
+    requested_context_fallback = config.get("_user_requested_context_fallback") is True
+    context_fallback = None
+    context_fallback_worker_limit = None
+    context_finalizer_only = False
     replacement: tuple[Path, dict, str] | None = None
     require_prior_terminal_evidence = False
     previous_receipt_bytes: bytes | None = None
-    previous_receipt_path = data_plane_receipt_path(work_dir, worker_role, purpose=purpose)
+    previous_receipt_path = stage_dir / "receipt.json" if scoped_image else canonical_receipt
     previous_receipt: dict[str, Any] | None = None
     previous_task_path = output_dir / "task.json"
     previous_source_policy: dict[str, Any] | None = None
@@ -2578,7 +3759,9 @@ def prepare_data_plane_task(
                     value = previous_counts.get("success", 0)
                     if isinstance(value, int) and not isinstance(value, bool):
                         previous_context_receipt_success = max(0, value)
-                baseline = previous_task.get("context_progress_baseline_success", 0)
+                baseline = previous_task.get("context_parallelism", {}).get(
+                    "completed_chunks", previous_task.get("context_progress_baseline_success", 0),
+                )
                 if isinstance(baseline, int) and not isinstance(baseline, bool):
                     previous_context_baseline = max(0, baseline)
                 no_progress = previous_task.get("context_no_progress_attempts", 0)
@@ -2652,6 +3835,90 @@ def prepare_data_plane_task(
                 "execution_runtime_fingerprint" in previous_task
                 and previous_task["execution_runtime_fingerprint"] != (runtime or {}).get("fingerprint")
             ) or isolation_repaired
+            if context_recovery_wave is not None:
+                if worker_role != "context_analyzer" or not runtime_blocked:
+                    raise ConfigurationError("E_CONTEXT_RECOVERY_PROOF_INVALID")
+                unobserved_denial = (
+                    requested_context_fallback and previous_issue_codes == ["E_NATIVE_WORKER_MODEL_UNAVAILABLE"]
+                    and not previous_task.get("context_recovery_evidence")
+                    and _context_denial_without_host_admission(work_dir, prior_relay_path)
+                )
+                context_recovery = _context_admission_recovery(
+                    work_dir, context_recovery_wave, prior_relay, previous_receipt, previous_receipt_path,
+                    unobserved_denial=unobserved_denial,
+                )
+                if context_recovery == previous_task.get("context_recovery_evidence"):
+                    raise ConfigurationError("E_CONTEXT_RECOVERY_PROOF_INVALID")
+                runtime_repaired = retry_repaired_runtime = True
+                replacement = (prior_relay_path, prior_relay, "sealed")
+                require_prior_terminal_evidence = True
+            if compact_context_input:
+                if worker_role != "context_analyzer" or not receipt_closes_previous or not prior_relay:
+                    raise ConfigurationError("E_CONTEXT_INPUT_REPAIR_INVALID")
+                repaired_context_ceiling = _compacted_context_ceiling(previous_task, previous_receipt)
+                retry_repaired_runtime = True
+                replacement = (prior_relay_path, prior_relay, "sealed")
+                require_prior_terminal_evidence = True
+            if requested_context_fallback:
+                from .model_policy import NATIVE_ROLE_ROUTES, native_role_bindings
+
+                route = NATIVE_ROLE_ROUTES["context-fallback"]
+                model = native_role_bindings(config).get(route)
+                priority = config.get("_missing_dialogue_cohort")
+                counts = (previous_receipt or {}).get("counts", {})
+                same_route = previous_task.get("context_route") == route
+                context_finalizer_only = (same_route and receipt_closes_previous and bool(prior_relay)
+                    and prior_relay["launch_contract"].get("model") == model
+                    and _context_finalizer_recovery(previous_receipt, repaired_scope=bool(
+                        previous_task.get("context_work_cohort_only")
+                        and "context_finalize_bound_scope" not in previous_task
+                    )))
+                if ((context_recovery is not None or context_finalizer_only) and same_route and priority
+                        and not previous_task["output_artifact"].endswith(
+                            f"/missing-dialogue-{priority['sha256']}/context-pack.json")):
+                    priority, recovered_context_segments = _recover_context_seed_scope(work_dir, previous_task, priority)
+                    config = {**config, "_missing_dialogue_cohort": priority}
+                if (worker_role != "context_analyzer" or not receipt_closes_previous or not prior_relay
+                        or not priority or not previous_task.get("output_artifact", "").endswith(
+                            f"/missing-dialogue-{priority['sha256']}/context-pack.json")
+                        or (counts.get("pending", 0) <= 0 and not context_finalizer_only)
+                        or not model or (runtime or {}).get("models", {}).get(route) != model):
+                    raise ConfigurationError("E_CONTEXT_FALLBACK_SCOPE_INVALID")
+                if context_finalizer_only:
+                    context_fallback_worker_limit = 1
+                elif same_route:
+                    context_fallback_worker_limit = _context_fallback_recovery_width(
+                        previous_receipt, previous_context_baseline,
+                    )
+                    if previous_issue_codes == ["E_NATIVE_WORKER_MODEL_UNAVAILABLE"]:
+                        denied = native_launch_evidence(work_dir, prior_relay_path)
+                        if (denied["issue_codes"] == previous_issue_codes
+                                and denied["model_failure_code"] == "host_dispatch_denied"):
+                            context_fallback_worker_limit = _context_host_policy_recovery_width(
+                                prior_relay.get("launch_contract", {}), previous_receipt,
+                                runtime, previous_context_baseline,
+                                newer_admission=context_recovery is not None,
+                            )
+                            if context_fallback_worker_limit is None:
+                                return {
+                                    "status": "pending", "worker_role": worker_role,
+                                    "next_action": "repair_native_runtime", "dispatch_allowed": False,
+                                    "issue_codes": ["native_route_repair_required"],
+                                    "repair_actions": ["restore_and_rebind_omp_host_policy"],
+                                }
+                    if context_fallback_worker_limit is None and (
+                        previous_issue_codes != ["context_execution_incomplete"]
+                        or counts.get("success", 0) <= previous_context_baseline
+                    ):
+                        raise ConfigurationError("E_CONTEXT_FALLBACK_SCOPE_INVALID")
+                elif (context_recovery is not None or previous_issue_codes != ["context_execution_incomplete"]
+                      or counts.get("success", 0) != 0 or prior_relay.get("launch_contract", {}).get("model") == model):
+                    raise ConfigurationError("E_CONTEXT_FALLBACK_SCOPE_INVALID")
+                context_fallback = route
+                if context_fallback_worker_limit is not None:
+                    runtime_repaired = True
+                replacement = (prior_relay_path, prior_relay, "sealed")
+                require_prior_terminal_evidence = True
             if receipt_closes_previous and "operational_error" in previous_issue_codes:
                 prior_binding = prior_relay.get("launch_contract", {})
                 selected_route = previous_task.get("worker_route") or previous_task.get("context_route")
@@ -2720,8 +3987,11 @@ def prepare_data_plane_task(
                     "repair_actions": ["repair_native_runtime", "configure_approved_data_plane_route"],
                 }
             if valid_previous_attempt and receipt_closes_previous:
-                attempt = previous_attempt if runtime_blocked or "operational_error" in previous_issue_codes else previous_attempt + 1
-                if worker_role == "inventory_reconciler" and prior_relay:
+                zero_start_recovery = (context_fallback_worker_limit is not None
+                                       and previous_context_receipt_success == previous_context_baseline)
+                attempt = previous_attempt if (runtime_blocked or zero_start_recovery
+                                                or "operational_error" in previous_issue_codes) else previous_attempt + 1
+                if (worker_role == "inventory_reconciler" or full_display_inventory) and prior_relay:
                     replacement = (prior_relay_path, prior_relay, "sealed")
             elif valid_previous_attempt:
                 if previous_task.get("control_generation") != control_generation:
@@ -2762,9 +4032,15 @@ def prepare_data_plane_task(
                         work_dir, previous_relay_path
                     )
                     if bound_task.get("task_id") == previous_task.get("task_id"):
-                        if worker_role == "inventory_reconciler" and bool(
-                            bound_task.get("worker_execution", {}).get("deterministic_worker")
-                        ) != deterministic_inventory_worker:
+                        if locale_task_runner and bound_task.get("locale_task_runner") != locale_task_runner:
+                            raise ConfigurationError("E_DATA_PLANE_TASK_ACTIVE: seal the prior locale task before replacing its execution binding")
+                        if options := config.get("_sdk_operation"):
+                            if bound_task.get("sdk_operation_request_sha256") != stable_hash(options["binding"]):
+                                raise ConfigurationError("E_DATA_PLANE_TASK_ACTIVE: end the bound task before changing SDK operation")
+                        if worker_role == "inventory_reconciler" and (
+                            bool(bound_task.get("worker_execution", {}).get("deterministic_worker")) != deterministic_inventory_worker
+                            or bool(bound_task.get("local_reconciler")) != local_reconciler
+                        ):
                             raise ConfigurationError("E_DATA_PLANE_TASK_ACTIVE: cannot change the bound worker execution")
                         if content_source_grant is not None or content_source_scope:
                             policy = bound_task["content_source_policy"]
@@ -2792,6 +4068,8 @@ def prepare_data_plane_task(
                             )
                             if proposed_assets != bound_task.get("bound_local_assets", []):
                                 raise ConfigurationError("E_DATA_PLANE_TASK_ACTIVE: end the current bound task before revising inspection assets")
+                        if image_candidate_ordinals is not None and image_candidate_ordinals != bound_task.get("image_candidate_ordinals"):
+                            raise ConfigurationError("E_DATA_PLANE_TASK_ACTIVE: end the current bound task before revising inspection ordinals")
                         # An earlier receipt only closes its own attempt, including
                         # a partial result. The obsolete relay needs its own proof
                         # of non-admission before it can be superseded.
@@ -2844,10 +4122,22 @@ def prepare_data_plane_task(
                                 "relay_path": _relative(work_dir, previous_relay_path),
                                 "task_id": previous_task["task_id"],
                                 "control_generation": control_generation,
+                                **({"local_worker_argv": _locale_inventory_relay_command(work_dir, previous_relay_path)}
+                                   if bound_task.get("locale_task_runner") or bound_task.get("local_reconciler") else {}),
+                                **({"local_worker_argv": [*core_runtime()["cli_argv"], "check-extractor-preparation",
+                                      "--workspace", str(work_dir), "--relay", _relative(work_dir, previous_relay_path)]}
+                                   if bound_task.get("display_inventory_preparation", {}).get("verification_only") else {}),
+                                **({"inventory_artifact": bound_task["output_artifact"]} if full_display_inventory else {}),
                                 **({"candidate_discovery": bound_task["input_image_candidates"]} if bound_task.get("input_image_candidates") else {}),
                             }
         except (OSError, UnicodeError, json.JSONDecodeError):
             raise ConfigurationError("E_NATIVE_LAUNCH_INVALID: cannot verify prior data-plane metadata") from None
+    if context_recovery_wave is not None and context_recovery is None:
+        raise ConfigurationError("E_CONTEXT_RECOVERY_PROOF_INVALID")
+    if compact_context_input and repaired_context_ceiling is None:
+        raise ConfigurationError("E_CONTEXT_INPUT_REPAIR_INVALID")
+    if requested_context_fallback and context_fallback is None:
+        raise ConfigurationError("E_CONTEXT_FALLBACK_SCOPE_INVALID")
     if discard_unverified_receipt is not None and replacement is None:
         raise ConfigurationError("E_NATIVE_RECEIPT_DISCARD_INVALID: no eligible relay to supersede")
     sdk_repair = None
@@ -2898,6 +4188,10 @@ def prepare_data_plane_task(
         artifact = envelope.with_name(envelope.name.replace("control-envelope.", "engine-media-bindings.", 1))
     elif webp_review:
         artifact = envelope.with_name(envelope.name.replace("control-envelope.", "image-review.", 1))
+    elif image_draft_scope:
+        artifact = envelope.with_name(envelope.name.replace("control-envelope.", "image-draft.", 1))
+    elif scoped_image:
+        artifact = envelope.with_name(envelope.name.replace("control-envelope.", "image-inspection.", 1))
     relay_max_workers = 1
     worker_delegation_allowed = False
     private_payload: dict[str, Any] = {
@@ -2935,6 +4229,8 @@ def prepare_data_plane_task(
             "relay_returns_only_core_receipt_path_to_parent",
         ],
     }
+    if context_recovery is not None:
+        private_payload["context_recovery_evidence"] = context_recovery
     if purpose:
         private_payload["purpose"] = purpose
     if purpose == ENGINE_MEDIA_BINDINGS_PURPOSE:
@@ -2968,7 +4264,25 @@ def prepare_data_plane_task(
             "result_path": _relative(work_dir, result_path),
             "result_sha256": _require_pack_input_binding(work_dir, result_path),
         }
-    if purpose == VERIFIED_PARTIAL_PACKAGE_PURPOSE:
+    reviewed_input = config.get("_reviewed_text_input")
+    if purpose == VERIFIED_PARTIAL_PACKAGE_PURPOSE and reviewed_input:
+        if config.get("release_checkpoint", {}).get("required_for_distribution", False):
+            raise ConfigurationError("E_PARTIAL_PACKAGE_LOCAL_ONLY")
+        binding = _reviewed_package_binding(work_dir, Path(reviewed_input))
+        runner_name = "pack_reviewed_text.py"
+        manifest = ((sdk_activation or {}).get("workspace_tools") or {}).get("manifest", [])
+        runner_binding = next((item for item in manifest if item["path"] == runner_name), None)
+        runner = work_dir / "tools" / runner_name
+        if runner_binding is None or runner.resolve() != runner or _digest(runner) != runner_binding["sha256"]:
+            raise ConfigurationError("E_REVIEWED_TEXT_PACKAGE_RUNNER_REQUIRED")
+        transport, argv = _worker_python_transport(runtime)
+        private_payload["verified_partial_package"] = {
+            **binding, "reviewed_only": not bool(binding.get("user_accepted")),
+            "build": {**transport, "argv": [*argv[:-1], str(runner), str(work_dir),
+                      str(output_dir / "relay.json"), str(Path(__file__).resolve().parents[1])],
+                      "runner_sha256": runner_binding["sha256"]},
+        }
+    elif purpose == VERIFIED_PARTIAL_PACKAGE_PURPOSE:
         from .image_localization import _current_scope
         from .tooling import _require_pack_input_binding
 
@@ -3004,6 +4318,10 @@ def prepare_data_plane_task(
                       "runner_sha256": runner_binding["sha256"]},
         }
     if purpose == LOCALE_PROBE_PURPOSE:
+        from .locale_probe import DISPLAY_COVERAGE_CHECK
+
+        if config.get("_verify_locale_display_coverage") is True:
+            private_payload["locale_display_coverage_recheck"] = True
         prior_probe = current_locale_probe(work_dir, config, sdk_activation or {})
         if prior_probe is not None and prior_probe["inventory_status"] == "inconclusive":
             private_payload["previous_locale_checks"] = prior_probe["checks"]
@@ -3025,7 +4343,105 @@ def prepare_data_plane_task(
                 "partial": {"total": 1, "success": 0, "error": 0, "pending": 1},
             },
         }
+        if private_payload.get("locale_display_coverage_recheck"):
+            private_payload["locale_probe_contract"]["checks"].append(DISPLAY_COVERAGE_CHECK)
+            private_payload.get("previous_locale_checks", {}).pop(DISPLAY_COVERAGE_CHECK, None)
     if purpose == EXTRACTOR_PREPARATION_PURPOSE:
+        if prepare_display_inventory:
+            private_payload["display_inventory_preparation"] = {"capability": display_capability}
+            if verify_prepared_display_drivers:
+                private_payload["display_inventory_preparation"]["verification_only"] = True
+            if previous_receipt_closes and previous_receipt.get("status") == "error":
+                prior_envelope = work_dir / previous_task["output_envelope"]
+                failure = prior_envelope.with_name(prior_envelope.name.replace(
+                    "control-envelope.", "preparation-failure.", 1
+                ))
+                if (failure != prior_envelope and is_within(failure, stage_dir) and failure.resolve() == failure
+                        and failure.is_file() and _relative(work_dir, failure) in previous_receipt.get("artifact_paths", ())):
+                    private_payload["display_inventory_preparation"]["prior_failure"] = {
+                        "path": _relative(work_dir, failure), "sha256": _digest(failure),
+                    }
+                    private_payload["requirements"].append(
+                        "diagnose_the_prior_failed_preparation_from_the_bound_private_report_and_preparation_checks_reuse_completed_tools"
+                    )
+            private_payload["requirements"].extend([
+                "user_reported_missing_dialogue_and_prior_catalog_does_not_establish_full_display_scope",
+                "preserve_all_existing_locale_image_font_tools_checks_and_metadata_do_not_rescan_images_or_existing_target_language",
+                "add_display_inventory_primary_worker_py_and_display_inventory_independent_worker_py_each_accepting_one_absolute_bound_task_json",
+                "each_role_independently_enumerates_the_active_engine_display_storage_families_and_uses_distinct_ordered_occurrence_discovery",
+                "validate_active_loader_and_interpreter_command_bindings_report_unresolved_real_display_paths_without_promoting_control_operands",
+                "preserve_canonical_physical_ids_and_the_order_of_previously_bound_targets_then_append_new_targets_preserve_duplicate_occurrences",
+                "do_not_read_or_copy_counterpart_inventory_or_scan_real_source_during_preparation_use_fixed_synthetic_fixtures",
+                "bind_a_profile_check_with_display_inventory_bound_task_capability_and_exercise_both_executables_with_known_dialogue_and_excluded_control_operands",
+                "for_display_extraction_emit_coverage_text_source_and_positive_per_target_display_scope_evidence_per_bound_contract",
+                "reactivate_exact_sdk_after_tooling_changes_and_run_the_bound_preparation_checks_core_writes_the_envelope",
+            ])
+        if prepare_display_application and reviewed_input:
+            if (sdk_activation or {}).get("mode") not in {"derive-new", "private-new"}:
+                raise ConfigurationError("E_DISPLAY_APPLICATION_PREPARATION_SDK")
+            private_payload["reviewed_text_package_preparation"] = _reviewed_package_binding(work_dir, Path(reviewed_input))
+            private_payload["requirements"].extend([
+                "prepare_workspace_tools_pack_reviewed_text_py_for_the_exact_reviewed_text_package_preparation_binding",
+                "reuse_existing_engine_display_bindings_and_activated_apply_tools_never_rescan_coverage_or_review_or_translate",
+                "runner_takes_workspace_relay_and_core_python_source_root_exactly_like_locale_pack_runner",
+                "read_only_exact_bound_original_files_apply_only_approved_player_display_operands_with_exact_source_match",
+                "preserve_runtime_logic_and_all_unselected_source_values_validate_exact_reversible_changes_on_workspace_copies",
+                "pack_text_only_no_images_fonts_game_launch_install_or_publication",
+                "use_generate_local_release_integrity_verified_subset_and_build_filesystem_package_with_partial_release_and_readme_omissions",
+                "record_the_exact_included_count_and_excluded_active_count_in_display_name",
+                "runner_writes_standard_envelope_only_after_roundtrip_and_filesystem_zip_validation",
+                "verify_existing_application_checks_and_a_small_synthetic_realistic_fixture_reactivate_same_sdk_and_run_bound_core_check",
+            ])
+            if pack_repair := config.get("_reviewed_pack_repair"):
+                private_payload["reviewed_text_package_preparation"]["failed_pack"] = pack_repair
+                private_payload["requirements"].extend([
+                    "diagnose_the_exact_ended_failed_pack_from_the_bound_relay_envelope_and_workspace_runner",
+                    "identify_the_underlying_failure_not_only_the_rejected_control_envelope_code",
+                    "do_not_reuse_the_failed_zip_or_rerun_an_unchanged_failing_attempt",
+                    "check_the_repaired_runner_on_the_exact_bound_approved_cohort_in_separate_workspace_staging",
+                    "treat_build_errors_as_core_categorical_operational_error_and_keep_details_private",
+                    "do_not_drop_reviewed_rows_to_make_pack_checks_pass",
+                ])
+        elif prepare_display_application:
+            from .coverage import require_inventory_attestation as require_display_inventory
+            from .tooling import _require_pack_input_binding
+
+            decision = (sdk_activation or {}).get("mode")
+            if decision not in {"derive-new", "private-new"}:
+                raise ConfigurationError("E_DISPLAY_APPLICATION_PREPARATION_SDK")
+            inventory_state = work_dir / ".game-l10n" / "inventory-attestation.json"
+            completion = work_dir / ".game-l10n" / "completion-attestation.json"
+            try:
+                primary = Path(json.loads(inventory_state.read_bytes())["primary_path"])
+                completed = json.loads(completion.read_bytes())
+                result = Path(completed["result_artifact"]["path"])
+                fingerprint = completed["source_inventory"]["fingerprint"]
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                raise ConfigurationError("E_DISPLAY_APPLICATION_PREPARATION_INPUT") from exc
+            if any(path.resolve() != path or not is_within(path, work_dir) for path in (primary, result)):
+                raise ConfigurationError("E_DISPLAY_APPLICATION_PREPARATION_INPUT")
+            attestation = require_display_inventory(work_dir, primary, config=config)
+            if fingerprint != attestation["primary_fingerprint"]:
+                raise ConfigurationError("E_DISPLAY_APPLICATION_PREPARATION_INPUT")
+            result_digest = _require_pack_input_binding(work_dir, result)
+            private_payload["display_application_preparation"] = {
+                "inventory": _relative(work_dir, primary),
+                "inventory_sha256": _digest(primary),
+                "inventory_fingerprint": attestation["primary_fingerprint"],
+                "final_result": _relative(work_dir, result),
+                "final_result_sha256": result_digest,
+                "completion_sha256": _digest(completion),
+                "roundtrip_only_no_package": True,
+            }
+            private_payload["requirements"].extend([
+                "prepare_the_exact_activated_private_sdk_pack_adapter_to_consume_the_bound_final_result_json_not_an_unattested_directory",
+                "use_already_cached_structural_source_inventory_and_exact_resource_bindings_no_rediscovery",
+                "map_each_result_to_its_original_ordered_display_value_or_exact_render_use_projection_only",
+                "retain_all_control_storage_untranslated_and_reject_any_unsupported_projection_instead_of_guessing",
+                "add_bounded_synthetic_fixtures_for_application_preserved_shared_control_operands_and_exact_reversal",
+                "preserve_existing_profile_requirements_checks_font_image_tools_and_verified_metadata",
+                "run_the_exact_extractor_preparation_verification_and_emit_only_metadata_no_patch_zip_or_real_game_execution",
+            ])
         if ((config.get("extractor_requirements") or {}).get("source_metadata") or {}).get("image_candidate_discovery"):
             private_payload["requirements"].extend([
                 "obey_the_exact_image_candidate_discovery_output_contract_in_extractor_requirements",
@@ -3041,7 +4457,125 @@ def prepare_data_plane_task(
                 "bind_stable_physical_value_IDs_and_preserve_order_duplicates_and_all_keys_outside_value_slots",
                 "build_workspace_owned_locale_apply_py_for_value_only_reversible_application_to_workspace_copies",
                 "prove_discovery_order_duplicate_retention_key_preservation_value_only_roundtrip_and_original_restoration_with_fixed_synthetic_fixtures",
-                "run_the_bound_extractor_preparation_check_and_write_only_the_control_envelope",
+                "run_the_bound_extractor_preparation_check_core_writes_the_exact_success_envelope",
+            ])
+            if _LOCALE_TASK_RUNNER in config["extractor_requirements"]["required_capabilities"]:
+                private_payload["requirements"].extend([
+                    "implement_locale_inventory_primary_worker_py_and_locale_inventory_independent_worker_py_as_distinct_workspace_tools",
+                    "each_task_runner_accepts_one_absolute_task_json_argument_and_writes_its_bound_inventory_and_control_envelope",
+                    "run_only_the_matching_independent_locale_value_extractor_against_the_verified_active_source_catalog_never_enumerate_other_resources",
+                    "cover_locale_inventory_bound_task_with_a_fixture_exercising_both_executable_task_runners_and_excluding_unbound_resources",
+                ])
+            if prepare_locale_adapter:
+                private_payload["locale_catalog_probe_binding"] = {
+                    "evidence_fingerprint": probe["evidence_fingerprint"],
+                }
+                failures = {}
+                for role in ("primary_inventory", "independent_inventory"):
+                    receipt = current_data_plane_receipt(work_dir, role)
+                    if receipt and receipt["status"] == "error" and receipt.get("execution", {}).get("complete"):
+                        failures[role] = receipt["issue_codes"]
+                if failures:
+                    private_payload["locale_inventory_failures"] = failures
+                    private_payload["requirements"].append(
+                        "repair_the_bound_failed_locale_inventory_runners_with_a_bounded_read_only_active_source_fixture_before_retry"
+                    )
+        inventory_attestation = work_dir / ".game-l10n" / "inventory-attestation.json"
+        reconciliation_receipt = current_data_plane_receipt(work_dir, "inventory_reconciler")
+        sdk_repair = config.get("_sdk_operation", {}).get("repair_scope", {})
+        audited_projection_count = sdk_repair.get("projection_constraints", 0)
+        focus = config.get("_display_repair_family")
+        if (
+            not prepare_locale_adapter
+            and inventory_attestation.is_file()
+            and (
+                audited_projection_count > 0
+                or sdk_repair.get("required", False)
+                or (focus and prepare_display_inventory)
+                or (reconciliation_receipt is not None
+                    and reconciliation_receipt["status"] == "partial"
+                    and reconciliation_receipt.get("execution", {}).get("complete") is True
+                    and reconciliation_receipt["issue_codes"] == ["inventory_not_declared_complete"])
+            )
+        ):
+            evidence = inventory_attestation.read_bytes()
+            inventory_state = json.loads(evidence)
+            if (
+                inventory_state.get("status") == "incomplete"
+                and (
+                    inventory_state.get("issue_codes") == ["INVENTORY_NOT_DECLARED_COMPLETE"]
+                    or (
+                        audited_projection_count > 0
+                        and set(inventory_state.get("issue_codes", ())) == {
+                            "INVENTORY_SCOPE_PROJECTION_REQUIRED", "INVENTORY_NOT_DECLARED_COMPLETE",
+                        }
+                        and inventory_state.get("projection_constraint_count") == 2 * audited_projection_count
+                    )
+                )
+                and (
+                    prepare_display_inventory
+                    or (
+                        inventory_state.get("reconciliation", {}).get("progress_state") in {"unchanged", "changed"}
+                        and inventory_state["reconciliation"].get("unchanged_observations", 0) >= 2
+                    )
+                )
+            ):
+                private_payload["display_adapter_repair"] = {
+                    "attestation": _relative(work_dir, inventory_attestation),
+                    "attestation_sha256": hashlib.sha256(evidence).hexdigest(),
+                    "primary": _relative(work_dir, Path(inventory_state["primary_path"])),
+                    "independent": _relative(work_dir, Path(inventory_state["independent_path"])),
+                    "residual_summary": inventory_state.get("extraction_summary", {}),
+                }
+                private_payload["requirements"].extend([
+                    "display_adapter_repair_takes_precedence_over_locale_adapter_preparation",
+                    "use_the_bound_inventory_pair_and_cached_format_evidence_to_investigate_only_unresolved_display_dependencies",
+                    "extend_the_existing_deterministic_reconciler_only_for_the_current_bound_residual_dependencies",
+                    "wire_the_repaired_rules_into_that_runner_instead_of_only_extending_synthetic_parser_fixtures",
+                    "if_cached_evidence_is_insufficient_follow_only_exact_source_witnesses_named_by_pending_records_read_only",
+                    "group_bound_pending_commands_by_exact_opcode_and_proven_sink_before_implementing_rules_do_not_review_each_record_individually",
+                    "a_script_or_plugin_command_is_not_itself_a_display_sink_prove_control_only_families_and_retain_actual_unresolved_consumers",
+                    "for_dynamic_display_expressions_trace_the_exact_render_argument_to_existing_bound_database_or_event_values_or_fixed_localizable_slots",
+                    "for_plugin_dispatch_or_registration_prove_the_loaded_handler_and_its_reachable_value_source_or_control_only_effect_never_blanket_discard",
+                    "separate_current_remaining_witnesses_into_covered_existing_values_provably_nonlinguistic_or_control_only_new_static_targets_and_genuine_runtime_dependencies",
+                    "prioritize_unresolved_event_dialogue_routes_and_cover_every_provable_current_family_before_returning_do_not_repeat_only_easier_already_proven_rules",
+                    "trace_remaining_runtime_script_and_dynamic_families_through_the_exact_loaded_handler_and_upstream_value_producer_terminate_at_the_concrete_missing_input",
+                    "where_no_static_rule_is_possible_retain_the_exact_dependency_and_its_concrete_missing_witness_do_not_assume_runtime_only",
+                    "reuse_the_role_local_parse_and_cache_digests_for_large_bound_storage_keep_raw_values_and_program_text_private",
+                    "add_fixed_synthetic_fixtures_for_resolved_unresolved_and_rejected_witnesses_then_run_bound_preparation_checks",
+                    "preserve_both_inventories_and_all_canonical_ids_and_order_do_not_edit_them_or_rescan_the_game_in_preparation",
+                    "reactivate_the_same_sdk_after_tool_changes_and_leave_actual_inventory_updates_to_the_reconciler",
+                ])
+                if inventory_state.get("reconciliation", {}).get("unchanged_observations", 0) >= 2:
+                    private_payload["requirements"].extend([
+                        "do_not_repeat_the_existing_literal_matcher_use_a_read_only_backwards_dependency_walk_from_each_remaining_verified_render_sink",
+                        "distinguish_control_or_user_supplied_values_from_game_authored_text_reached_through_exact_variable_tables_json_fields_or_loaded_handler_returns",
+                        "where_a_route_depends_on_an_unavailable_runtime_value_keep_it_unresolved_and_record_the_concrete_missing_producer_binding_in_private_evidence",
+                    ])
+        if focus:
+            repair = private_payload.get("display_adapter_repair")
+            counts = (repair or {}).get("residual_summary", {})
+            if any(counts.get(role, {}).get("pending_display_reason_counts", {}).get(focus, 0) <= 0
+                   for role in ("primary", "independent")):
+                raise ConfigurationError("E_DISPLAY_REPAIR_FAMILY_NOT_IN_BOTH_BOUND_INVENTORIES")
+            bindings = inventory_state["constraint_inputs"]
+            pair = [inventory_state["primary_path"], inventory_state["independent_path"]]
+            if pair[0] == pair[1] or [item["path"] for item in bindings[:2]] != pair:
+                raise ConfigurationError("E_INVENTORY_CACHED_PAIR_STALE")
+            hashes: dict[Path, str] = {}
+            for binding in bindings:
+                path = Path(binding["path"])
+                if path.resolve() != path or not is_within(path, work_dir) or not path.is_file():
+                    raise ConfigurationError("E_INVENTORY_CACHED_PAIR_STALE")
+                if path not in hashes:
+                    hashes[path] = _digest(path)
+                if hashes[path] != binding["sha256"]:
+                    raise ConfigurationError("E_INVENTORY_CACHED_PAIR_STALE")
+            repair["focus_family"] = focus
+            private_payload["requirements"].extend([
+                "the_focus_family_in_display_adapter_repair_is_the_exclusive_scope_of_this_attempt",
+                "follow_each_exact_pending_witness_of_the_focus_family_to_its_actual_reachable_authored_value_or_record_the_specific_missing_producer",
+                "do_not_revisit_other_families_or_treat_unknown_runtime_data_as_control_only",
             ])
         private_payload["extractor_requirements"] = config.get("extractor_requirements")
         private_payload["preparation_contract"] = {
@@ -3050,6 +4584,11 @@ def prepare_data_plane_task(
             "check_command": "game-l10n check-extractor-preparation --workspace <workspace> --relay <relay-path>",
             "relay_path": _relative(work_dir, output_dir / "relay.json"),
         }
+    if options := config.get("_sdk_operation"):
+        private_payload["sdk_operation"] = options["binding"]
+        private_payload["sdk_operation_request_sha256"] = stable_hash(options["binding"])
+        private_payload["sdk_operation_standalone"] = options.get("standalone", False)
+        private_payload["requirements"].extend(options.get("requirements", []))
     source_policy: dict[str, Any] | None = None
 
     def _bound_source_policy(task_kind: str, route: str) -> dict[str, Any]:
@@ -3096,11 +4635,7 @@ def prepare_data_plane_task(
                 "evidence_fingerprint": locale_probe["evidence_fingerprint"],
             }
             adapter = (config.get("extractor_requirements") or {}).get("source_metadata", {}).get("locale_catalog_adapter")
-            if adapter is not None:
-                # Preparation binds the adapter and its original evidence. Each
-                # inventory independently binds the current sealed probe.
-                if inventory_status != "applicable":
-                    raise ConfigurationError("E_LOCALE_ADAPTER_APPLICABILITY_CHANGED")
+            if adapter is not None and inventory_status == "applicable":
                 role = "primary" if worker_role == "primary_inventory" else "independent"
                 runner = work_dir / "tools" / f"locale_inventory_{role}.py"
                 if not runner.is_file() or runner.resolve() != runner:
@@ -3109,6 +4644,29 @@ def prepare_data_plane_task(
                 private_payload["requirements"].append(
                     "use_the_exact_bound_locale_inventory_runner_from_preparation_and_do_not_repeat_the_completed_locale_probe"
                 )
+            if locale_task_runner is not None:
+                private_payload["locale_task_runner"] = locale_task_runner
+        if full_display_inventory:
+            private_payload["extractor_requirements"] = config["extractor_requirements"]
+            prior = work_dir / profile["artifact"]
+            if prior.is_file():
+                private_payload["historical_role_inventory"] = {"path": profile["artifact"], "sha256": _digest(prior)}
+                receipt = data_plane_receipt_path(work_dir, "source_probe", purpose=LOCALE_LOCAL_PACKAGE_PURPOSE)
+                public = current_data_plane_receipt(work_dir, "source_probe", purpose=LOCALE_LOCAL_PACKAGE_PURPOSE)
+                if public and public["status"] == "success" and public.get("execution", {}).get("complete"):
+                    sealed = json.loads(receipt.read_bytes())
+                    files = sealed.get("artifact_paths", [])
+                    if len(files) == 1 and safe_artifact_path(Path(files[0])):
+                        archive = work_dir / files[0]
+                        if archive.suffix == ".zip" and archive.resolve() == archive and is_within(archive, receipt.parent) and archive.is_file():
+                            from .filesystem_package import validate_filesystem_package
+
+                            private_payload["prior_reversible_package"] = {
+                                "path": files[0], "sha256": validate_filesystem_package(archive)["sha256"],
+                            }
+            private_payload["requirements"].append(
+                "run_exact_bound_full_display_driver_keep_previous_role_specific_identity_order_without_using_it_as_discovery"
+            )
     if worker_role == "inventory_reconciler":
         attestation_path = work_dir / ".game-l10n" / "inventory-attestation.json"
         if not attestation_path.is_file():
@@ -3154,11 +4712,36 @@ def prepare_data_plane_task(
             )
         attestation = json.loads(attestation_path.read_text(encoding="utf-8"))
         primary_path = Path(str(attestation.get("primary_path", ""))).resolve()
-        verified = require_inventory_attestation(work_dir, primary_path)
+        verified = require_inventory_attestation(
+            work_dir, primary_path, allow_agreed_work_cohort=config.get("_context_agreed_work_cohort") is True,
+        )
+        cohort_only = verified.get("agreed_work_cohort_only") is True
+        priority = config.get("_missing_dialogue_cohort")
+        if priority is not None:
+            cohort_only = True
+        output_state = ".game-l10n/context-state.json"
+        reusable_inventory_fingerprints = set(previous_task.get("context_agreed_reuse_fingerprints", ()))
+        if previous_task.get("context_work_cohort_only") is True:
+            reusable_inventory_fingerprints.add(previous_task["source_inventory_fingerprint"])
+        if cohort_only:
+            cohort_dir = f".game-l10n/context-progress/agreed/{verified['primary_fingerprint']}"
+            if priority is not None:
+                cohort_dir += "/missing-dialogue-" + priority["sha256"]
+                if retained_context := config.get("_missing_dialogue_prior_context"):
+                    cohort_dir += "-" + stable_hash(retained_context)
+            output_state = cohort_dir + "/state.json"
+            artifact = work_dir / cohort_dir / "context-pack.json"
+            if artifact.resolve() != artifact:
+                raise ConfigurationError("E_CONTEXT_TASK_INVALID: redirected cohort output")
+            private_payload["output_artifact"] = _relative(work_dir, artifact)
+            private_payload["context_work_cohort_only"] = True
+            private_payload["context_finalize_bound_scope"] = True
+        if reusable_inventory_fingerprints:
+            private_payload["context_agreed_reuse_fingerprints"] = sorted(reusable_inventory_fingerprints)
         context_mode = str(
             config.get("project", {}).get("context_mode", ContextMode.AUTO.value)
         )
-        context_routes = list(config.get("routing", {}).get("context_analyzers", []))
+        context_routes = [context_fallback] if context_fallback else list(config.get("routing", {}).get("context_analyzers", []))
         if not context_routes or not all(
             isinstance(item, str) and item.strip() for item in context_routes
         ):
@@ -3166,7 +4749,7 @@ def prepare_data_plane_task(
                 "E_DATA_PLANE_TASK_ROUTE: context analysis requires configured routes"
             )
         route_index = (attempt - 1) % len(context_routes)
-        if previous_receipt_closes and retry_repaired_runtime:
+        if not context_fallback and previous_receipt_closes and retry_repaired_runtime:
             previous_route = previous_task.get("context_route")
             if previous_route not in context_routes:
                 return {
@@ -3203,18 +4786,23 @@ def prepare_data_plane_task(
         base_context_chunk_chars = int(
             config.get("routing", {}).get("context_chunk_chars", 30000)
         )
+        if repaired_context_ceiling is not None:
+            base_context_chunk_chars = repaired_context_ceiling
+            private_payload["compacted_context_input"] = True
+        if context_fallback:
+            base_context_chunk_chars = previous_task["context_chunk_chars"]
         if base_context_chunk_chars <= 0:
             raise ConfigurationError(
                 "E_DATA_PLANE_TASK_ROUTE: context chunk size must be positive"
             )
         made_progress = previous_context_receipt_success > previous_context_baseline
-        context_progress_baseline = max(
-            previous_context_baseline, previous_context_receipt_success
-        )
         context_no_progress_attempts = (
             0 if made_progress else previous_context_no_progress + (1 if attempt > 1 else 0)
         )
         if previous_task.get("context_base_chunk_chars", base_context_chunk_chars) != base_context_chunk_chars:
+            context_no_progress_attempts = 0
+        if context_fallback and (previous_task.get("context_route") != context_fallback
+                                 or context_fallback_worker_limit is not None):
             context_no_progress_attempts = 0
         failed_route_cycles = context_no_progress_attempts // len(context_routes)
         minimum_chunk_chars = min(MIN_CONTEXT_CHUNK_CHARS, base_context_chunk_chars)
@@ -3222,21 +4810,34 @@ def prepare_data_plane_task(
             minimum_chunk_chars,
             base_context_chunk_chars >> min(failed_route_cycles, base_context_chunk_chars.bit_length()),
         )
-        requested_context_workers = int(
-            config.get("routing", {}).get(
-                "context_max_workers", config.get("routing", {}).get("max_workers", 1),
-            )
+        from .native_runtime import native_model_worker_width, native_worker_ceiling
+
+        routing = config.get("routing", {})
+        context_default = int(routing.get("context_max_workers", routing.get("max_workers", 1)))
+        requested_context_workers = context_fallback_worker_limit
+        context_workers = native_model_worker_width(
+            routing, runtime_model, context_default, requested=requested_context_workers,
         )
-        if requested_context_workers < 1:
+        if context_workers < 1:
             raise ConfigurationError("E_DATA_PLANE_TASK_ROUTE: context worker count must be positive")
-        from .native_runtime import native_worker_ceiling
-        configured_context_workers = native_worker_ceiling(work_dir, worker_route, requested_context_workers)
-        context_segments = read_segments(primary_path)
+        configured_context_workers = native_worker_ceiling(work_dir, worker_route, context_workers)
+        context_segments = (recovered_context_segments if recovered_context_segments is not None
+                            else read_segments(primary_path))
+        if priority is not None:
+            targets = priority["targets"]
+            context_segments = [segment for segment in context_segments
+                                if targets.get(segment.id) == hashlib.sha256(segment.source.encode("utf-8")).hexdigest()]
+            if len(context_segments) != len(targets):
+                raise ConfigurationError("E_CONTEXT_COHORT_INVENTORY_MISMATCH")
+            if retained_context:
+                context_segments = [segment for segment in context_segments if segment.id not in retained_context]
         context_preflight = build_context_preflight(context_segments)
         context_fingerprints = context_contract_fingerprints()
         context_preflight_path = (
             work_dir / ".game-l10n" / "context-progress" / "preflight.json"
         )
+        if priority is not None:
+            context_preflight_path = work_dir / cohort_dir / "preflight.json"
         _atomic_json(context_preflight_path, context_preflight)
         source_policies = {
             policy["policy_digest"]: validate_content_source_policy(policy)
@@ -3259,8 +4860,12 @@ def prepare_data_plane_task(
             semantic_route=worker_route,
             runtime_model=runtime_model,
             source_policies=list(source_policies.values()),
+            reusable_inventory_fingerprints=frozenset(reusable_inventory_fingerprints),
         )
         _, pending_context_chunks = _context_progress(work_dir, context_manifest)
+        if context_finalizer_only and (pending_context_chunks
+                or len(context_manifest["chunks"]) != previous_receipt["counts"]["total"]):
+            raise ConfigurationError("E_CONTEXT_FALLBACK_SCOPE_INVALID")
         failure_bindings = list(previous_task.get("context_failure_bindings", []))
         if made_progress:
             failure_bindings = []
@@ -3272,11 +4877,14 @@ def prepare_data_plane_task(
             "chunk_chars": context_chunk_chars, "runtime": runtime,
             "base_chunk_chars": base_context_chunk_chars, "max_workers": configured_context_workers,
             "pending": [chunk["binding_id"] for chunk in pending_context_chunks],
+            **({"admission_recovery": context_recovery} if context_recovery is not None else {}),
         })
         if pending_context_chunks and attempt_binding in failure_bindings:
             for alternative_index, alternative in enumerate(context_routes):
                 alternative_model = str(runtime["models"].get(alternative, alternative)) if runtime else alternative
-                alternative_workers = native_worker_ceiling(work_dir, alternative, requested_context_workers)
+                alternative_workers = native_worker_ceiling(work_dir, alternative, native_model_worker_width(
+                    routing, alternative_model, context_default, requested=requested_context_workers,
+                ))
                 alternative_path, alternative_manifest = _write_context_manifest(
                     work_dir, segments=context_segments, preflight=context_preflight,
                     source_inventory_fingerprint=verified["primary_fingerprint"],
@@ -3286,6 +4894,7 @@ def prepare_data_plane_task(
                     content_source_policy=source_policy, semantic_route=alternative,
                     runtime_model=alternative_model,
                     source_policies=list(source_policies.values()),
+                    reusable_inventory_fingerprints=frozenset(reusable_inventory_fingerprints),
                 )
                 _, alternative_pending = _context_progress(work_dir, alternative_manifest)
                 alternative_binding = stable_hash({
@@ -3294,6 +4903,7 @@ def prepare_data_plane_task(
                     "chunk_chars": context_chunk_chars, "runtime": runtime,
                     "base_chunk_chars": base_context_chunk_chars, "max_workers": alternative_workers,
                     "pending": [chunk["binding_id"] for chunk in alternative_pending],
+                    **({"admission_recovery": context_recovery} if context_recovery is not None else {}),
                 })
                 if alternative_binding not in failure_bindings:
                     route_index, worker_route, runtime_model = alternative_index, alternative, alternative_model
@@ -3309,6 +4919,7 @@ def prepare_data_plane_task(
                     "job_terminal": False, "issue_codes": ["context_repair_required"],
                     "repair_actions": ["repair_context_inputs", "extend_approved_context_routes"],
                 }
+        context_progress_baseline = len(context_manifest["chunks"]) - len(pending_context_chunks)
         private_payload["context_attempt_binding"] = attempt_binding
         private_payload["context_failure_bindings"] = list(dict.fromkeys(failure_bindings))
         relay_max_workers = min(
@@ -3329,7 +4940,7 @@ def prepare_data_plane_task(
                 "context_manifest_sha256": _digest(context_manifest_path),
                 "context_manifest_id": context_manifest["manifest_id"],
                 "source_inventory_fingerprint": verified["primary_fingerprint"],
-                "output_state": ".game-l10n/context-state.json",
+                "output_state": output_state,
                 "context_mode": context_mode,
                 "context_routes": context_routes,
                 "context_route": worker_route,
@@ -3345,8 +4956,7 @@ def prepare_data_plane_task(
                 "context_parallelism": {
                     "max_workers": relay_max_workers,
                     "pending_chunks": len(pending_context_chunks),
-                    "completed_chunks": len(context_manifest["chunks"])
-                    - len(pending_context_chunks),
+                    "completed_chunks": context_progress_baseline,
                     "assignment": "atomic_lowest_unfinished_chunk_claim_loop",
                     "claim_root": ".game-l10n/context-progress/claims",
                     "fragment_root": ".game-l10n/context-progress/fragments",
@@ -3365,6 +4975,19 @@ def prepare_data_plane_task(
                     "outbound_agent_messaging_allowed": False,
                     "claim_schema": CONTEXT_CHUNK_CLAIM_SCHEMA,
                     "result_schema": CONTEXT_CHUNK_RESULT_SCHEMA,
+                    "result_fields": [
+                        "schema", "claim_id", "status", "context_part", "issue_code", "content_provenance",
+                    ],
+                    "result_statuses": ["success", "fallback_required", "error"],
+                    "failure_issue_codes": sorted(CONTEXT_RESULT_ISSUE_CODES),
+                    "context_part_schema": _SCHEMAS[context_manifest["resolved_context_mode"]],
+                    "analysis_instructions": (
+                        f"{_BASE_SYSTEM_PROMPT}\n\n"
+                        f"{_MODE_SYSTEM_PROMPTS[context_manifest['resolved_context_mode']]}"
+                    ),
+                    "content_provenance_template": direct_model_provenance(
+                        source_policy, runtime_model, route=worker_route,
+                    ),
                     "fragment_schema": CONTEXT_FRAGMENT_SCHEMA,
                     "execution_contract": "worker_execution",
                     "content_provenance_required": True,
@@ -3454,7 +5077,7 @@ def prepare_data_plane_task(
             raise ConfigurationError(
                 "E_IMAGE_SCOPE_REQUIRED: image localization requires a verified UI-image scope"
             )
-        scope = json.loads(scope_path.read_text(encoding="utf-8"))
+        scope = image_draft_scope or json.loads(scope_path.read_text(encoding="utf-8"))
         inventory_path = (work_dir / str(scope.get("inventory_path", ""))).resolve()
         if not is_within(inventory_path, work_dir) or not inventory_path.is_file():
             raise ConfigurationError(
@@ -3467,11 +5090,20 @@ def prepare_data_plane_task(
                 "output_image_root": "localized/image-ui",
             }
         )
+        if image_draft_scope:
+            private_payload["image_draft_scope"] = image_draft_scope
+            private_payload["output_image_root"] = _relative(work_dir, output_dir / (artifact.stem + "-assets"))
         from .image_localization import bound_local_assets
 
         private_payload["bound_local_assets"] = bound_local_assets(
             work_dir, inventory_path, game_roots=[Path(root) for root in roots],
         )
+        if webp_revision:
+            private_payload["webp_revision"] = webp_revision
+            private_payload["bound_local_assets"].extend(
+                {"path": row[key], "sha256": row[key + "_sha256"]}
+                for row in webp_revision["failed"] for key in ("before", "after")
+            )
     if worker_role in {"primary_inventory", "independent_inventory", "inventory_reconciler"}:
         private_payload["requirements"].extend(
             [
@@ -3550,6 +5182,8 @@ def prepare_data_plane_task(
                 "preserve_primary_ids_as_downstream_canonical_identity",
                 "repair_method_specific_aliases_on_the_independent_inventory_with_deterministic_evidence",
                 "do_not_match_duplicate_source_text_without_occurrence_or_location_evidence",
+                "use_the_current_activated_workspace_sdk_tools_and_their_synthetic_preparation_cases_to_find_the_newly_implemented_rules",
+                "run_repaired_rules_on_only_bound_residual_dependency_records_using_both_methods_cached_evidence_before_declaring_no_progress",
                 "stage_all_evidenced_repairs_before_running_core_verify_inventory_once_to_bind_the_current_pair",
                 "use_worker_execution_core_runtime_for_the_exact_core_launcher_never_guess_paths",
                 "execute_verify_inventory_using_bound_worker_execution_tool_and_argv",
@@ -3593,6 +5227,11 @@ def prepare_data_plane_task(
                 "workers_must_use_core_claim_context_chunk_command",
                 "each_worker_keeps_at_most_one_core_atomic_claim_active_at_a_time",
                 "workers_must_write_exact_context_chunk_result_schema",
+                "use_context_protocol_result_fields_and_context_part_schema_not_the_finalizer_context_pack_shape",
+                "follow_context_protocol_analysis_instructions_for_the_claims_resolved_mode",
+                "success_results_use_the_exact_claim_id_status_success_and_empty_issue_code",
+                "failure_results_use_empty_context_part_and_a_bound_categorical_failure_issue_code",
+                "copy_bound_provenance_model_route_and_policy_digest_and_record_only_external_sources_actually_used",
                 "workers_must_use_core_commit_context_fragment_command",
                 "after_committing_a_fragment_claim_the_next_lowest_unfinished_chunk",
                 "workers_write_only_slot_owned_fragments_never_the_shared_context_pack",
@@ -3626,6 +5265,12 @@ def prepare_data_plane_task(
                 "do_not_translate_edit_apply_pack_install_launch_or_delegate",
             ]
         )
+        if scoped_image:
+            private_payload["image_inspection_requested_scope"] = require_image_inspection_requested(work_dir)["requested_scope"]
+            private_payload["requirements"].extend([
+                "write_only_the_task_bound_scoped_image_inspection_artifact_do_not_overwrite_the_canonical_image_inventory",
+                "use_the_exact_image_inspection_requested_scope_in_coverage_and_account_only_for_bound_cohort_candidates",
+            ])
     elif webp_review:
         private_payload["webp_visual_review_contract"] = {
             "schema": "parr0t.webp-visual-review.v1",
@@ -3649,11 +5294,19 @@ def prepare_data_plane_task(
                 "do_not_scan_or_ocr_any_unlisted_image",
                 "translate_only_confirmed_text_regions_into_project_target_language",
                 "preserve_format_dimensions_alpha_atlas_layout_and_pixels_outside_text_regions",
-                "record_independent_visual_review_or_explicit_user_acceptance_for_each_asset",
+                "write_review_status_pending_with_no_user_acceptance_evidence_and_never_self_approve"
+                if image_draft_scope else "record_independent_visual_review_or_explicit_user_acceptance_for_each_asset",
                 "write_localized_assets_only_under_output_image_root",
                 "do_not_apply_pack_install_launch_publish_or_delegate",
             ]
         )
+        if webp_revision:
+            private_payload["requirements"].extend([
+                "fix_only_assets_marked_revise_in_the_exact_sealed_independent_review",
+                "compare_the_two_bound_original_scale_pngs_for_each_failed_asset_and_fix_visible_defects",
+                "preserve_previously_approved_assets_and_do_not_reopen_them",
+                "never_erase_or_redraw_artwork_outside_the_confirmed_text_rectangles",
+            ])
     elif purpose == LOCALE_PROBE_PURPOSE:
         private_payload["requirements"].extend([
             "run_only_bounded_read_only_locale_applicability_probe_using_activated_sdk_and_locked_languages",
@@ -3670,6 +5323,14 @@ def prepare_data_plane_task(
             "a_format_or_apply_path_excluded_by_exercised_SDK_behavior_can_disprove_that_exact_route_not_other_unexamined_routes",
             "if_any_required_check_is_disproved_use_unavailable_else_if_unresolved_use_inconclusive_else_use_applicable",
         ])
+        if private_payload.get("locale_display_coverage_recheck"):
+            private_payload["requirements"].extend([
+                "user_observed_missing_dialogue_prior_verified_catalog_alone_does_not_prove_complete_display_scope",
+                "verify_the_active_catalog_actually_covers_all_display_storage_families_including_event_dialogue_and_custom_loader_text",
+                "a_bounded_structural_witness_to_live_dialogue_outside_catalog_disproves_display_coverage_without_needing_a_full_scan",
+                "bounded_structural_witnesses_may_inspect_control_operators_and_hash_provenance_not_emit_source_values",
+                "unresolved_display_dependencies_are_not_coverage_proof_never_guess_or_open_installed_target_language",
+            ])
     elif purpose == LOCALE_LOCAL_PACKAGE_PURPOSE:
         private_payload["requirements"].extend([
             "run_only_the_exact_locale_package_argv_in_the_bound_workspace_using_parr0t_process",
@@ -3693,7 +5354,7 @@ def prepare_data_plane_task(
                 "stage_fixed_synthetic_or_bounded_format_fixtures_and_actual_extraction_round_trip_expectations",
                 "never_use_self_echo_or_no_throw_checks_as_extractor_proof",
                 "reactivate_same_selection_if_bound_workspace_tools_change",
-                "run_core_check_extractor_preparation_with_this_exact_relay",
+                "run_core_check_extractor_preparation_with_this_exact_relay_do_not_create_or_rewrite_its_success_envelope",
                 "on_failure_leave_preparation_pending_never_start_either_inventory",
                 "do_not_translate_repair_inventory_pack_install_launch_or_publish",
                 "readiness_never_establishes_inventory_static_or_runtime_completion",
@@ -3713,6 +5374,8 @@ def prepare_data_plane_task(
         )
     elif worker_role == "inventory_reconciler":
         private_payload["worker_execution"] = _inventory_worker_execution(work_dir, runtime, runner)
+        if local_reconciler:
+            private_payload["local_reconciler"] = True
 
     semantic_kind = {
         "context_analyzer": "localization_context",
@@ -3745,18 +5408,177 @@ def prepare_data_plane_task(
             private_payload["requirements"].extend([
                 "before_examining_candidates_run_bound_windows_image_preview_argv_once_using_parr0t_process",
                 "run_exact_python_executable_then_-I_-B_then_the_complete_offline_processing_argv",
-                "after_preview_command_use_read_to_view_the_returned_private_png_sheets_and_the_ordinal_index",
-                "save_observed_classifications_and_remain_partial_if_a_preview_or_its_original_text_region_was_not_visible",
             ])
-            if originals:
-                private_payload["requirements"][-2] = (
-                    "read_actual_original_scale_pngs_from_the_returned_private_ordinal_index_only_not_just_contact_sheets"
+            if originals and "--blank-proof" in private_payload["offline_processing"][0]["argv"]:
+                private_payload["requirements"].append(
+                    "the_bound_command_only_proves_uniform_static_raster_pixels_and_writes_the_scoped_report_and_envelope;"
+                    "do_not_open_any_source_fill_missing_visual_decisions_or_overwrite_its_evidence"
                 )
+            elif originals:
                 private_payload["requirements"].extend([
                     "visually_inspect_every_available_original_scale_png_at_its_exact_bound_ordinal",
                     "keep_failed_decode_animated_and_visually_unavailable_originals_unexamined",
                     "no_text_is_a_visual_decision_and_does_not_require_visibility_proof_when_exact_image_contains_no_text",
                 ])
+                if "--contrast" in private_payload["offline_processing"][0]["argv"]:
+                    private_payload["requirements"].append(
+                        "read_exact_original_scale_pngs_and_the_bound_light_and_dark_contrast_renderings_when_present;"
+                        "the_composited_matte_is_only_for_inspection_and_does_not_change_canonical_source_bytes"
+                    )
+            else:
+                private_payload["requirements"].extend([
+                    "after_preview_command_use_read_to_view_the_returned_private_png_sheets_and_the_ordinal_index",
+                    "save_observed_classifications_and_remain_partial_if_a_preview_or_its_original_text_region_was_not_visible",
+                ])
+        svg_script = str(Path(__file__).with_name("static_svg_preview.py").resolve())
+        if any(binding["argv"][0] == svg_script for binding in private_payload["offline_processing"]):
+            if (not scoped_image or image_candidate_ordinals is None or len(image_candidate_ordinals) > 32
+                    or len(private_payload["offline_processing"]) != 1):
+                raise ConfigurationError("E_STATIC_SVG_PREVIEW_NOT_BOUND")
+            private_payload["requirements"].extend([
+                "run_exact_static_svg_preview_argv_with_python_-I_-B_via_parr0t_process_before_visually_inspecting_candidates",
+                "read_private_preview_index_and_attach_each_bound_svg_sheet_with_the_:img_selector",
+                "sheet_numeric_labels_are_generated_ordinals_not_original_asset_text",
+                "only_visually_confirmed_previewed_ordinals_are_classified_keep_unsupported_or_inconclusive_ordinals_unexamined",
+                "inspect_outlined_letters_or_unreadably_small_shapes_at_bound_original_scale_if_available_otherwise_keep_unresolved",
+            ])
+        crop_script = str(Path(__file__).with_name("windows_webp_review.py").resolve())
+        if any(row["argv"][0] == crop_script and "--revision-crops" in row["argv"][1:]
+               for row in private_payload["offline_processing"]):
+            if not webp_revision:
+                raise ConfigurationError("E_WEBP_VISUAL_REVIEW_BINDING_INVALID")
+            webp_revision["crop_root"] = _relative(work_dir, artifact.with_name(artifact.stem + "-crops"))
+            private_payload["requirements"].extend([
+                "run_exact_bound_--revision-crops_argv_before_transcribing_the_rejected_image_regions",
+                "read_each_private_before_crop_and_matching_after_crop_using_the_bound_report_order",
+                "crops_only_enlarge_existing_pixels_do_not_infer_a_source_transcription_without_sufficient_evidence",
+            ])
+        if any(row["argv"][0] == crop_script and "--match-final-display" in row["argv"][1:]
+               for row in private_payload["offline_processing"]):
+            from .tooling import _require_pack_input_binding
+
+            if not webp_revision:
+                raise ConfigurationError("E_WEBP_VISUAL_REVIEW_BINDING_INVALID")
+            completion = json.loads((work_dir / ".game-l10n/completion-attestation.json").read_bytes())
+            final_path = Path(completion["result_artifact"]["path"])
+            webp_revision["final_display_matches"] = {
+                "input": _relative(work_dir, final_path), "sha256": _require_pack_input_binding(work_dir, final_path),
+                "output": _relative(work_dir, artifact.with_suffix(".final-text-matches.json")),
+            }
+            private_payload["requirements"].extend([
+                "run_the_bound_--match-final-display_command_to_find_byte_exact_unambiguous_reviewed_transcripts",
+                "read_only_the_matching_helper_output_not_the_full_finalized_text_input",
+                "verify_a_match_visually_for_the_exact_image_context_and_leave_any_unproven_match_unresolved",
+            ])
+        png_draft_script = str(Path(__file__).with_name("windows_png_text_draft.py").resolve())
+        renderer_args = [binding["argv"] for binding in private_payload["offline_processing"] if binding["argv"][0] == png_draft_script]
+        if renderer_args:
+            for argv in renderer_args:
+                if not image_draft_scope or (purpose != IMAGE_COHORT_DRAFT_PURPOSE
+                        and (not webp_revision or "--webp-staging" not in argv[1:])):
+                    raise ConfigurationError("E_PNG_DRAFT_NOT_BOUND")
+            private_payload["windows_png_text_draft"] = {
+                "plan": _relative(work_dir, artifact.with_suffix(".render-plan.json")),
+                "failure": _relative(work_dir, artifact.with_suffix(".render-failure.json")),
+                "schema": "parr0t.windows-png-text-draft.v1", "fields": ["schema", "task_id", "assets"],
+                "asset_fields": ["id", "regions"],
+                "region_fields": ["id", "source", "text", "font_px", "minimum_font_px", "align", "foreground", "background"],
+                "align": ["left", "center"], "background": ["solid", "transparent"],
+            }
+            if webp_revision:
+                private_payload["requirements"].extend([
+                    "read_the_bound_original_and_rejected_png_pairs_at_original_scale_no_new_prepare_only_command_is_needed",
+                    "run_the_bound_--webp-staging_renderer_after_writing_the_plan_and_only_then_run_the_bound_webp_encoder",
+                    "the_staged_png_is_not_a_delivery_artifact_use_only_the_following_pixel_checked_webp_output",
+                ])
+            if image_draft_plan_from is not None:
+                old_relay, old_task = _load_bound_data_plane_relay(work_dir, image_draft_plan_from)
+                old = _png_draft_progress(work_dir, old_task)
+                receipt = json.loads(_data_plane_relay_receipt_path(work_dir, old_relay, old_task).read_bytes())
+                old_inventory = work_dir / old_task["input_image_inventory"]
+                new_inventory = work_dir / private_payload["input_image_inventory"]
+                old_assets = json.loads(old_inventory.read_bytes())["assets"]
+                new_assets = json.loads(new_inventory.read_bytes())["assets"]
+                if image_draft_asset_ordinals is not None:
+                    replay_flags = {"--background-reference", "--diagnose-background", "--verify-ink-outline", "--candidate-matte"}
+                    if any(replay_flags.intersection(argv[1:]) for argv in renderer_args):
+                        raise ConfigurationError("E_PNG_DRAFT_REPLAY_BINDING_INVALID")
+                    ids = [asset["id"] for asset in new_assets]
+                    chosen = set(ids)
+                    old_assets = [asset for asset in old_assets if asset["id"] in chosen]
+                    private_payload["windows_png_text_draft"]["selected_asset_ids"] = ids
+                if (receipt.get("task_id") != old_task["task_id"] or not receipt.get("execution", {}).get("complete")
+                        or receipt.get("status") not in {"error", "partial"} or old["draft_attestation_present"]
+                        or old["matched_transcriptions"] != old["expected_regions"]
+                        or not old["expected_regions"] or old_task["source_roots"] != roots
+                        or old_task["language_binding"] != private_payload["language_binding"]
+                        or old_assets != new_assets):
+                    raise ConfigurationError("E_PNG_DRAFT_REPLAY_BINDING_INVALID")
+                old_binding = old_task["windows_png_text_draft"]
+                private_payload["windows_png_text_draft"]["prior_plan"] = old_binding.get("prior_plan") or {
+                    "task_id": old_task["task_id"], "path": old_binding["plan"],
+                    "sha256": _digest(work_dir / old_binding["plan"]),
+                }
+                if any("--background-reference" in item["argv"][1:]
+                       for item in private_payload["offline_processing"] if item["argv"][0] == png_draft_script):
+                    if not old.get("background_failure"):
+                        raise ConfigurationError("E_PNG_DRAFT_BACKGROUND_EVIDENCE_REQUIRED")
+                    private_payload["windows_png_text_draft"].update({
+                        "background_failure": old["background_failure"],
+                        "background_evidence": _relative(work_dir, artifact.with_suffix(".background-reference.json")),
+                    })
+                    private_payload["requirements"].extend([
+                        "inspect_only_previous_background_failure_ordinals_at_original_scale_without_retranslating",
+                        "if_visible_find_pristine_identical_background_in_same_source_asset_outside_all_text_bounds",
+                        "write_background_evidence_schema_parr0t.png-draft-background-reference.v1_with_task_id_and_regions",
+                        "each_region_only_asset_ordinal_region_ordinal_reference_xy_as_two_pixel_coordinates_and_source_ink_as_rgb",
+                        "reference_origin_selects_the_same_size_as_target_and_must_match_the_original_edges_and_non_ink_pixels",
+                        "do_not_invent_a_matching_reference_if_no_confirmed_copy_exists_leave_failed_background_unresolved",
+                    ])
+                if any("--diagnose-background" in item["argv"][1:]
+                       for item in private_payload["offline_processing"] if item["argv"][0] == png_draft_script):
+                    exact = old.get("background_failure") or old_binding.get("background_failure")
+                    if not exact:
+                        raise ConfigurationError("E_PNG_DRAFT_BACKGROUND_EVIDENCE_REQUIRED")
+                    private_payload["windows_png_text_draft"].update({
+                        "background_failure": exact,
+                        "background_profile": _relative(work_dir, artifact.with_suffix(".background-profile.json")),
+                    })
+                    private_payload["requirements"].extend([
+                        "diagnostic_only_run_the_exact_bound_command_do_not_render_or_rewrite_any_plan",
+                        "return_a_partial_control_envelope_and_include_only_the_bound_background_profile_if_created",
+                    ])
+                if any("--verify-ink-outline" in item["argv"][1:]
+                       for item in private_payload["offline_processing"] if item["argv"][0] == png_draft_script):
+                    if not old.get("background_failure"):
+                        raise ConfigurationError("E_PNG_DRAFT_BACKGROUND_EVIDENCE_REQUIRED")
+                    private_payload["windows_png_text_draft"]["outline_check"] = old["background_failure"]
+                    private_payload["requirements"].append(
+                        "only_the_exact_prior_failed_region_can_use_the_observed_outline_composite_proof"
+                    )
+                if any("--candidate-matte" in item["argv"][1:]
+                       for item in private_payload["offline_processing"] if item["argv"][0] == png_draft_script):
+                    if not old.get("background_failure"):
+                        raise ConfigurationError("E_PNG_DRAFT_BACKGROUND_EVIDENCE_REQUIRED")
+                    private_payload["windows_png_text_draft"]["matte_draft"] = old["background_failure"]
+                    private_payload["requirements"].append(
+                        "candidate_matte_is_not_proof_of_in_region_fidelity_never_self_approve_or_package"
+                    )
+                private_payload["requirements"].append(
+                    "use_the_exact_previously_bound_verified_transcriptions_and_translations_without_retranslation_or_rewriting_the_plan"
+                )
+            else:
+                private_payload["requirements"].extend([
+                    "read_each_exact_bound_original_at_original_resolution_and_transcribe_each_text_rectangle",
+                    "write_the_exact_windows_png_text_draft_plan_in_inventory_asset_and_region_order",
+                    "source_uses_the_original_utf8_transcription_matching_source_text_sha256_and_text_is_the_korean_translation",
+                    "foreground_is_the_detected_text_rgb_and_background_requires_a_visually_confirmed_solid_color_or_transparent_region",
+                    "use_visually_appropriate_font_px_and_minimum_font_px_with_no_clipping_or_art_replacement",
+                ])
+            private_payload["requirements"].extend([
+                "run_bound_windows_png_text_draft_using_exact_python_executable_then_-I_-B_then_complete_offline_processing_argv",
+                "write_success_envelope_only_if_local_renderer_emits_verified_drafts_do_not_self_approve",
+            ])
         encoder = str(Path(__file__).with_name("bound_webp_encode.py").resolve())
         encoder_args = [binding["argv"] for binding in private_payload["offline_processing"] if binding["argv"][0] == encoder]
         if worker_role == "image_localizer" and encoder_args:
@@ -3766,7 +5588,7 @@ def prepare_data_plane_task(
                     "reuse_only_prior_staged_pixels_verified_by_the_bound_processor_never_claim_new_translation",
                     "do_not_overwrite_existing_drafts_or_repeat_semantic_work_if_the_retry_encode_is_blocked",
                 ])
-            else:
+            elif any("--prepare-only" in argv for argv in encoder_args):
                 private_payload["requirements"].extend([
                     "run_the_bound_webp_encoder_argv_with_--prepare-only_to_create_original_scale_pngs",
                     "visually_read_asset-NNNN.source.png_and_render_only_the_bound_text_rectangles",
@@ -3774,16 +5596,31 @@ def prepare_data_plane_task(
                     "use_1_based_asset_order_in_input_image_inventory_for_NNNN_and_preserve_original_dimensions",
                     "run_the_bound_webp_encoder_argv_without_--prepare-only_using_parr0t_process_with_python_-I_-B",
                 ])
+            elif webp_revision and renderer_args:
+                private_payload["requirements"].append(
+                    "run_bound_webp_encoder_with_exact_argv_only_after_verified_webp_png_staging_ready"
+                )
             private_payload["requirements"].extend([
                 "use_asset-NNNN.webp_as_output_only_if_exact_decoded_alpha_and_outside_region_pixels_are_verified",
                 "retain_required_engine_structure_evidence_and_do_not_claim_independent_visual_review",
             ])
+    if image_draft_plan_from is not None and not private_payload.get("windows_png_text_draft", {}).get("prior_plan"):
+        raise ConfigurationError("E_PNG_DRAFT_REPLAY_BINDING_INVALID")
     if source_policy["semantic_content_generation"]:
         private_payload["runtime_model"] = (
             str(runtime["models"].get(worker_route, worker_route))
             if runtime is not None
             else worker_route
         )
+    if options := config.get("_sdk_operation"):
+        from .sdk_operations import bind_task_operation
+
+        updates = bind_task_operation(work_dir, sdk_activation, options["binding"], private_payload,
+                                      [str(path) for path in inspection_assets or []])
+        private_payload["sdk_operation"] = updates["binding"]
+        private_payload["requirements"].extend(updates["requirements"])
+        if updates["inspection_assets"]:
+            inspection_assets = [Path(path) for path in updates["inspection_assets"]]
     if inspection_assets is not None:
         if worker_role != "image_ui_inventory":
             raise ConfigurationError("E_IMAGE_INSPECTION_SCOPE_INVALID: inspection assets require an inspection task")
@@ -3793,9 +5630,12 @@ def prepare_data_plane_task(
             work_dir, inspection_assets, game_roots=[Path(root) for root in roots],
         )
     elif worker_role == "image_ui_inventory":
-        discovery, image_inputs = _image_inventory_candidates(
-            work_dir, output_dir, [Path(root) for root in roots], artifact, config, sdk_activation,
-        )
+        if (image_preview_index is not None and scoped_image) or image_candidate_ordinals is not None:
+            discovery, image_inputs = _cached_preview_discovery(work_dir, roots)
+        else:
+            discovery, image_inputs = _image_inventory_candidates(
+                work_dir, output_dir, [Path(root) for root in roots], artifact, config, sdk_activation,
+            )
         candidate_binding = stable_hash({
             "requested_scope": discovery["requested_scope"], "source_roots": discovery["source_roots"],
             "bound_local_assets": discovery["bound_local_assets"], "unexamined_sources": discovery["unexamined_sources"],
@@ -3820,6 +5660,36 @@ def prepare_data_plane_task(
             "retain_unexamined_sources_in_scope_coverage_until_sdk_evidence_resolves_them",
             "full_requested_scope_is_not_limited_to_previously_confirmed_ui_images",
         ])
+        if image_candidate_ordinals is not None:
+            assets = discovery["bound_local_assets"]
+            if (len(set(image_candidate_ordinals)) != len(image_candidate_ordinals)
+                    or any(type(n) is not int or not 1 <= n <= len(assets) for n in image_candidate_ordinals)):
+                raise ConfigurationError("E_IMAGE_INSPECTION_SCOPE_INVALID")
+            selected = [assets[n - 1] for n in image_candidate_ordinals]
+            if any(Path(row["path"]).resolve() != Path(row["path"])
+                   or _digest(Path(row["path"])) != row["sha256"] for row in selected):
+                raise ConfigurationError("E_IMAGE_CANDIDATE_DISCOVERY_STALE")
+            private_payload["bound_local_assets"] = selected
+            private_payload["image_candidate_ordinals"] = image_candidate_ordinals
+            private_payload["requirements"].extend([
+                "inspect_only_bound_local_assets_zipped_to_image_candidate_ordinals_use_original_global_ordinals",
+                "for_fonts_record_no_text_only_after_confirming_font_format_not_a_sprite_atlas",
+                "for_vectors_check_inline_text_and_outlined_lettering_use_static_visual_attachment_only_when_self_contained_and_inert",
+                "do_not_execute_svg_scripts_expand_entities_or_follow_any_link_or_external_reference",
+                "keep_uncertain_vectors_and_unavailable_attachments_unresolved",
+            ])
+        if scoped_image and (image_preview_index is not None or image_candidate_ordinals is not None):
+            private_payload["image_cohort_observations"] = _relative(work_dir, artifact.with_suffix(".observations.json"))
+            private_payload["image_cohort_observation_contract"] = {
+                "schema": "parr0t.image-cohort-observations.v1", "fields": ["schema", "task_id", "records"],
+                "record_fields": ["ordinal", "decision"],
+                "decisions": ["confirmed", "no_text", "uncertain", "unexamined"],
+            }
+            private_payload["requirements"].extend([
+                "write_image_cohort_observations_for_every_bound_candidate_ordinal_and_include_it_in_artifact_paths",
+                "use_only_exact_bound_control_envelope_issue_codes_and_keep_unavailable_evidence_unexamined",
+                "count_every_selected_ordinal_in_the_report_and_mark_unexamined_if_the_visual_tool_did_not_show_it",
+            ])
         if image_preview_index is not None:
             from .windows_image_preview import _bind_preview_sheets, _select_preview_ordinals
 
@@ -3831,6 +5701,7 @@ def prepare_data_plane_task(
             private_payload["requirements"].extend([
                 "read_each_exact_png_listed_in_image_preview_sheets_with_the_host_image_attachment_tool",
                 "examine_only_those_sheet_ordinals_and_use_their_corresponding_originals_for_full_resolution",
+                "count_only_the_selected_sheet_candidates_in_this_scoped_report" if scoped_image else
                 "retain_all_other_image_candidates_as_unexamined_in_the_full_scope_accounting",
                 "write_partial_inventory_evidence_and_return_only_the_bound_envelope",
             ])
@@ -3987,6 +5858,12 @@ def prepare_data_plane_task(
         "relay_path": _relative(work_dir, relay_path),
         "task_id": task_id,
         "control_generation": control_generation,
+        **({"local_worker_argv": _locale_inventory_relay_command(work_dir, relay_path)}
+           if locale_task_runner is not None or local_reconciler else {}),
+        **({"local_worker_argv": [*core_runtime()["cli_argv"], "check-extractor-preparation",
+              "--workspace", str(work_dir), "--relay", _relative(work_dir, relay_path)]}
+           if verify_prepared_display_drivers else {}),
+        **({"inventory_artifact": _relative(work_dir, artifact)} if full_display_inventory else {}),
         **({"sdk_reconciliation": sdk_repair} if sdk_repair is not None else {}),
         **({"candidate_discovery": task["input_image_candidates"]} if task.get("input_image_candidates") else {}),
     }
@@ -4398,9 +6275,7 @@ def record_data_plane_failure(
     relay, task = _load_bound_data_plane_relay(work_dir, relay_path)
     if relay.get("schema") != DATA_PLANE_RELAY_SCHEMA or "launch_contract" not in relay:
         raise ConfigurationError("E_DATA_PLANE_FAILURE_INVALID: current native launch binding required")
-    receipt_path = data_plane_receipt_path(
-        work_dir, str(relay["worker_role"]), purpose=task.get("purpose", "")
-    )
+    receipt_path = _data_plane_relay_receipt_path(work_dir, relay, task)
     if receipt_path.is_file():
         try:
             receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
@@ -4659,14 +6534,24 @@ def _seal_bound_data_plane_task(
             raise ConfigurationError("E_LOCALE_PROBE_RESULT_INVALID")
         outcome = validate_locale_probe(
             json.loads(artifact_path.read_text(encoding="utf-8")), str(task["task_id"]), result,
+            require_display_coverage=task.get("locale_display_coverage_recheck", False),
         )
         result["issue_codes"] = [outcome]
         _atomic_bytes(artifact_path.with_suffix(".sha256.txt"), _digest(artifact_path).encode("ascii"))
+    elif (task.get("purpose") == EXTRACTOR_PREPARATION_PURPOSE
+          and task.get("sdk_operation_standalone")):
+        if result["status"] == "success":
+            if result["artifact_paths"] != [expected_artifact]:
+                raise ConfigurationError("E_SDK_OPERATION_RESULT_INVALID")
+            _atomic_bytes(artifact_path.with_suffix(".sha256.txt"), _digest(artifact_path).encode("ascii"))
     elif task.get("purpose") == EXTRACTOR_PREPARATION_PURPOSE:
         if result["status"] == "success":
             from .workspace import load_config, require_sdk_activation
             config = load_config(work_dir)
-            require_extractor_preparation(work_dir, config, require_sdk_activation(work_dir, config))
+            require_extractor_preparation(
+                work_dir, config, require_sdk_activation(work_dir, config),
+                display_only=bool(task.get("display_inventory_preparation")),
+            )
     elif task.get("purpose") == LOCALE_LOCAL_PACKAGE_PURPOSE:
         from .filesystem_package import validate_filesystem_package
         from .tooling import _require_pack_input_binding
@@ -4679,6 +6564,13 @@ def _seal_bound_data_plane_task(
                 or _require_pack_input_binding(work_dir, work_dir / binding["result_path"]) != binding["result_sha256"]
                 or validate_filesystem_package(artifact_path)["checkpoint_schema"] != "parr0t.local-release-integrity/v1"):
             raise ConfigurationError("E_LOCALE_PACKAGE_BINDING")
+    elif task.get("purpose") == VERIFIED_PARTIAL_PACKAGE_PURPOSE and (
+        task["verified_partial_package"].get("reviewed_only") or task["verified_partial_package"].get("user_accepted")
+    ):
+        if (result["status"] != "success" or result["artifact_paths"] != [expected_artifact]
+                or result["counts"] != {"error": 0, "pending": 0, "success": 1, "total": 1}):
+            raise ConfigurationError("E_REVIEWED_TEXT_PACKAGE_BINDING")
+        _check_reviewed_text_archive(work_dir, artifact_path, task["verified_partial_package"])
     elif task.get("purpose") == VERIFIED_PARTIAL_PACKAGE_PURPOSE:
         from .filesystem_package import validate_filesystem_package
         from .tooling import _require_pack_input_binding
@@ -4828,8 +6720,7 @@ def _seal_bound_data_plane_task(
                     "E_DATA_PLANE_RESULT_INVALID: bound context contract is missing or changed"
                 )
         try:
-            segments = read_segments(source_path)
-            expected_preflight = build_context_preflight(segments)
+            segments, expected_preflight = _context_attestation_inputs(work_dir, task, native_manifest)
             if preflight_path is not None:
                 preflight_payload = json.loads(
                     preflight_path.read_text(encoding="utf-8")
@@ -4902,6 +6793,7 @@ def _seal_bound_data_plane_task(
             ),
             "source_segments_digest": attestation["ordered_script_hash"],
             "source_inventory_fingerprint": task["source_inventory_fingerprint"],
+            **({"agreed_work_cohort_only": True} if task.get("context_work_cohort_only") else {}),
             "output_sha256": hashlib.sha256(output_body).hexdigest(),
             "output_size": len(output_body),
             "attestation": attestation,
@@ -4960,7 +6852,8 @@ def _seal_bound_data_plane_task(
 
             _verify_engine_media_binding_probe(work_dir, artifact_path, task)
             _atomic_bytes(artifact_path.with_suffix(".sha256.txt"), _digest(artifact_path).encode("ascii"))
-    elif result["worker_role"] == "image_ui_inventory" and task.get("image_preview"):
+    elif (result["worker_role"] == "image_ui_inventory" and task.get("image_preview")
+          and not task.get("image_inspection_requested_scope")):
         if result["status"] in {"success", "partial"}:
             # A scoped preview cannot attest full player-visible scope on its own.
             inspected = min(result["counts"]["success"], task["image_preview"]["asset_count"])
@@ -4969,6 +6862,16 @@ def _seal_bound_data_plane_task(
             result["status"] = "partial"
             result["issue_codes"] = sorted(set(result["issue_codes"]) | {"image_scope_unexamined"})
             result["counts"] = {"total": total, "success": inspected, "error": errors, "pending": total - inspected - errors}
+    elif task.get("image_inspection_requested_scope") and result["status"] in {"success", "partial"}:
+        coverage, _, positives = _image_cohort_report(work_dir, task, artifact_path)
+        _image_cohort_observations(work_dir, task, result["artifact_paths"], coverage, positives, sealing=True)
+        sidecar = artifact_path.with_suffix(".sha256.txt")
+        digest = _digest(artifact_path)
+        if sidecar.exists() and sidecar.read_text(encoding="ascii") != digest:
+            raise ConfigurationError("E_IMAGE_COHORT_BINDING_INVALID")
+        _atomic_bytes(sidecar, digest.encode("ascii"))
+        result["status"] = "partial"
+        result["issue_codes"] = sorted(set(result["issue_codes"]) | {"image_scope_unexamined"})
     elif result["worker_role"] == "image_ui_inventory" and result["status"] == "success":
         discovery = None
         if task.get("input_image_candidates"):
@@ -5003,12 +6906,23 @@ def _seal_bound_data_plane_task(
             raise ConfigurationError(
                 "E_DATA_PLANE_RESULT_INVALID: bound image inventory changed"
             )
-        verify_image_localization_results(
-            work_dir,
-            inventory_path,
-            artifact_path,
-            game_roots=[Path(item) for item in task.get("source_roots", [])],
-        )
+        if task.get("image_draft_scope"):
+            from .image_localization import _verify_image_localization_results
+
+            _verify_image_localization_results(
+                work_dir, inventory_path, artifact_path, game_roots=[Path(item) for item in task["source_roots"]],
+                draft_scope=task["image_draft_scope"], draft_root=work_dir / task["output_image_root"],
+            )
+            result["status"] = "partial"
+            result["issue_codes"] = sorted(set(result["issue_codes"]) | {"image_scope_unexamined"})
+        else:
+            verify_image_localization_results(
+                work_dir, inventory_path, artifact_path, game_roots=[Path(item) for item in task["source_roots"]],
+            )
+    sdk_metadata = None
+    if task.get("sdk_operation") and result["status"] in {"success", "partial"}:
+        from .sdk_operations import seal_operation
+        sdk_metadata = seal_operation(work_dir, task, result["artifact_paths"])
     current_relay = relay.get("schema") == DATA_PLANE_RELAY_SCHEMA
     execution = _relay_execution_summary(work_dir, relay)
     receipt = {
@@ -5026,11 +6940,10 @@ def _seal_bound_data_plane_task(
         "artifact_paths": result["artifact_paths"],
         "queue_transitions": result["queue_transitions"],
         "control_generation": task["control_generation"],
+        **({"sdk_metadata_sha256": stable_hash(sdk_metadata)} if sdk_metadata is not None else {}),
         **({"execution": execution} if current_relay else {}),
     }
-    receipt_path = data_plane_receipt_path(
-        work_dir, str(result["worker_role"]), purpose=task.get("purpose", "")
-    )
+    receipt_path = _data_plane_relay_receipt_path(work_dir, relay, task)
     _seal_inventory_constraint(work_dir, relay, task, receipt)
     _write_data_plane_receipt(work_dir, relay, receipt_path, receipt)
     return {
@@ -5086,9 +6999,7 @@ def _seal_ended_data_plane_task(
         "control_generation": task["control_generation"],
         **({"execution": execution} if current_relay else {}),
     }
-    receipt_path = data_plane_receipt_path(
-        work_dir, str(relay["worker_role"]), purpose=task.get("purpose", "")
-    )
+    receipt_path = _data_plane_relay_receipt_path(work_dir, relay, task)
     _write_data_plane_receipt(work_dir, relay, receipt_path, receipt)
     return {
         "schema": receipt["schema"],
@@ -5165,6 +7076,8 @@ def seal_data_plane_task(
     """Seal one data-plane task, including a worker ending without valid output."""
 
     relay, task = _load_bound_data_plane_relay(work_dir, relay_path)
+    if task.get("locale_task_runner") or task.get("local_reconciler"):
+        raise ConfigurationError("E_LOCALE_INVENTORY_RUN_REQUIRED: run the bound local worker, not the native sealer")
     if "launch_contract" in relay:
         require_native_workers_ended(work_dir, relay_path)
     execution = _relay_execution_summary(work_dir, relay)
@@ -5298,3 +7211,81 @@ def seal_data_plane_task(
             ),
             execution=execution,
         )
+
+
+def run_bound_locale_inventory(work_dir: Path, relay_path: Path) -> dict[str, Any]:
+    """Execute one activated, role-specific SDK driver in the isolated relay process."""
+    from .workspace import load_config, require_sdk_activation
+
+    with exclusive_file_lock(relay_path.with_suffix(".locale-run.lock"),
+                             issue_code="E_LOCALE_INVENTORY_RUN_ACTIVE", blocking=False):
+        relay, task = _load_bound_data_plane_relay(work_dir, relay_path)
+        role = task["worker_role"]
+        if "launch_contract" in relay:
+            raise ConfigurationError("E_LOCALE_INVENTORY_RUN_INVALID")
+        config = load_config(work_dir)
+        activation = require_sdk_activation(work_dir, config)
+        if activation != task["sdk_activation"]:
+            raise ConfigurationError("E_LOCALE_INVENTORY_RUN_INVALID: source binding changed")
+        route = (task.get("locale_probe_binding") or {}).get("route")
+        if role == "inventory_reconciler" and task.get("local_reconciler"):
+            script_argv = _reconciler_script_argv(work_dir, relay_path, relay, task, activation)
+            script = Path(script_argv[0])
+        else:
+            binding = task.get("locale_task_runner")
+            probe_binding = task.get("locale_probe_binding") or {}
+            if (role not in {"primary_inventory", "independent_inventory"} or not binding
+                    or route not in {"locale_data", "display_extraction"}):
+                raise ConfigurationError("E_LOCALE_INVENTORY_RUN_INVALID")
+            require_extractor_preparation(work_dir, config, activation, display_only=route == "display_extraction")
+            probe = current_locale_probe(work_dir, config, activation)
+            expected_status = "applicable" if route == "locale_data" else "unavailable"
+            if (not probe or probe["inventory_status"] != expected_status
+                    or probe["evidence_fingerprint"] != probe_binding.get("evidence_fingerprint")):
+                raise ConfigurationError("E_LOCALE_INVENTORY_RUN_INVALID: source binding changed")
+            prefix = "locale" if route == "locale_data" else "display"
+            name = f"{prefix}_inventory_{role.removesuffix('_inventory')}_worker.py"
+            script = work_dir / "tools" / name
+            if (binding.get("path") != "tools/" + name or script.resolve() != script
+                    or _digest(script) != binding.get("sha256")):
+                raise ConfigurationError("E_LOCALE_INVENTORY_RUN_INVALID: SDK runner changed")
+            script_argv = [str(script), str(work_dir / relay["task_path"])]
+        envelope = work_dir / task["output_envelope"]
+        receipt = data_plane_receipt_path(work_dir, role)
+        if receipt.is_file() and json.loads(receipt.read_bytes()).get("task_id") == task["task_id"]:
+            raise ConfigurationError("E_LOCALE_INVENTORY_RUN_INVALID: task is already sealed")
+        if envelope.exists():
+            return _seal_ended_data_plane_task(work_dir, relay, task, issue_code="task_incomplete")
+        previous_argv, previous_path = sys.argv, sys.path
+        artifact = work_dir / task["output_artifact"]
+        if artifact.resolve() != artifact or not is_within(artifact, work_dir):
+            raise ConfigurationError("E_LOCALE_INVENTORY_RUN_INVALID: redirected output")
+        artifact.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            sys.argv = script_argv
+            sys.path = [str(script.parent), *previous_path]
+            with chdir(work_dir), open(os.devnull, "w", encoding="utf-8") as sink, redirect_stdout(sink), redirect_stderr(sink):
+                try:
+                    runpy.run_path(str(script), run_name="__main__")
+                except SystemExit as error:
+                    if error.code not in (None, 0):
+                        raise ConfigurationError("E_LOCALE_INVENTORY_RUN_FAILED") from None
+            return _seal_bound_data_plane_task(work_dir, relay, task)
+        except Exception as error:
+            if route == "display_extraction":
+                trace = error.__traceback__
+                diagnostic = None
+                while trace is not None:
+                    location = Path(trace.tb_frame.f_code.co_filename).name
+                    if location in _SDK_FAILURE_SITES:
+                        diagnostic = {"task_id": task["task_id"], "site": location, "line": trace.tb_lineno}
+                    trace = trace.tb_next
+                if diagnostic is not None:
+                    category = type(error).__name__
+                    _atomic_json(receipt.with_name("sealed-display-failure.json"), {
+                        **diagnostic, "category": category if category in _SDK_FAILURE_TYPES else "unknown",
+                    })
+            # Never expose the runner's text, source filenames, exception text or partial result.
+            return _seal_ended_data_plane_task(work_dir, relay, task, issue_code="task_incomplete")
+        finally:
+            sys.argv, sys.path = previous_argv, previous_path

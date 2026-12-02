@@ -78,6 +78,8 @@ _TARGET_SCRIPT_PATTERNS = {
 }
 _SHORT_IMMUTABLE_TOKEN = re.compile(r"[A-Z0-9_.:+/%\-]{1,12}")
 _LATIN_WORD = re.compile(r"[A-Za-z]{2,}")
+_JAPANESE_KANA = re.compile(r"[\u3041-\u3096\u309d-\u309f\u30a1-\u30fa\u30fd-\u30ff\uff66-\uff9d]")
+JAPANESE_MIXED_REASON = "target_script_japanese_mixed"
 _TARGET_LANGUAGE_EXCEPTIONS = {
     "acronym",
     "control_token",
@@ -85,6 +87,9 @@ _TARGET_LANGUAGE_EXCEPTIONS = {
     "proper_name",
     "required_foreign_text",
 }
+
+def _has_rendered_japanese_kana(text: str) -> bool:
+    return _JAPANESE_KANA.search(_DEFAULT_PROTECTED_RE.sub(" ", text)) is not None
 
 
 def _normalized(value: Any) -> str:
@@ -212,6 +217,8 @@ def target_language_review_reasons(
     text = _DEFAULT_PROTECTED_RE.sub(" ", text)
     target_script_count = len(expected.findall(text))
     if target_script_count:
+        if language == "ko" and _JAPANESE_KANA.search(text):
+            return [JAPANESE_MIXED_REASON]
         latin_letters = sum(
             character.isascii() and character.isalpha() for character in text
         )

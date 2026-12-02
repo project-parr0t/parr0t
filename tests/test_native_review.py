@@ -51,6 +51,28 @@ class NativeReviewTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "SCOPE_IMMUTABLE"):
                 _record_additional_fallback_review(root, [replace(segments[0], source="different")], provider, model)
 
+    def test_additional_rewrite_cannot_be_reissued_for_a_changed_candidate(self):
+        from dataclasses import replace
+        from game_l10n.native_pass import _load_task_manifest
+        from game_l10n.review_policy import _additional_fallback_review_budget, _record_additional_fallback_review
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            provider, model = "native-rewrite", "fixture/exact"
+            source = root / "held.jsonl"
+            source.write_text(json.dumps(asdict(review_segment("held"))) + "\n", encoding="utf-8")
+            segments = read_segments(source)
+            out = _record_additional_fallback_review(root, segments, provider, model, pass_kind="rewrite")
+            prepare_native_tasks(root, source, segments, out, pass_kind="rewrite",
+                                 route_binding={"provider": provider, "model": model, "attempt": 1})
+            manifest_path = out / "manifest.json"
+            manifest = _load_task_manifest(root, manifest_path)
+            self.assertEqual(_additional_fallback_review_budget(root, manifest_path, manifest), 1)
+            with self.assertRaisesRegex(ValueError, "SCOPE_IMMUTABLE"):
+                _record_additional_fallback_review(
+                    root, [replace(segments[0], source="changed")], provider, model, pass_kind="rewrite",
+                )
+
     def test_explicit_review_budget_does_not_reset_when_candidate_generation_advances(self):
         from game_l10n.models import AttemptRecord
         from game_l10n.native_review import _bound_result, _pending_segment, partition_native_review_routes
@@ -73,7 +95,9 @@ class NativeReviewTests(unittest.TestCase):
         author, judge = "fixture/author", "fixture/judge"
         direct = review_segment("ordinary")
         routed = review_segment("requires-independent-judge")
-        routed.metadata["_parr0t_candidate"]["content_provenance_lineage"] = [{"model": author}]
+        routed.metadata["_parr0t_candidate"]["content_provenance_lineage"] = [
+            {"model": judge}, {"model": author},
+        ]
         policy = {"route_models": {fallback: author, alternate: judge},
                   "candidate_model_routes": {author: alternate}, "attempt_limits": {alternate: 2}}
         groups = partition_native_review_routes([direct, routed], [fallback], stage="review", **policy)
@@ -324,12 +348,16 @@ class NativeReviewTests(unittest.TestCase):
                     root / "delivery.json",
                     include_unreviewed=True,
                     report=root / "delivery-report.json",
+                    recovery_dir=root / "recover",
                 )
 
             self.assertEqual(summary["included"], 1)
             self.assertEqual(summary["integrity_rejected"], 1)
             self.assertEqual(summary["source_preserved_total"], 1)
             preserved = read_translation_results(root / "delivery.json")
+            recovery = read_segments(root / summary["recovery_input"])
+            self.assertEqual([(row.id, row.source) for row in recovery], [(segment.id, segment.source)])
+            self.assertEqual(read_segments(root / summary["carried_candidates"]), [])
             self.assertEqual([row.status for row in preserved], ["source_preserved"])
             self.assertEqual(preserved[0].text, preserved[0].source)
             self.assertEqual(preserved[0].acceptance_authority, "integrity_gate")
@@ -344,6 +372,48 @@ class NativeReviewTests(unittest.TestCase):
             report = json.loads((root / "delivery-report.json").read_text())
             self.assertEqual(report["integrity_rejections"][0]["target_id"], "unsafe")
             self.assertTrue(report["integrity_rejections"][0]["issue_codes"])
+
+    def test_unchanged_packaged_rewrite_preserves_candidate_for_a_fresh_judge(self):
+        from game_l10n.models import AttemptRecord
+        from game_l10n.native_review import (_bound_result, _pending_segment, collect_native_rewrite,
+                                             _issue_review_queue, _review_admission, _review_queue_parents)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            base = review_segment("packaged")
+            result = _bound_result(base)
+            result.attempts = [AttemptRecord("review", "native-sol", "rewrite", candidate_generation=1)]
+            result.metadata.update(rewrite_issues=["voice"], packaged_draft_review={
+                "provider": "native-sol", "model": "fixture/sol", "max_calls": 40,
+            })
+            segment = _pending_segment(base, result)
+            _issue_review_queue(root, [segment], "escalation", "fixture-triage", {})
+            parents = _review_queue_parents([segment])
+            segment = _pending_segment(segment, result)
+            _issue_review_queue(root, [segment], "rewrite", "fixture-review", parents)
+            source, tasks, results = root / "source.jsonl", root / "tasks", root / "results"
+            source.write_text(json.dumps(asdict(segment)) + "\n", encoding="utf-8")
+            prepare_native_tasks(root, source, [segment], tasks, pass_kind="rewrite")
+            results.mkdir()
+            write_semantic_result_rows(results / "task-0001.jsonl", [{
+                "target_id": segment.id, "status": "success", "text": result.text, "issues": [],
+            }])
+            import_native_wave(root, tasks / "manifest.json", results, 1)
+            routing = {"review_triagers": ["native-fixture"]}
+            (root / "game-l10n.json").write_text(json.dumps({"routing": routing}), encoding="utf-8")
+            output = root / "collected"
+            summary = collect_native_rewrite(root, source, tasks / "manifest.json", output)
+            self.assertEqual((summary["accepted"], summary["confirmation_pending"],
+                              summary["unresolved"]), (0, 1, 0))
+            queued = read_segments(output / "confirmation-input.jsonl")
+            self.assertEqual(_review_admission(root, queued, routing, stage="review")["routes"],
+                             {"confirmation": 1})
+            pending = _bound_result(queued[0])
+            self.assertEqual((pending.text, pending.candidate_generation, pending.candidate_digest),
+                             (result.text, result.candidate_generation, result.candidate_digest))
+            self.assertEqual(pending.attempts[:-1], result.attempts)
+            self.assertEqual(pending.attempts[-1].issues, ["rewrite_unchanged"])
+            self.assertEqual(pending.metadata["rewrite_issues"], ["voice"])
 
     def test_native_rewrite_preserves_history_and_requires_current_confirmation(self):
         from game_l10n.models import AttemptRecord
@@ -389,6 +459,7 @@ class NativeReviewTests(unittest.TestCase):
             tail_rows = read_translation_results(tail / "results.json")
             self.assertEqual([r.segment_id for r in tail_rows], ["failed", "untranslated"])
             self.assertEqual(tail_rows[1].attempts[-1].issues, ["target_script_absent"])
+            self.assertEqual(tail_rows[1].metadata["rewrite_issues"], ["fluency", "voice"])
             self.assertEqual(read_segments(tail / "confirmation-input.jsonl"), [])
             invalid = root / "reordered.jsonl"
             invalid.write_text("\n".join(json.dumps(asdict(s)) for s in reversed(segments)) + "\n")
@@ -399,6 +470,10 @@ class NativeReviewTests(unittest.TestCase):
             self.assertEqual(summary["accepted"], 0)
             self.assertEqual(summary["confirmation_pending"], 2)
             self.assertEqual(summary["unresolved"], 2)
+            self.assertEqual(summary["rejection_counts"], {
+                "fallback_required": 1, "integrity_validation_failed": 1,
+            })
+            self.assertEqual(summary["integrity_issue_counts"], {"target_script_absent": 1})
             confirmation = read_segments(root / "collected/confirmation-input.jsonl")
             self.assertEqual([_bound_result(s).candidate_generation for s in confirmation], [2, 1])
             self.assertTrue(all(len(_bound_result(s).attempts) == 3 for s in confirmation))
@@ -416,18 +491,99 @@ class NativeReviewTests(unittest.TestCase):
                     collect_reviewed_candidates(root, source,
                         [root / "collected/results.json"], root / "invalid.json")
 
-    def test_retranslation_keeps_sealed_review_history_and_requires_confirmation(self):
+    def test_scoped_language_repair_preserves_reviewer_history_and_model_ceiling(self):
         from dataclasses import replace
+        from game_l10n.formats import write_results
         from game_l10n.models import AttemptRecord
         from game_l10n.native_review import (
-            _bound_result, _issue_review_queue, _pending_segment, _review_queue_parents, collect_native_rewrite,
+            _bound_result, _issue_review_queue, _pending_segment, _resume_review_queues, _review_queue_parents,
+            collect_native_rewrite,
         )
+        from game_l10n.native_runtime import configure_native_runtime
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            provider, model = "native-sol", "fixture/repair"
+            reviewer, original_model = "native-review-fallback", "fixture/judge"
+            bases = [replace(review_segment(key), previous="previous", next="next")
+                     for key in ("repair", "capped")]
+            parents = {}
+            for index, route in enumerate(("escalation", "rewrite", "rewrite_retry")):
+                pending = []
+                for base in bases:
+                    state = _bound_result(base)
+                    state.metadata.update({
+                        "packaged_draft_review": {"provider": reviewer, "model": original_model, "max_calls": 40},
+                        "rewrite_issues": ["fluency"], "target_language_risk": ["target_script_absent"],
+                    })
+                    state.attempts = [
+                        AttemptRecord("review", reviewer, "rewrite", model=original_model, candidate_generation=1),
+                        AttemptRecord("review-rewrite", "native-rewrite", "error", model=original_model,
+                                      candidate_generation=1, issues=["target_script_absent"]),
+                    ]
+                    if base.id == "capped":
+                        state.attempts.insert(0, AttemptRecord("review", provider, "error", model=model,
+                                                             candidate_generation=0))
+                    pending.append(_pending_segment(base, state))
+                _issue_review_queue(root, pending, route, str(index), parents)
+                parents = _review_queue_parents(pending)
+            inventory, approved, queue = root / "inventory.jsonl", root / "approved.json", root / "unresolved-input.jsonl"
+            inventory.write_text("".join(json.dumps(asdict(row)) + "\n" for row in bases), encoding="utf-8")
+            write_results(approved, [])
+            queue.write_text("".join(json.dumps(asdict(row)) + "\n" for row in pending), encoding="utf-8")
+            (root / "game-l10n.json").write_text(json.dumps({"routing": {
+                "review_triagers": ["native-luna"], "reviewers": [reviewer], "rewriters": ["native-rewrite"],
+                "review_model_call_limits": {model: 1, original_model: 40},
+            }}), encoding="utf-8")
+            configure_native_runtime(root, "codex", {
+                provider: model, reviewer: original_model, "native-rewrite": original_model,
+            })
+            with patch("game_l10n.native_review.require_inventory_attestation"):
+                selected = _resume_review_queues(root, inventory, approved, [queue], root / "resume",
+                                                repair_provider=provider)
+            ready = next(row for row in selected["queues"].values() if row.get("provider") == provider)
+            self.assertEqual(ready["count"], 1)
+            held = selected["queues"]["routes_exhausted:rewrite_retry"]
+            self.assertEqual([row.id for row in read_segments(root / held["input"])], ["capped"])
+            source, tasks, results = root / ready["input"], root / "tasks", root / "results"
+            segments = read_segments(source)
+            before = _bound_result(segments[0])
+            prepare_native_tasks(root, source, segments, tasks, pass_kind="rewrite",
+                                 route_binding={"provider": provider, "model": model, "attempt": 1})
+            results.mkdir()
+            write_semantic_result_rows(results / "task-0001.jsonl", [
+                {"target_id": "repair", "status": "success", "text": "\uac00\ub098", "issues": []},
+            ])
+            import_native_wave(root, tasks / "manifest.json", results, 1)
+            collected = collect_native_rewrite(root, source, tasks / "manifest.json", root / "collected",
+                                               target_language="Korean")
+            self.assertEqual(collected["confirmation_pending"], 1)
+            self.assertEqual(collected["accepted"], 0)
+            after = _bound_result(read_segments(root / "collected/confirmation-input.jsonl")[0])
+            self.assertEqual(after.attempts[:-1], before.attempts)
+            self.assertEqual((after.attempts[-1].provider, after.attempts[-1].model), (provider, model))
+            with patch("game_l10n.native_review.require_inventory_attestation"):
+                confirmation = _resume_review_queues(root, inventory, approved,
+                    [root / "collected/confirmation-input.jsonl"], root / "confirmation", repair_provider=provider)
+            selected_judge = next(iter(confirmation["queues"].values()))
+            self.assertEqual((selected_judge["operation"], selected_judge["provider"], selected_judge["model"]),
+                             ("judge", reviewer, original_model))
+
+    def test_retranslation_keeps_sealed_review_history_and_requires_confirmation(self):
+        from dataclasses import replace
+        from game_l10n.formats import write_results
+        from game_l10n.models import AttemptRecord
+        from game_l10n.native_review import (
+            _bound_result, _issue_review_queue, _pending_segment, _resume_review_queues, _review_queue_parents,
+            collect_native_rewrite,
+        )
+        from game_l10n.native_runtime import configure_native_runtime
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             provider, model = "native-sol", "fixture/sol"
             bases = [replace(review_segment(key), previous="previous", next="next")
-                     for key in ("repaired", "unsafe")]
+                     for key in ("repaired", "unsafe", "not-language", "capped")]
             parents = {}
             for index, route in enumerate(("escalation", "rewrite", "rewrite_retry")):
                 pending = []
@@ -439,12 +595,34 @@ class NativeReviewTests(unittest.TestCase):
                                       issues=["target_script_absent"]),
                     ]
                     state.metadata["rewrite_issues"] = ["meaning"]
-                    state.metadata["target_language_risk"] = ["target_script_absent"]
+                    if base.id != "not-language":
+                        state.metadata["target_language_risk"] = ["target_script_absent"]
+                    if base.id == "capped":
+                        state.attempts.insert(0, AttemptRecord(
+                            "review", provider, "rewrite", candidate_generation=1, model=model,
+                        ))
                     pending.append(_pending_segment(base, state))
                 _issue_review_queue(root, pending, route, str(index), parents)
                 parents = _review_queue_parents(pending)
-            source, tasks, results = root / "pending.jsonl", root / "tasks", root / "results"
-            source.write_text("".join(json.dumps(asdict(row)) + "\n" for row in pending), encoding="utf-8")
+            inventory, approved, queue = root / "inventory.jsonl", root / "approved.json", root / "unresolved-input.jsonl"
+            inventory.write_text("".join(json.dumps(asdict(row)) + "\n" for row in bases), encoding="utf-8")
+            write_results(approved, [])
+            queue.write_text("".join(json.dumps(asdict(row)) + "\n" for row in pending), encoding="utf-8")
+            (root / "game-l10n.json").write_text(json.dumps({"routing": {
+                "review_triagers": ["native-luna"], "translators": [provider], "rewriters": ["native-rewrite"],
+                "review_model_call_limits": {model: 1},
+            }}), encoding="utf-8")
+            configure_native_runtime(root, "codex", {provider: model, "native-rewrite": "fixture/rewriter"})
+            with patch("game_l10n.native_review.require_inventory_attestation"):
+                selected = _resume_review_queues(
+                    root, inventory, approved, [queue], root / "resume", language_retranslation=(provider, model),
+                )
+            ready = selected["queues"]["language_integrity_retranslation"]
+            held = selected["queues"]["routes_exhausted:rewrite_retry"]
+            self.assertEqual((ready["provider"], ready["model"]), (provider, model))
+            self.assertEqual([row.id for row in read_segments(root / held["input"])], ["not-language", "capped"])
+            source, tasks, results = root / ready["input"], root / "tasks", root / "results"
+            self.assertEqual([row.id for row in read_segments(source)], ["repaired", "unsafe"])
             prepare_native_tasks(root, source, read_segments(source), tasks, pass_kind="translation",
                                  route_binding={"provider": provider, "model": model, "attempt": 1})
             results.mkdir()
@@ -454,9 +632,6 @@ class NativeReviewTests(unittest.TestCase):
             ])
             manifest = tasks / "manifest.json"
             import_native_wave(root, manifest, results, 1)
-            (root / "game-l10n.json").write_text(json.dumps({"routing": {
-                "review_triagers": ["native-luna"], "translators": [provider],
-            }}), encoding="utf-8")
             destination = root / "collected"
             with self.assertRaisesRegex(ValueError, "REWRITE_PASS_REQUIRED"):
                 collect_native_rewrite(root, source, manifest, destination, target_language="ko")
@@ -525,6 +700,436 @@ class NativeReviewTests(unittest.TestCase):
                     collect_reviewed_candidates(root, source,
                                                 [root / "stale.json"], root / "invalid.json")
             self.assertFalse((root / "invalid.json").exists())
+
+    def test_reviewed_text_materializes_only_current_locked_unambiguous_rows(self):
+        import re
+
+        from game_l10n.coverage import record_inventory_display_skip, save_inventory_attestation
+        from game_l10n.formats import write_results
+        from game_l10n.models import TranslationResult
+        from game_l10n.native_review import _lock_review_approvals, collect_locked_reviewed_text
+        from game_l10n.store import stable_hash
+        from tests.test_coverage import write_inventory
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            (root / ".game-l10n").mkdir()
+            inventory = root / "primary.json"
+            other = root / "independent.json"
+            for path, method in ((inventory, "primary"), (other, "independent")):
+                write_inventory(path, method, [{"id": key, "source": "Menu"} for key in "abcd"]
+                                + [{"id": "e", "source": r"Message\!"}],
+                                declared_complete=False)
+                payload = json.loads(path.read_bytes())
+                payload["coverage"]["pending_display_dependencies"] = [{"reason": "dynamic-display-expression"}]
+                path.write_text(json.dumps(payload), "utf-8")
+            record_inventory_display_skip(root, save_inventory_attestation(root, inventory, other))
+
+            def result(key, text, source="Menu"):
+                return TranslationResult(key, source, text, "reviewed", candidate_digest=stable_hash(text),
+                                         candidate_generation=1, acceptance_authority="reviewer")
+
+            a, b, c, d = (result("a", "\uac00\ub098"), result("b", "\ub098\ub2e4"), result("c", "\ub2e4\ub77c"),
+                          result("d", "\ub77c\ub9c8", "Stale"))
+            other_c = result("c", "\ub9c8\ubc14")
+            invalid_e = result("e", "\ubc14\uc0ac", r"Message\!")
+            write_results(root / "batches/first/accepted.json", [d, c, b, a, invalid_e])
+            write_results(root / "batches/second/accepted.json", [a, other_c])
+            _lock_review_approvals(root, [a, c, d, other_c, invalid_e])
+            output = root / "deliver/approved.json"
+            with patch("game_l10n.native_review.require_control_plane_ready"):
+                summary = collect_locked_reviewed_text(root, inventory, output, target_language="ko", glossary=[],
+                                                       engine_controls=re.compile(r"\\!"))
+            self.assertEqual([(row.segment_id, row.text) for row in read_translation_results(output)],
+                             [("a", "\uac00\ub098")])
+            self.assertEqual((summary["reviewed"], summary["omitted_active"], summary["conflicts"],
+                              summary["engine_control_rejections"]), (1, 4, 1, 1))
+            safe_output = root / "deliver/with-drafts.json"
+            with patch("game_l10n.native_review.require_control_plane_ready"):
+                collect_locked_reviewed_text(root, inventory, safe_output, target_language="ko", glossary=[],
+                                             include_current_safe_drafts=True, engine_controls=re.compile(r"\\!"))
+            self.assertEqual([row.to_dict() for row in read_translation_results(safe_output)],
+                             [row.to_dict() for row in read_translation_results(output)])
+
+    def test_dialogue_tone_replan_expands_only_receipt_bound_original_groups(self):
+        self._exercise_dialogue_tone_replan(legacy=False)
+
+    def test_historical_dialogue_tone_replan_reconstructs_exact_sealed_lineage(self):
+        self._exercise_dialogue_tone_replan(legacy=True)
+
+    def _exercise_dialogue_tone_replan(self, *, legacy):
+        import copy
+        import re
+        from hashlib import sha256
+        from zipfile import ZipFile
+
+        from game_l10n.formats import write_results
+        from game_l10n.models import AttemptRecord, Segment, TranslationResult
+        from game_l10n.native_review import (
+            REVIEW_STATE_KEY, _bound_result, _expand_dialogue_tone_approvals, _issue_review_queue,
+            _lock_review_approvals, _prepare_dialogue_tone_review, _replan_dialogue_tone_pending,
+            _review_queue_parents, _review_receipt_path, _queue_transition_path, _review_approval_path,
+        )
+        from game_l10n.release_checkpoint import CHECKPOINT_NAME
+        from game_l10n.store import stable_hash
+        from game_l10n.native_followup import _atomic_json
+
+        def issue_queue(work_dir, pending, route, predecessor, parents, **locators):
+            if not legacy:
+                return _issue_review_queue(work_dir, pending, route, predecessor, parents, **locators)
+            receipt = {"schema": "parr0t.native-review-queue.v1", "route": route, "predecessor": predecessor,
+                       "entries": {s.id: {"binding": stable_hash(asdict(s)), "parent": parents.get(s.id)}
+                                   for s in pending}}
+            key = stable_hash(receipt)
+            _atomic_json(_review_receipt_path(work_dir, key), receipt)
+            for segment in pending:
+                segment.metadata[REVIEW_STATE_KEY]["queue_receipt"] = key
+                if segment.id in parents:
+                    _atomic_json(_queue_transition_path(work_dir, segment.id, parents[segment.id]),
+                                 {"first_successor": key})
+
+        def lock_approvals(work_dir, accepted):
+            if not legacy:
+                return _lock_review_approvals(work_dir, accepted)
+            for row in accepted:
+                _atomic_json(_review_approval_path(work_dir, row.segment_id, row.source,
+                                                  row.candidate_generation, row.candidate_digest),
+                             {"schema": "parr0t.native-review-approval.v1"})
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            primary, fallback = "native-dialogue-sol", "native-review-fallback"
+            old_models = {primary: "fixture/old", fallback: "fixture/fallback"}
+            models = {**old_models, primary: "fixture/new"}
+            config = {"routing": {"review_triagers": ["native-triager"],
+                                   "reviewers": [primary, fallback], "review_max_rounds": 2},
+                      "providers": [{"name": route, "model": model} for route, model in models.items()]}
+            (root / "game-l10n.json").write_text(json.dumps(config), encoding="utf-8")
+            segments, rows = [], []
+            history = [AttemptRecord("review", "fixture-prior", "approved", model="fixture/prior",
+                                     candidate_generation=2)]
+            provenance = {"mode": "direct_model", "model": "fixture/author"}
+            for name in ("first", "duplicate"):
+                target = f"synthetic:{name}"
+                segments.append(Segment(target, "Hello", speaker="speaker", previous="Before", next="After",
+                                        metadata={"source_location": {"file": "dialogue.synthetic", "path": [name]},
+                                                  "storage_role": "display_value",
+                                                  "display_binding_id": target, "dialogue_review": True,
+                                                  "display_scope_evidence": {
+                                                      "kind": "positive_display_binding",
+                                                      "source_sha256": sha256(b"Hello").hexdigest(),
+                                                  }}))
+                rows.append(TranslationResult(target, "Hello", "\uac00\ub098", "reviewed", translator="fixture",
+                                              attempts=copy.deepcopy(history), candidate_generation=2,
+                                              candidate_digest=stable_hash("\uac00\ub098"),
+                                              acceptance_authority="reviewer",
+                                              metadata={"content_provenance": provenance,
+                                                        "content_provenance_lineage": [provenance]}))
+            inventory = root / "inventory.json"
+            inventory.write_text(json.dumps({"adjacency": "bound", "segments": [asdict(s) for s in segments]}),
+                                 encoding="utf-8")
+            write_results(root / "packaged.json", rows)
+            _lock_review_approvals(root, rows)
+            binding = {"inventory": "inventory.json", "result": "packaged.json", "result_sha256": "fixture-result"}
+            archive = root / "package.zip"
+            with ZipFile(archive, "w") as package:
+                package.writestr(CHECKPOINT_NAME, json.dumps({"entries": [
+                    {"id": s.id, "status": "reviewed"} for s in segments
+                ]}))
+            source = root / "tone"
+            with patch("game_l10n.native_runtime.native_runtime", return_value={"models": old_models}), patch(
+                "game_l10n.native_review._issue_review_queue", new=issue_queue,
+            ):
+                prepared = _prepare_dialogue_tone_review(
+                    root, archive, binding, source, archive_sha256="fixture-archive", worksets=[], config=config,
+                )
+            self.assertEqual((prepared["positions"], prepared["records"], prepared["duplicates"]), (2, 1, 1))
+            original_bytes = (source / "strong-input.json").read_bytes()
+            original = read_segments(source / "strong-input.json")
+            prior_tasks = root / "prior-tasks"
+            with patch("game_l10n.native_pass.native_runtime", return_value={"models": old_models}):
+                prepare_native_tasks(root, source / "strong-input.json", original, prior_tasks,
+                                     pass_kind="review", review_tier="strong",
+                                     route_binding={"provider": primary, "model": old_models[primary], "attempt": 1})
+            predecessor = stable_hash(json.loads((prior_tasks / "manifest.json").read_bytes()))
+            successor = _replan_dialogue_tone_pending(original, models, predecessor)
+            self.assertEqual(_bound_result(successor[0]).attempts, history)
+            self.assertEqual(_bound_result(successor[0]).candidate_generation, 3)
+            self.assertEqual(successor[0].metadata["_parr0t_candidate"]["content_provenance_lineage"], [provenance])
+            issue_queue(root, successor, "judge_fallback", predecessor, _review_queue_parents(original),
+                        predecessor_manifest="prior-tasks/manifest.json")
+            queue = root / "successor.json"
+            queue.write_text(json.dumps({"adjacency": "bound", "segments": [asdict(s) for s in successor]}),
+                             encoding="utf-8")
+            tasks, result_dir = root / "tasks", root / "results"
+            prepare_native_tasks(root, queue, successor, tasks, pass_kind="review", review_tier="strong",
+                                 route_binding={"provider": primary, "model": models[primary], "attempt": 1})
+            result_dir.mkdir()
+            write_semantic_result_rows(result_dir / "task-0001.jsonl", [
+                {"target_id": successor[0].id, "status": "success", "text": "OK", "issues": []},
+            ])
+            import_native_wave(root, tasks / "manifest.json", result_dir, 1)
+            with patch("game_l10n.native_runtime.native_runtime", return_value={"models": models}), patch(
+                "game_l10n.native_review._lock_review_approvals", new=lock_approvals,
+            ):
+                collected = collect_native_review(
+                    root, queue, tasks / "manifest.json", root / "collected", tier="strong",
+                    target_language="ko", glossary=[], packaged_engine_controls=lambda: re.compile(r"\\!"),
+                )
+            self.assertEqual(collected["accepted"], 1)
+            accepted_path = root / "collected/accepted.json"
+            approved = read_translation_results(accepted_path)[0]
+            if legacy:
+                del approved.metadata["dialogue_tone_queue_receipt"]
+                del approved.metadata["dialogue_tone_manifest"]
+                write_results(accepted_path, [approved])
+            self.assertEqual(approved.attempts[:-1], history)
+            self.assertEqual(approved.attempts[-1].model, models[primary])
+            self.assertEqual(approved.candidate_generation, 3)
+
+            def expand(paths, destination, *, lineage=None):
+                return _expand_dialogue_tone_approvals(
+                    root, binding, "fixture-archive", source, paths, destination, config=config,
+                    target_language="ko", engine_controls=re.compile(r"\\!"), glossary=[],
+                    lineage_manifests=([prior_tasks / "manifest.json", tasks / "manifest.json"]
+                                       if legacy and lineage is None else lineage or ()),
+                )
+
+            if legacy:
+                with self.assertRaisesRegex(ValueError, "E_DIALOGUE_TONE_CHECKPOINT_EVIDENCE_REQUIRED"):
+                    expand([accepted_path], root / "missing-history", lineage=[])
+            evidence_paths = [source / "strong-input.json", queue, prior_tasks / "manifest.json",
+                              tasks / "manifest.json", _review_approval_path(
+                                  root, approved.segment_id, approved.source,
+                                  approved.candidate_generation, approved.candidate_digest)]
+            evidence_before = [path.read_bytes() for path in evidence_paths]
+            expanded = expand([accepted_path], root / "expanded")
+            self.assertEqual(expanded, {"approved_groups": 1, "added_positions": 1, "awaiting_groups": 0})
+            duplicate = read_translation_results(root / "expanded/accepted.json")[0]
+            self.assertEqual((duplicate.segment_id, duplicate.text, duplicate.candidate_generation),
+                             (segments[1].id, approved.text, 3))
+            self.assertEqual(duplicate.attempts, history)
+            self.assertEqual(duplicate.metadata["content_provenance_lineage"], [provenance])
+            self.assertEqual((source / "strong-input.json").read_bytes(), original_bytes)
+            self.assertEqual([path.read_bytes() for path in evidence_paths], evidence_before)
+            if not legacy:
+                located = copy.deepcopy(approved)
+                del located.metadata["dialogue_tone_queue_receipt"]
+                located_path = root / "located-history.json"
+                write_results(located_path, [located])
+                self.assertEqual(expand([located_path], root / "located-expanded", lineage=()), expanded)
+
+            unrelated = _replan_dialogue_tone_pending(original, models, "unrelated-manifest")
+            issue_queue(root, unrelated, "escalation", "unrelated-proof", {})
+            for index, mutation in enumerate(("archive", "generation", "kind", "fabricated", "unbound", "unrelated"), 4):
+                with self.subTest(mutation=mutation):
+                    invalid = copy.deepcopy(approved)
+                    invalid.candidate_generation = index
+                    scope = invalid.metadata["packaged_draft_review"]
+                    if mutation == "archive":
+                        scope["archive_sha256"] = "other-archive"
+                    elif mutation == "generation":
+                        scope["generation"] += 1
+                    elif mutation == "kind":
+                        scope["kind"] = "unrelated"
+                    elif mutation == "fabricated":
+                        scope["model_replans"][-1]["predecessor"] = "fabricated"
+                    elif mutation == "unbound":
+                        invalid.metadata["dialogue_tone_queue_receipt"] = original[0].metadata[REVIEW_STATE_KEY]["queue_receipt"]
+                    else:
+                        invalid.metadata["dialogue_tone_queue_receipt"] = unrelated[0].metadata[REVIEW_STATE_KEY]["queue_receipt"]
+                    _lock_review_approvals(root, [invalid])
+                    path = root / f"invalid-{mutation}.json"
+                    write_results(path, [invalid])
+                    with self.assertRaisesRegex(ValueError, "E_DIALOGUE_TONE_(REVIEW_SCOPE|CHECKPOINT_EVIDENCE_REQUIRED)"):
+                        expand([path], root / f"rejected-{mutation}")
+            proof_path = source / "tone-groups.json"
+            proof = json.loads(proof_path.read_bytes())
+            proof["groups"][segments[0].id] = [segments[0].id]
+            proof_path.write_text(json.dumps(proof), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "E_DIALOGUE_TONE_REVIEW_SCOPE"):
+                expand([accepted_path], root / "changed-group")
+            legacy = json.loads(inventory.read_bytes())
+            for value in legacy["segments"]:
+                del value["metadata"]["dialogue_review"]
+            inventory.write_text(json.dumps(legacy), encoding="utf-8")
+            with patch("game_l10n.native_runtime.native_runtime", return_value={"models": models}):
+                with self.assertRaisesRegex(ValueError, "E_DIALOGUE_TONE_SDK_APPLICABILITY_REQUIRED"):
+                    _prepare_dialogue_tone_review(root, archive, binding, root / "legacy-tone",
+                                                  archive_sha256="fixture-archive", worksets=[], config=config)
+
+    def test_delivery_context_reuse_requires_bound_sdk_context_policy(self):
+        import copy
+        import re
+        from hashlib import sha256
+
+        from game_l10n.models import Segment, TranslationResult
+        from game_l10n.native_review import _reuse_exact_delivery_context
+        from game_l10n.store import stable_hash
+
+        segments = {}
+        for name in ("seed", "matching", "bare", "different-scene", "unbound", "projection", "control"):
+            target = f"synthetic:{name}"
+            metadata = {"source_location": {"file": "catalog.synthetic", "path": [name]},
+                        "storage_role": "display_value", "display_binding_id": target,
+                        "display_scope_evidence": {"kind": "positive_display_binding",
+                                                   "source_sha256": sha256(b"Hello").hexdigest()},
+                        "delivery_context": {"role": "synthetic-dialogue", "mode": "adjacent"}}
+            if name == "bare":
+                del metadata["delivery_context"]
+            elif name == "unbound":
+                metadata["display_scope_evidence"]["source_sha256"] = "not-bound"
+            elif name == "projection":
+                metadata["display_projection_of"] = "control-storage"
+            elif name == "control":
+                metadata["storage_role"] = "control_key"
+            segments[target] = Segment(target, "Hello", speaker="speaker", previous="Before", next="After",
+                                       scene="other" if name == "different-scene" else "scene", metadata=metadata)
+        seed = next(iter(segments))
+        row = TranslationResult(seed, "Hello", "\uac00\ub098", "reviewed", candidate_digest=stable_hash("\uac00\ub098"),
+                                metadata={"content_provenance": {"model": "fixture/author"}})
+        before = copy.deepcopy(row.to_dict())
+        reused = _reuse_exact_delivery_context(segments, {seed: row}, set(), engine_controls=re.compile(r"\\!"),
+                                              target_language="ko", integrity={"glossary": []})
+        self.assertEqual(list(reused), ["synthetic:matching"])
+        self.assertEqual(next(iter(reused.values())).status, "accepted_unreviewed")
+        self.assertEqual(next(iter(reused.values())).metadata["content_provenance"], row.metadata["content_provenance"])
+        self.assertEqual(row.to_dict(), before)
+
+    def test_current_delivery_snapshot_accepts_only_safe_signed_drafts(self):
+        import re
+        from hashlib import sha256
+
+        from game_l10n.coverage import record_inventory_display_skip, save_inventory_attestation
+        from game_l10n.data_plane_task import _package_user_approval_rows, _reviewed_package_binding
+        from game_l10n.formats import read_translation_results, write_results
+        from game_l10n.models import Segment, TranslationResult
+        from game_l10n.native_review import (
+            _approved_package_row, _bound_result, _issue_review_queue, _lock_review_approvals,
+            _pending_segment, collect_locked_reviewed_text,
+        )
+        from game_l10n.native_followup import CANDIDATE_METADATA_KEY
+        from game_l10n.store import stable_hash
+        from tests.test_coverage import write_inventory
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            (root / ".game-l10n").mkdir()
+            (root / "game-l10n.json").write_text('{"routing":{"review_triagers":["native-luna"]}}', encoding="utf-8")
+            primary, independent = root / "primary.json", root / "independent.json"
+            segments = []
+            for name, source in (("reviewed", "Menu"), ("draft", r"Message\!"), ("unsafe", r"Notice\!")):
+                target = f"synthetic:{name}"
+                segments.append(Segment(target, source, metadata={
+                    "source_location": {"file": "catalog.synthetic", "path": [name]},
+                    "storage_role": "display_value", "display_binding_id": target,
+                    "display_scope_evidence": {"kind": "positive_display_binding",
+                                               "source_sha256": sha256(source.encode()).hexdigest()},
+                }))
+            for path, method in ((primary, "primary"), (independent, "independent")):
+                write_inventory(path, method, [asdict(s) for s in segments], declared_complete=False)
+                value = json.loads(path.read_bytes())
+                value["coverage"]["pending_display_dependencies"] = [{"reason": "dynamic-display-expression"}]
+                path.write_text(json.dumps(value), encoding="utf-8")
+            record_inventory_display_skip(root, save_inventory_attestation(root, primary, independent))
+            row = TranslationResult(segments[0].id, "Menu", "\uac00\ub098", "reviewed",
+                                    candidate_digest=stable_hash("\uac00\ub098"), candidate_generation=1,
+                                    acceptance_authority="reviewer")
+            _lock_review_approvals(root, [row])
+            output_dir = root / "batches" / "fixture"
+            write_results(output_dir / "accepted.json", [row])
+            pending = []
+            for segment, text in zip(segments[1:], ["\ub098\ub2e4\\!", "\ub2e4\ub77c"], strict=True):
+                segment.metadata[CANDIDATE_METADATA_KEY] = {
+                    "text": text, "provider": "fixture", "generation": 1, "digest": stable_hash(text),
+                }
+                pending.append(_pending_segment(segment, _bound_result(segment)))
+            _issue_review_queue(root, pending, "escalation", "fixture", {})
+            queue = output_dir / "strong-input.jsonl"
+            queue.write_text("".join(json.dumps(asdict(s)) + "\n" for s in pending), encoding="utf-8")
+            snapshot = root / "snapshot.json"
+            locked_snapshot = root / "locked-only.json"
+            with patch("game_l10n.native_review.require_control_plane_ready"):
+                collect_locked_reviewed_text(root, primary, locked_snapshot, target_language="ko",
+                                             glossary=[], engine_controls=re.compile(r"\\!"))
+            with patch("game_l10n.native_review.require_control_plane_ready"):
+                summary = collect_locked_reviewed_text(root, primary, snapshot, target_language="ko",
+                                                       include_current_safe_drafts=True, glossary=[],
+                                                       reuse_exact_context=True, engine_controls=re.compile(r"\\!"))
+            binding = _reviewed_package_binding(root, root / summary["binding"])
+            self.assertIs(binding["current_snapshot"], True)
+            user_rows = _package_user_approval_rows(root, binding)
+            results = read_translation_results(snapshot)
+            self.assertEqual([(r.segment_id, r.status) for r in results],
+                             [(segments[0].id, "reviewed"), (segments[1].id, "accepted_unreviewed")], summary)
+            self.assertEqual([r.to_dict() for r in results if r.status == "reviewed"],
+                             [r.to_dict() for r in read_translation_results(locked_snapshot)])
+            self.assertEqual((summary["reviewed"], summary["accepted_unreviewed"], summary["omitted_active"]), (1, 1, 1))
+            self.assertEqual(summary["draft_issue_counts"]["sdk_context_policy_required"], 3)
+            self.assertTrue(all(_approved_package_row(root, r, user_rows) for r in results))
+            self.assertEqual(len(read_translation_results(output_dir / "accepted.json")), 1)
+
+    def test_reopen_mixed_approval_preserves_lock_and_attempt_history(self):
+        from game_l10n.formats import write_results
+        from game_l10n.models import AttemptRecord, TranslationResult
+        from game_l10n.native_review import (
+            _bound_result, _lock_review_approvals, _review_admission, _review_approval_path,
+            _review_candidate_locked, collect_locked_reviewed_text,
+        )
+        from game_l10n.store import stable_hash
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            source = root / "inventory.jsonl"
+            source.write_text('{"id":"mixed","source":"Open the menu"}\n{"id":"clean","source":"Other entry"}\n',
+                              encoding="utf-8")
+            rows = [TranslationResult(target, original, value, "reviewed", translator="fixture",
+                                      candidate_generation=1, candidate_digest=stable_hash(value),
+                                      acceptance_authority="reviewer",
+                                      attempts=[AttemptRecord("review", "native-luna", "approved",
+                                                              candidate_generation=1)])
+                    for target, original, value in (
+                        ("mixed", "Open the menu", "\uac00\ub098\u3042\u3044"),
+                        ("clean", "Other entry", "\ub098\ub2e4"),
+                    )]
+            write_results(root / "batches/fixture/accepted.json", rows)
+            _lock_review_approvals(root, rows)
+            output = root / "locked.json"
+            with patch("game_l10n.native_review.require_control_plane_ready"), patch(
+                "game_l10n.native_review.require_inventory_attestation",
+                return_value={"primary_fingerprint": "fixture", "user_display_skip": {"pending": 1}},
+            ):
+                summary = collect_locked_reviewed_text(root, source, output, target_language="ko",
+                                                       reopen_japanese_mixed=True, glossary=[])
+            self.assertEqual([r.segment_id for r in read_translation_results(output)], ["clean"])
+            reopened = read_segments(root / summary["review_queue"])
+            self.assertEqual([s.id for s in reopened], ["mixed"])
+            self.assertEqual(_bound_result(reopened[0]).attempts, rows[0].attempts)
+            self.assertEqual(_review_admission(root, reopened, {"review_triagers": ["native-luna"]},
+                                               stage="review")["routes"], {"escalation": 1})
+            self.assertFalse(_review_candidate_locked(root, reopened[0]))
+            self.assertTrue(_review_approval_path(root, "mixed", rows[0].source, 1,
+                                                  rows[0].candidate_digest).is_file())
+
+    def test_exact_native_model_cap_counts_judges_and_rewrites_together(self):
+        from game_l10n.models import AttemptRecord
+        from game_l10n.native_review import _bound_result, _pending_segment, partition_native_review_routes
+
+        provider, fallback, model = "native-rewrite", "native-other", "host/exact"
+        segment = review_segment("target")
+        result = _bound_result(segment)
+        result.attempts = [
+            AttemptRecord("review-triage", "native-review", "approved", model=model, ordinal=1),
+            AttemptRecord("review", "native-review", "rewrite", model=model, ordinal=1),
+            AttemptRecord("review-rewrite", provider, "success", model=model, candidate_generation=0),
+            AttemptRecord("review", "native-review", "error", model=model, ordinal=2, operational=True),
+        ]
+        kwargs = {"stage": "review-rewrite", "route_models": {provider: model, fallback: "host/other"}}
+        bound = [_pending_segment(segment, result)]
+        self.assertEqual(list(partition_native_review_routes(bound, [provider, fallback],
+                                                             model_limits={model: 3}, **kwargs)), [fallback])
+        self.assertEqual(list(partition_native_review_routes(bound, [provider, fallback],
+                                                             model_limits={model: 4}, **kwargs)), [provider])
 
     def test_resume_review_queues_uses_only_latest_unapproved_evidence(self):
         from game_l10n.formats import write_results
@@ -667,8 +1272,7 @@ class NativeReviewTests(unittest.TestCase):
                 for entry in summary["queues"].values()
             ]
             self.assertEqual(actual, [
-                ("native_route_pending", "judge", shared, models[shared], 2, [fallback, confirmation]),
-                ("native_route_pending", "judge", shared, models[shared], 1, [edge]),
+                ("native_route_pending", "judge", shared, models[shared], 3, [fallback, confirmation, edge]),
                 ("awaiting", None, None, None, 2, [waiting, items["unstarted"]]),
                 ("native_route_pending", "judge", alternate, models[alternate], 1, [other_route]),
                 ("native_route_pending", "rewrite", shared, models[shared], 2, [rewrite, retry]),
@@ -834,10 +1438,145 @@ class NativeReviewTests(unittest.TestCase):
                 isolated_summary = _resume_review_queues(
                     root, isolated_source, empty_approved, isolated_queues, root / "resume-isolated",
                 )
-            self.assertEqual(
-                [read_segments(root / entry["input"])[0] for entry in isolated_summary["queues"].values()],
-                isolated_fallbacks,
+            [action] = isolated_summary["queues"].values()
+            combined_path = root / action["input"]
+            self.assertEqual(read_segments(combined_path), isolated_fallbacks)
+            with patch("game_l10n.native_review.require_inventory_attestation"):
+                recovered = _resume_review_queues(
+                    root, isolated_source, empty_approved, [combined_path], root / "resume-isolated-again",
+                )
+            [action] = recovered["queues"].values()
+            self.assertEqual(read_segments(root / action["input"]), isolated_fallbacks)
+
+    def test_same_model_fallback_ok_is_not_an_independent_approval(self):
+        from game_l10n.native_pass import _load_task_manifest
+        from game_l10n.native_review import _bound_result, _issue_review_queue, _pending_segment, _review_candidate_locked
+        from game_l10n.native_runtime import RUNTIME_PATH, RUNTIME_SCHEMA
+        from game_l10n.store import stable_hash
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            provider, model = "native-review-fallback", "fixture/author"
+            config = {"routing": {"review_triagers": ["native-triage"], "reviewers": ["native-sol", provider],
+                                  "review_attempt_limits": {provider: 3},
+                                  "review_candidate_model_routes": {model: "native-sol"}}}
+            (root / "game-l10n.json").write_text(json.dumps(config), encoding="utf-8")
+            runtime = {"schema": RUNTIME_SCHEMA, "host": "codex", "control_generation": 1,
+                       "models": {provider: model, "native-sol": "fixture/independent"}}
+            runtime_path = root / RUNTIME_PATH
+            runtime_path.parent.mkdir(parents=True)
+            runtime_path.write_text(json.dumps({**runtime, "fingerprint": stable_hash(runtime)}), encoding="utf-8")
+            candidate = review_segment("failed-triage")
+            candidate.metadata["_parr0t_candidate"]["content_provenance"] = {"model": model}
+            pending = _bound_result(candidate)
+            pending.metadata["same_model_fallback"] = {"provider": provider, "model": model, "host_denial": stable_hash("denial")}
+            rows = [_pending_segment(candidate, pending)]
+            _issue_review_queue(root, rows, "escalation", stable_hash("failed wave"), {})
+            source = root / "source.jsonl"
+            source.write_text(json.dumps(asdict(rows[0])) + "\n", encoding="utf-8")
+            tasks, results = root / "tasks", root / "results"
+            prepared = prepare_native_tasks(
+                root, source, rows, tasks, pass_kind="review", review_tier="strong",
+                route_binding={"provider": provider, "model": model, "attempt": 1}, review_split_max_depth=0,
             )
+            manifest_path = Path(prepared["manifest"])
+            results.mkdir()
+            write_semantic_result_rows(results / "task-0001.jsonl", [{
+                "target_id": candidate.id, "status": "success", "text": '{"verdict":"ok","issues":[]}', "issues": [],
+            }], manifest=_load_task_manifest(root, manifest_path))
+            import_native_wave(root, manifest_path, results, 1)
+            collected = root / "collected"
+            result = collect_native_review(root, source, manifest_path, collected, tier="strong")
+            self.assertEqual(result["same_model_verdicts"], {"no_issue_found": 1})
+            self.assertEqual(read_translation_results(collected / "accepted.json"), [])
+            self.assertFalse(_review_candidate_locked(root, candidate))
+            from game_l10n.native_review import _approved_package_row
+
+            [advice] = read_translation_results(collected / "same-model-review.json")
+            self.assertEqual(advice.attempts[-1].status, "advisory_ok")
+            self.assertEqual(advice.review_outcome, "fallback_advisory_review")
+            self.assertEqual([attempt.model for attempt in advice.attempts], [model])
+            advice.status = "accepted_unreviewed"
+            advice.acceptance_authority = "user_policy"
+            advice.metadata["delivery_inclusion_authority"] = "user"
+            self.assertFalse(_approved_package_row(root, advice, {}))
+            approved = {advice.segment_id: stable_hash(advice.to_dict())}
+            self.assertTrue(_approved_package_row(root, advice, approved))
+            advice.candidate_generation += 1
+            self.assertFalse(_approved_package_row(root, advice, approved))
+
+    def test_same_model_confirmation_counts_prior_judgment_and_rewrite(self):
+        from game_l10n.models import AttemptRecord, TranslationResult
+        from game_l10n.native_review import _next_native_review_route
+
+        model, provider = "fixture/author", "native-review-fallback"
+        candidate = TranslationResult("corrected", "S", "T", candidate_generation=2,
+            metadata={"same_model_fallback": {"provider": provider, "model": model, "prior_calls": 2}},
+            attempts=[AttemptRecord("review", provider, "rewrite", model=model, candidate_generation=1),
+                      AttemptRecord("review-rewrite", "native-rewrite", "success", model=model, candidate_generation=1)])
+        routes = ["native-sol", provider]
+        def pick(limit):
+            return _next_native_review_route(candidate, routes, stage="review",
+                                             route_models={provider: model, "native-sol": "fixture/independent"},
+                                             attempt_limits={provider: limit}, tier_limit=None,
+                                             candidate_model_routes={model: "native-sol"})
+        self.assertEqual(pick(2), "")
+        self.assertEqual(pick(3), provider)
+        candidate.attempts.append(AttemptRecord("review", provider, "advisory_ok", model=model, candidate_generation=2))
+        self.assertEqual(pick(3), "")
+        candidate.metadata = {"content_provenance": {"model": model}}
+        candidate.attempts.pop()
+        self.assertEqual(pick(3), "native-sol")
+        self.assertEqual(
+            _next_native_review_route(candidate, routes, stage="review", route_models={provider: model},
+                                      attempt_limits={provider: 3}, tier_limit=None,
+                                      candidate_model_routes={model: provider}), provider,
+        )
+
+    def test_packaged_review_retries_the_bound_judge_until_the_combined_cap(self):
+        from game_l10n.models import AttemptRecord, TranslationResult
+        from game_l10n.native_review import _next_native_review_route
+
+        model, provider = "fixture/qwen", "native-review-fallback"
+        candidate = TranslationResult("draft", "S", "T", candidate_generation=1,
+            metadata={"packaged_draft_review": {"provider": provider, "model": model, "max_calls": 40}},
+            attempts=[AttemptRecord("review", provider, "error", model=model, ordinal=38, candidate_generation=1),
+                      AttemptRecord("review-rewrite", "native-rewrite", "error", model=model, candidate_generation=1)])
+        def pick():
+            return _next_native_review_route(
+                candidate, ["native-primary", provider], stage="review", route_models={provider: model},
+                attempt_limits={provider: 40}, tier_limit=None, candidate_model_routes=None,
+                model_limits={model: 40},
+            )
+
+        self.assertEqual(pick(), provider)
+        candidate.attempts.append(AttemptRecord("review", provider, "refused", model=model, ordinal=39,
+                                               candidate_generation=1))
+        self.assertEqual(pick(), "")
+
+    def test_packaged_review_rewrites_after_a_new_finding_without_replaying_it(self):
+        from game_l10n.models import AttemptRecord, TranslationResult
+        from game_l10n.native_review import _native_rewrite_round_limit_reached, _next_native_review_route
+
+        model, reviewer, rewriter = "fixture/qwen", "native-review-fallback", "native-rewrite"
+        candidate = TranslationResult("draft", "S", "T", candidate_generation=1,
+            metadata={"packaged_draft_review": {"provider": reviewer, "model": model, "max_calls": 40}},
+            attempts=[AttemptRecord("review-rewrite", rewriter, "success", model=model, candidate_generation=1)])
+        def pick():
+            return _next_native_review_route(
+                candidate, ["native-other-rewrite", rewriter], stage="review-rewrite",
+                route_models={reviewer: model, rewriter: model, "native-other-rewrite": "fixture/other"},
+                attempt_limits={}, tier_limit=None, candidate_model_routes=None, model_limits={model: 40},
+            )
+
+        self.assertEqual(pick(), "")
+        candidate.attempts.append(AttemptRecord("review", reviewer, "rewrite", model=model, ordinal=38,
+                                               candidate_generation=1))
+        self.assertFalse(_native_rewrite_round_limit_reached(candidate, 1))
+        self.assertEqual(pick(), rewriter)
+        candidate.attempts.append(AttemptRecord("review-rewrite", rewriter, "error", model=model,
+                                               candidate_generation=1))
+        self.assertEqual(pick(), "")
 
     def test_only_current_ok_is_accepted_and_other_targets_are_routed(self):
         with tempfile.TemporaryDirectory() as directory:

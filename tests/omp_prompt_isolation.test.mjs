@@ -413,6 +413,27 @@ describe("OMP descendant communication boundary", () => {
     }
   });
 
+  test("only a bound relay can discover the deferred task device without invoking it", async () => {
+    const f = fixture(true);
+    const relay = host(f.workspace, "sub", 1);
+    const unbound = host(f.workspace, "sub", 1);
+    const worker = await child(f);
+    const lookup = { path: "xd://task" };
+    await deniedWithoutDelivery(relay, "read", lookup);
+    await relay.emit("before_agent_start", { prompt: f.marker, systemPrompt: [] });
+    let delivered;
+    await relay.call("read", lookup, input => { delivered = input.path; });
+    expect(delivered).toBe("xd://task");
+    await deniedWithoutDelivery(unbound, "read", lookup);
+    await deniedWithoutDelivery(worker, "read", lookup);
+    await deniedWithoutDelivery(relay, "write", { ...lookup, content: "{}" });
+    await deniedWithoutDelivery(relay, "read", { path: "xd://task/extra" });
+    await deniedWithoutDelivery(relay, "read", { ...lookup, paths: ["history://Synthetic"] });
+    await deniedWithoutDelivery(relay, "multi_tool_use.parallel", {
+      tool_uses: [{ recipient_name: "functions.read", parameters: lookup }],
+    });
+  });
+
   test("root normal routing, embedded tools, and unknown tools remain unaffected", async () => {
     const f = fixture();
     const root = host(f.workspace, "main");
@@ -454,6 +475,10 @@ describe("OMP descendant communication boundary", () => {
       const f = fixture(native);
       const relative = native ? f.marker.split("=")[1] : ".game-l10n/data-plane/synthetic/launch-revisions/synthetic-revision/relay.json";
       const envelope = relative.replace(/relay\.json$/, "control-envelope.g1.attempt-2.revision-3.json");
+      const fingerprint = "0".repeat(64);
+      if (native) writeJson(path.join(f.workspace, relative), {
+        schema: "parr0t.native-wave-relay.v1", task_bindings: [], dispatch_fingerprint: fingerprint,
+      });
       if (!native) writeJson(path.join(f.workspace, relative), {
         schema: "parr0t.data-plane-relay.v4", task_id: "synthetic-task", expected_envelope: envelope,
       });
@@ -463,6 +488,19 @@ describe("OMP descendant communication boundary", () => {
         const expected = depth === 1
           ? native ? relative.replace(/\.json$/, "-receipt.json") : ".game-l10n/data-plane/synthetic/receipt.json"
           : native ? "worker_ended" : envelope;
+        if (native && depth === 1) {
+          const missing = "E_NATIVE_RELAY_RECEIPT_REQUIRED";
+          const checkReply = async code => {
+            expect((await session.emit("assistant_message", { message: { content: [text] } })).content[0].text).toBe(code);
+            await session.call("yield", { data: expected }, input => expect(input).toEqual({ data: code }));
+          };
+          await checkReply(missing);
+          const receipt = { schema: "parr0t.native-wave-relay-receipt.v1", dispatch: relative };
+          writeJson(path.join(f.workspace, expected), { ...receipt, dispatch_fingerprint: "1".repeat(64) });
+          await checkReply(missing);
+          writeJson(path.join(f.workspace, expected), { ...receipt, dispatch_fingerprint: fingerprint });
+          await checkReply(expected);
+        }
         expect((await session.emit("assistant_message", { message: { content: [text] } })).content).toEqual([{ type: "text", text: expected }]);
         expect((await session.emit("assistant_message", { message: { content: [text, call] } })).content).toEqual([{ type: "text", text: "" }, call]);
       }
