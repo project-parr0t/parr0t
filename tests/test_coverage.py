@@ -11,6 +11,7 @@ from game_l10n.coverage import (
     validate_inventory_display_scope,
     completion_attestation,
     inventory_fingerprint,
+    record_inventory_display_skip,
     record_runtime_coverage,
     require_inventory_attestation,
     runtime_coverage_state,
@@ -69,6 +70,58 @@ def write_inventory(
 
 
 class DisplayScopeContractTests(unittest.TestCase):
+    def test_display_skip_admits_only_the_approved_unchanged_pair(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            (work / ".game-l10n").mkdir()
+            primary, independent = work / "primary.json", work / "independent.json"
+            row = {"id": "visible", "source": "Synthetic visible value"}
+            for path, method in ((primary, "primary"), (independent, "independent")):
+                write_inventory(path, method, [row], declared_complete=False)
+                payload = json.loads(path.read_bytes())
+                payload["coverage"]["extraction_evidence"] = {
+                    "pending_display_keys": ["1" * 64],
+                    "telemetry": dict.fromkeys(
+                        ("scanned_files", "reused_files", "managed_ms", "serialized_ms", "inventory_ms"), 0,
+                    ),
+                }
+                path.write_text(json.dumps(payload), encoding="utf-8")
+            state = save_inventory_attestation(work, primary, independent)
+            with self.assertRaisesRegex(ConfigurationError, "inventory is incomplete"):
+                require_inventory_attestation(work, primary)
+            grant = record_inventory_display_skip(work, state)
+            admitted = require_inventory_attestation(work, primary)
+            self.assertEqual(admitted["user_display_skip"], grant)
+            self.assertEqual(grant["unresolved_display_dependencies"], 1)
+            self.assertFalse(admitted["static_complete"])
+            changed = json.loads(independent.read_bytes())
+            changed["segments"][0]["source"] += " changed"
+            independent.write_text(json.dumps(changed), encoding="utf-8")
+            with self.assertRaisesRegex(ConfigurationError, "E_INVENTORY_DISPLAY_SKIP_STALE"):
+                require_inventory_attestation(work, primary)
+            mismatch = save_inventory_attestation(work, primary, independent)
+            with self.assertRaisesRegex(ConfigurationError, "E_INVENTORY_DISPLAY_SKIP_SCOPE"):
+                record_inventory_display_skip(work, mismatch)
+
+    def test_display_skip_binds_legacy_per_method_counts_without_claiming_a_union(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            (work / ".game-l10n").mkdir()
+            primary, independent = work / "primary.json", work / "independent.json"
+            for path, method in ((primary, "primary"), (independent, "independent")):
+                write_inventory(path, method, [{"id": "v", "source": "Visible"}], declared_complete=False)
+                payload = json.loads(path.read_bytes())
+                payload["coverage"]["pending_display_dependencies"] = [{"reason": "dynamic-display-expression"}]
+                path.write_text(json.dumps(payload), encoding="utf-8")
+            grant = record_inventory_display_skip(work, save_inventory_attestation(work, primary, independent))
+            self.assertEqual(grant["unresolved_display_dependencies"], 1)
+            self.assertEqual(grant["count_basis"], "matching_per_method_witness_counts")
+            self.assertEqual(require_inventory_attestation(work, primary)["user_display_skip"], grant)
+            payload["coverage"]["pending_display_dependencies"].append({"reason": "dynamic-display-expression"})
+            independent.write_text(json.dumps(payload), encoding="utf-8")
+            with self.assertRaisesRegex(ConfigurationError, "E_INVENTORY_DISPLAY_SKIP_SCOPE"):
+                record_inventory_display_skip(work, save_inventory_attestation(work, primary, independent))
+
     def test_new_contract_rejects_raw_only_but_accepts_uncertain_display_dependency(self) -> None:
         payload = {
             "coverage": {"declared_complete": True},
@@ -345,6 +398,29 @@ class ExtractionEvidenceTests(unittest.TestCase):
         saved = json.loads((self.root / ".game-l10n" / "inventory-attestation.json").read_text(encoding="utf-8"))
         self.assertEqual(saved["extraction_summary"], expected)
         self.assertEqual(_public_inventory_gate(saved)["extraction_summary"], expected)
+
+    def test_unresolved_display_counts_do_not_forward_unrecognized_reason_or_path(self) -> None:
+        for path, name in ((self.primary, "primary"), (self.independent, "independent")):
+            inventory = TextEligibilityContractTests.inventory(name)
+            inventory["coverage"]["declared_complete"] = False
+            inventory["coverage"]["text_source"]["pending_display_count"] = 2
+            inventory["coverage"]["pending_display_dependencies"] = [
+                {"reason": "original-source-bytes-unavailable", "file": "private-source"},
+                {"reason": "untrusted-source-literal", "file": "private-source"},
+            ]
+            self.write(path, inventory)
+        state = save_inventory_attestation(self.root, self.primary, self.independent)
+        summary = _public_inventory_gate(state)["extraction_summary"]
+        self.assertFalse(state["static_complete"])
+        self.assertEqual(summary["primary"]["pending_display_reason_counts"],
+                         {"original-source-bytes-unavailable": 1, "other": 1})
+        self.assertNotIn("untrusted-source-literal", json.dumps(summary))
+        self.assertNotIn("private-source", json.dumps(summary))
+        with self.assertRaisesRegex(ConfigurationError, "inventory is incomplete"):
+            require_inventory_attestation(self.root, self.primary)
+        admitted = require_inventory_attestation(self.root, self.primary, allow_agreed_work_cohort=True)
+        self.assertTrue(admitted["agreed_work_cohort_only"])
+        self.assertFalse(admitted["static_complete"])
 
     def test_absent_extraction_evidence_does_not_imply_an_empty_peer_set(self) -> None:
         primary = TextEligibilityContractTests.inventory()

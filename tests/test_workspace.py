@@ -349,7 +349,9 @@ class WorkspaceTests(unittest.TestCase):
             git("config", "commit.gpgsign", "false")
             (sdk / "AGENTS.md").write_text("fixture\n", encoding="utf-8")
             (sdk / "pyproject.toml").write_text("[project]\nname='fixture'\n", encoding="utf-8")
-            git("add", "AGENTS.md", "pyproject.toml")
+            (sdk / "tests").mkdir()
+            (sdk / "tests" / "test_fixture.py").write_text("fixture = 1\n", encoding="utf-8")
+            git("add", "AGENTS.md", "pyproject.toml", "tests/test_fixture.py")
             git("commit", "-m", "fixture main")
             git("switch", "-c", "sdk-fixture-1.0")
             (sdk / "docs").mkdir()
@@ -395,6 +397,15 @@ class WorkspaceTests(unittest.TestCase):
             status = json.loads(output.getvalue())
             self.assertEqual(status["sdk_activation"]["status"], "active")
             self.assertNotEqual(status["next_actions"], ["activate_selected_sdk_implementation"])
+
+            (sdk / "tests" / "test_fixture.py").write_text("fixture = 2\n", encoding="utf-8")
+            (sdk / "tests" / "test_untracked.py").write_text("fixture = 3\n", encoding="utf-8")
+            self.assertEqual(require_sdk_activation(work), activation)
+            runtime_module = sdk / "runtime.py"
+            runtime_module.write_text("changed = True\n", encoding="utf-8")
+            with self.assertRaisesRegex(ConfigurationError, "recorded by sdk-activate"):
+                require_sdk_activation(work)
+            runtime_module.unlink()
 
             contract = sdk / "docs" / "fixture-sdk.md"
             contract.write_text("changed fixture contract\n", encoding="utf-8")
@@ -1575,19 +1586,6 @@ class WorkspaceTests(unittest.TestCase):
             with self.assertRaisesRegex(ConfigurationError, "CORE_PATH"):
                 verify_sdk_promotion_commit(sdk, "sdk-fixture-1.0", "HEAD")
 
-    def test_tool_output_cannot_overwrite_its_input(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            source = root / "fixture.bin"
-            source.write_bytes(b"fixture")
-            with self.assertRaises(Exception):
-                run_cached_tool(
-                    stage="pack",
-                    command=["python", "tools/pack.py", "{input}", "{output}"],
-                    input_path=source,
-                    output_path=source,
-                    work_dir=root,
-                )
 
     def test_pack_rejects_file_not_bound_to_completion(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

@@ -21,6 +21,7 @@ const POLICY = [
 ].join("\n");
 const DENIAL = { block: true, reason: "PARR0T_OMP_PROMPT_ISOLATION: child communication or history access denied" };
 const WITHHELD_REPLY = "E_NATIVE_MESSAGE_ISOLATION_REQUIRED";
+const MISSING_NATIVE_RECEIPT = "E_NATIVE_RELAY_RECEIPT_REQUIRED";
 const ROUTES = /(?:agent|history|sessions?|irc|peers?|coop|messages?|proc):/i;
 const BRIDGES = new Set(["bash", "eval", "builtin", "builtins", "call_builtin", "invoke_builtin", "exec", "python", "tool"]);
 const MESSAGING = new Set([
@@ -55,7 +56,7 @@ function deniedTarget(value) {
   const target = normalized(value);
   return ROUTES.test(target) || (target.startsWith("xd://") && !LOCAL_DEVICES.has(target));
 }
-export function deniedCall(name, input, depth = 0, ownedChildren) {
+export function deniedCall(name, input, depth = 0, ownedChildren, boundRelayCanDiscoverTask = false) {
   if (depth > 32) return true;
   const tool = toolName(name);
   if (tool === "yield" && depth !== 0) return true;
@@ -80,6 +81,8 @@ export function deniedCall(name, input, depth = 0, ownedChildren) {
   }
   // Only routing fields, not file contents, commands, prompts, or code.
   for (const key of ["path", "target", "uri", "url", "recipient", "recipient_id", "agent_id", "session_id", "sourceSession"]) {
+    if (key === "path" && boundRelayCanDiscoverTask && depth === 0
+        && tool === "read" && input.path === "xd://task") continue;
     if (deniedTarget(input[key])) return true;
   }
   if (Array.isArray(input.paths) && input.paths.some(deniedTarget)) return true;
@@ -202,6 +205,22 @@ function childReply({ local, native, metadata }, depth) {
   return envelope;
 }
 
+function nativeRelayReply(bound, locator) {
+  const file = bound.target.replace(/\.json$/, "-receipt.json");
+  try {
+    if (realpathSync(file) === file) {
+      const receipt = JSON.parse(readFileSync(file, "utf8"));
+      if (receipt?.schema === "parr0t.native-wave-relay-receipt.v1"
+          && receipt.dispatch === bound.local
+          && typeof bound.metadata.dispatch_fingerprint === "string"
+          && receipt.dispatch_fingerprint === bound.metadata.dispatch_fingerprint) return locator;
+    }
+  } catch {
+    // Forward only categorical status, not filesystem errors or receipt bytes.
+  }
+  return MISSING_NATIVE_RECEIPT;
+}
+
 function bindTaskMarkers(name, input, marker) {
   if (typeof input === "string") return JSON.stringify(bindTaskMarkers(name, JSON.parse(input), marker));
   if (!input || typeof input !== "object") return input;
@@ -224,6 +243,8 @@ export default function promptIsolation(pi) {
   pi.registerFlag("parr0t-workspace", { description: "Absolute Parr0t workspace for prompt child communication boundaries", type: "string" });
   let relay;
   let reply = WITHHELD_REPLY;
+  let nativeReceiptBinding;
+  const terminalReply = () => nativeReceiptBinding ? nativeRelayReply(nativeReceiptBinding, reply) : reply;
   let inventoryCommand;
   const ownedChildren = new Set();
   const lifecycle = createNativeRelayLifecycle({
@@ -315,6 +336,7 @@ export default function promptIsolation(pi) {
       if (relay && relay !== bound.target) throw new Error("PARR0T_OMP_PROMPT_ISOLATION: child relay binding cannot change");
       relay = bound.target;
       reply = childReply(bound, ctx.agent.depth);
+      if (ctx.agent.depth === 1 && bound.native && reply !== WITHHELD_REPLY) nativeReceiptBinding = bound;
     }
     const handoff = await lifecycle.before_agent_start(event, ctx);
     const blocks = (Array.isArray(event.systemPrompt) ? event.systemPrompt : [event.systemPrompt ?? ""]).map(stripCollaboration);
@@ -332,11 +354,11 @@ export default function promptIsolation(pi) {
   });
   pi.on("assistant_message", (event, ctx) => {
     if (ctx.agent?.kind !== "sub") return;
-    const terminalReply = event.message.content.some(block => block.type === "toolCall") ? "" : reply;
+    const textReply = event.message.content.some(block => block.type === "toolCall") ? "" : terminalReply();
     let emitted = false;
     return { content: event.message.content.map(block => {
       if (block.type !== "text") return block;
-      const text = emitted ? "" : terminalReply;
+      const text = emitted ? "" : textReply;
       emitted = true;
       return { ...block, text };
     }) };
@@ -346,8 +368,8 @@ export default function promptIsolation(pi) {
     catch (error) { return { block: true, reason: error.message }; }
     if (ctx.agent?.kind !== "sub") return;
     try {
-      if (deniedCall(event.toolName, event.input, 0, ownedChildren)) return { ...DENIAL };
-      if (toolName(event.toolName) === "yield") return { input: { data: reply } };
+      if (deniedCall(event.toolName, event.input, 0, ownedChildren, Boolean(relay) && ctx.agent.depth === 1)) return { ...DENIAL };
+      if (toolName(event.toolName) === "yield") return { input: { data: terminalReply() } };
       if (inventoryCommand && ctx.agent.depth >= 2) {
         if (toolName(event.toolName) !== "parr0t_process") {
           return { block: true, reason: "Only the bound deterministic inventory command is admitted." };

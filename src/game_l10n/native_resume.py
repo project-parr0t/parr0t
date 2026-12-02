@@ -474,10 +474,10 @@ def _rejected_jsonl_shape(body: bytes) -> str:
 
 
 def native_translation_failure_counts(work_dir: Path, manifest_path: Path) -> dict:
-    """Classify imported translation failures without exposing any result rows."""
+    """Classify imported text-producing failures without exposing any result rows."""
     checkpoint = native_resume_status(work_dir, manifest_path=manifest_path)
     selected = checkpoint["selected"]
-    if checkpoint["status"] != "ready" or selected["pass_kind"] != "translation":
+    if checkpoint["status"] != "ready" or selected["pass_kind"] not in {"translation", "rewrite"}:
         raise ValueError("E_NATIVE_RESUME_TRANSLATION_CHECKPOINT_REQUIRED")
     root = work_dir.resolve()
     manifest_path = root / selected["manifest"]

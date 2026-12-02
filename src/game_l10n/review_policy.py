@@ -19,13 +19,14 @@ REVIEW_SETTING_FIELDS = (
 TRIAGE_STAGES = frozenset({"review-triage", "review-triage-confirm", "review-triage-grace-retry", "review-triage-refusal-retry"})
 
 _ADDITIONAL_FALLBACK_ROOT = Path(".game-l10n/native/additional-fallback-review")
+_ADDITIONAL_REWRITE_ROOT = Path(".game-l10n/native/additional-fallback-rewrite")
 _ADDITIONAL_FALLBACK_SCHEMA = "parr0t.additional-fallback-review.v1"
 
 
 def _record_additional_fallback_review(
-    work_dir: Path, segments: list[Any], provider: str, model: str,
+    work_dir: Path, segments: list[Any], provider: str, model: str, *, pass_kind: str = "review",
 ) -> Path:
-    """Bind a one-call consent to one immutable review namespace."""
+    """Bind a one-call consent to one immutable review or rewrite namespace."""
     from dataclasses import asdict
     from .control_plane import require_control_plane_ready
     from .native_followup import _atomic_json
@@ -36,7 +37,12 @@ def _record_additional_fallback_review(
     if not ids or len(ids) != len(set(ids)):
         raise ValueError("E_ADDITIONAL_FALLBACK_SCOPE_INVALID")
     scope = stable_hash(ids)
-    output = work_dir / _ADDITIONAL_FALLBACK_ROOT / scope
+    base = _ADDITIONAL_REWRITE_ROOT if pass_kind == "rewrite" else _ADDITIONAL_FALLBACK_ROOT
+    if pass_kind == "rewrite":
+        legacy = work_dir / base / scope / "approval.json"
+        if not legacy.is_file() or json.loads(legacy.read_bytes())["route_binding"]["model"] != model:
+            scope = stable_hash([ids, model])
+    output = work_dir / base / scope
     if output.resolve() != output:
         raise ValueError("E_ADDITIONAL_FALLBACK_SCOPE_INVALID")
     receipt = output / "approval.json"
@@ -48,6 +54,8 @@ def _record_additional_fallback_review(
         "additional_calls_per_target": 1,
         "scope": scope,
     }
+    if pass_kind == "rewrite":
+        payload["pass_kind"] = pass_kind
     if receipt.exists():
         if json.loads(receipt.read_text(encoding="utf-8")) != payload:
             raise ValueError("E_ADDITIONAL_FALLBACK_SCOPE_IMMUTABLE")
@@ -60,7 +68,11 @@ def _additional_fallback_review_budget(
     work_dir: Path, manifest_path: Path, manifest: dict[str, Any],
 ) -> int | None:
     namespace = Path(manifest.get("execution_namespace", ""))
-    if not namespace.is_relative_to(_ADDITIONAL_FALLBACK_ROOT):
+    if namespace.is_relative_to(_ADDITIONAL_REWRITE_ROOT):
+        base, pass_kind = _ADDITIONAL_REWRITE_ROOT, "rewrite"
+    elif namespace.is_relative_to(_ADDITIONAL_FALLBACK_ROOT):
+        base, pass_kind = _ADDITIONAL_FALLBACK_ROOT, "review"
+    else:
         return None
     expected = {
         "schema": _ADDITIONAL_FALLBACK_SCHEMA,
@@ -70,11 +82,14 @@ def _additional_fallback_review_budget(
         "additional_calls_per_target": 1,
         "scope": namespace.name,
     }
+    if pass_kind == "rewrite":
+        expected["pass_kind"] = pass_kind
     try:
         valid = (
-            namespace.parent == _ADDITIONAL_FALLBACK_ROOT
+            namespace.parent == base
             and (work_dir / namespace).resolve() == manifest_path.resolve().parent
-            and manifest["execution_contract"].get("review_tier") == "strong"
+            and manifest["pass_kind"] == pass_kind
+            and manifest["execution_contract"].get("review_tier") == ("strong" if pass_kind == "review" else None)
             and json.loads((manifest_path.parent / "approval.json").read_text(encoding="utf-8")) == expected
         )
     except (OSError, ValueError):
@@ -147,6 +162,10 @@ def review_policy_status(config: dict[str, Any], work_dir: Path | None = None) -
     routing = config.get("routing", {})
     limits = routing.get("review_attempt_limits", {})
     validate_review_limits(limits)
+    model_limits = routing.get("review_model_call_limits", {})
+    validate_review_limits(model_limits)
+    if any(not exact_native_model(model) for model in model_limits):
+        raise ValueError("E_REVIEW_MODEL_BINDING_INVALID")
     validate_review_settings(routing)
     defaulted = [name for name in routing.get("reviewers", [])[1:] if name not in limits]
     requested = native_role_bindings(config)
@@ -163,6 +182,7 @@ def review_policy_status(config: dict[str, Any], work_dir: Path | None = None) -
         "status": "native_binding_required" if pending else "configured",
         "default_fallback_max_calls": DEFAULT_REVIEW_FALLBACK_CALLS,
         "review_attempt_limits": dict(limits),
+        "review_model_call_limits": dict(model_limits),
         "review_max_rounds": routing.get("review_max_rounds", 2),
         "review_limits": {
             key: routing[key] for key in REVIEW_SETTING_FIELDS
@@ -182,6 +202,7 @@ def configure_review_policy(
     work_dir: Path, *, user_requested: bool, model: str | None = None,
     max_calls: int | None = None, provider: str | None = None,
     settings: dict[str, int] | None = None,
+    model_call_limit: tuple[str, int] | None = None,
 ) -> dict[str, Any]:
     from .native_runtime import configure_native_runtime, native_runtime
     from .provider_policy import CODEX_APP_PRESETS, validate_provider_policy
@@ -232,6 +253,19 @@ def configure_review_policy(
             max_calls = routing.get("review_attempt_limits", {}).get(route, DEFAULT_REVIEW_FALLBACK_CALLS)
         routing.setdefault("review_attempt_limits", {})[route] = max_calls
         selected = {"provider": route, "model": model}
+    if model_call_limit is not None:
+        exact_model, count = model_call_limit
+        validate_review_limits({exact_model: count})
+        if not exact_native_model(exact_model):
+            raise ValueError("E_REVIEW_MODEL_BINDING_INVALID")
+        bound_models = (runtime or {}).get("models", {})
+        routes = {route for role in ("review_triagers", "reviewers", "rewriters")
+                  for route in routing.get(role, ()) if bound_models.get(route) == exact_model}
+        if not routes:
+            raise ValueError("E_REVIEW_MODEL_BINDING_INVALID")
+        routing.setdefault("review_model_call_limits", {})[exact_model] = count
+        for route in routes:
+            routing.setdefault("review_attempt_limits", {})[route] = count
     routing.update(settings)
     validate_provider_policy(config)
     _write_config(work_dir, config)

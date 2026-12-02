@@ -20,6 +20,31 @@ function writeRecord(file, record) {
   renameSync(temporary, file);
 }
 
+function recordNativeRelayEnd(current, owner) {
+  if (!/^[A-Za-z0-9/][A-Za-z0-9._:/-]{0,255}$/.test(owner)) throw new Error("invalid relay owner");
+  const directory = path.join(realpathSync(current.workspace), ".game-l10n/native/omp-relay-ends");
+  mkdirSync(directory, { recursive: true, mode: 0o700 });
+  if (realpathSync(directory) !== directory) throw new Error("relay end directory redirected");
+  const file = path.join(directory, `${sha256(`${current.fingerprint}\0${owner}`)}.json`);
+  const evidence = { schema: "parr0t.omp-native-relay-end.v1", relay_sha256: current.fingerprint, owner };
+  try {
+    if (readFileSync(file, "utf8") !== JSON.stringify(evidence)) throw new Error("relay end binding changed");
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+    writeRecord(file, evidence);
+  }
+}
+
+function hasNativePreflight(current) {
+  try {
+    const ledger = JSON.parse(readFileSync(current.file.replace(/\.json$/, "-launch.json"), "utf8"));
+    return ledger.schema === "parr0t.native-launch.v1" && ["available", "unavailable"].includes(ledger.capability);
+  } catch (error) {
+    if (error.code === "ENOENT") return false;
+    throw error;
+  }
+}
+
 function recordWaveTiming(current, event, startedAt, endedAt, task) {
   try {
     const logs = path.join(realpathSync(current.workspace), "logs");
@@ -142,17 +167,20 @@ export default function createNativeRelayLifecycle({ workspace, relayPath, execu
     if (record.schema !== SCHEMA || record.relay_sha256 !== current.fingerprint || record.task !== task
         || !["reserved", "started", "ending", "ended", "failed"].includes(record.state)) throw new Error("admission binding changed");
   }
-  function waveSettled(current) {
+  function waveSettled(current, closedOwner) {
     let ended = false;
     for (const task of Object.keys(current.dispatches)) {
       let record;
       try { ({ record } = recordFor(task, current)); }
       catch (error) { if (error.code === "ENOENT") continue; throw error; }
       requireRecord(record, current, task);
-      if (["reserved", "started", "ending"].includes(record.state)) return false;
+      if (["reserved", "started", "ending"].includes(record.state)
+          && !(closedOwner && record.state === "reserved" && record.parent_id === closedOwner && record.worker_id === null)) {
+        return false;
+      }
       ended ||= record.state === "ended";
     }
-    return ended;
+    return Boolean(closedOwner) || ended;
   }
 
   function singleWorkerHandoff(current) {
@@ -278,6 +306,9 @@ export default function createNativeRelayLifecycle({ workspace, relayPath, execu
             requireRecord(entry.record, bound, task);
             if (["reserved", "started", "ending"].includes(entry.record.state)) throw new Error("worker is still active; do not seal");
           }
+          if (bound.relay.schema === "parr0t.native-wave-relay.v1" && !hasNativePreflight(bound)) {
+            throw new Error("invoke the bound task before sealing, or record the observed host dispatch failure");
+          }
         }
         return;
       }
@@ -376,7 +407,20 @@ export default function createNativeRelayLifecycle({ workspace, relayPath, execu
       const { current, startedAt } = relayClock;
       relayClock = undefined;
       try {
-        if (load(ctx)?.fingerprint === current.fingerprint && waveSettled(current)) {
+        if (load(ctx)?.fingerprint !== current.fingerprint) return;
+        const seal = current.relay.command_argv?.seal;
+        if (current.relay.schema === "parr0t.native-wave-relay.v1" && Array.isArray(seal)) {
+          recordNativeRelayEnd(current, ctx.agent.id);
+          const receipt = current.file.replace(/\.json$/, "-receipt.json");
+          if (waveSettled(current, ctx.agent.id)) {
+            try { lstatSync(receipt); }
+            catch (error) {
+              if (error.code !== "ENOENT") throw error;
+              await command(seal, ctx);
+            }
+          }
+        }
+        if (waveSettled(current)) {
           if (isReconciliation(current)) {
             relayTiming(current, "relay_ended", { elapsed_ms: Math.round(endedAt - startedAt), provider_generation_ms: null });
           } else {
@@ -384,7 +428,7 @@ export default function createNativeRelayLifecycle({ workspace, relayPath, execu
           }
         }
       } catch {
-        // Missing or changed lifecycle evidence is not a settled wave.
+        // An absent seal remains visible to the parent controller; never invent one.
       }
       return;
     }

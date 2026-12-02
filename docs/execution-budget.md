@@ -75,6 +75,8 @@ Native orchestration is core-directed and relay-isolated. `native-pass-step` sel
 
 The v7 manifest is the executable detail contract for new work; existing v6 checkpoints remain readable under their serialized contract. Configured worker and task-size values are scheduling defaults with structural safety limits, not unexplained policy ceilings. Use host/model capacity and safe sharding/backpressure; honor positive explicit task bounds. Optional user time, token, and cost ceilings are independent and apply only when explicitly configured. A long turn, wait, or model estimate is not an executable limit.
 
+A soft translation scene break does not force two undersized tasks. If the last two batches cannot both reach the configured minimum by record count and fit together under both hard caps, coalesce them in source order.
+
 Continue through eligible work until completion or an actionable blocker. Partial task imports are valid: retain imported successes, keep missing or failed targets pending, and dispatch available independent work rather than imposing a whole-wave or no-progress barrier. A repair-needed but unattempted task is not semantic route exhaustion. A real user stop remains authoritative; no progress narration substitutes for work.
 
 Semantic cache identity follows the exact focused prompt material a target can consume plus job-wide glossary, semantic routing, and provider bindings. Unrelated scene, screen, feature, or knowledge entries and execution-only parallelism must not invalidate a completed target. Relevant context, style anchors, glossary, provider, or semantic-policy changes still invalidate it. Legacy cache keys remain a read-only migration fallback.
@@ -82,6 +84,7 @@ Semantic cache identity follows the exact focused prompt material a target can c
 Read each required contract set once per control-plane generation. `game-l10n status` returns `contract_set.digest`; reread only when that digest or the generation changes. A context state bound to the current independently verified inventory fingerprint is sufficient for status; do not parse the same ordered inventory again merely to reproduce its segment digest. Tool output and worker responses stay in artifacts. The root receives only fixed-size metadata and must not turn each command, wait, shard completion, or unchanged observation into another narrated model turn.
 
 Context startup and resume are manifest-driven. Core partitions only unfinished semantic records, caps active workers by the number of pending chunks, and issues zero semantic slots when none remain. Each slot loops over core atomic claims rather than receiving an invented chunk list. A single deterministic finalizer aggregates once per wave. Do not repeatedly enumerate the inventory, recreate chunk formats, accept a summary as a result fragment, spawn analyzers for already committed work, or merge after every small completion.
+Progress compares the sealed success count with the completed chunks at preparation of that same manifest, never a historical maximum across different inventories or chunk layouts.
 
 Report meaningful progress when useful or when an actionable blocker requires a decision. A complete-wave boundary is not required for progress reporting or continuation; avoid per-task, per-small-batch, per-wait, and unchanged-status narration.
 
@@ -132,6 +135,11 @@ Workers write result files using the exact task/result paths returned by `native
 
 Legacy implicit task-sizing settings receive current safe packing defaults during migration. Explicit positive `--max-records`, `--min-records`, `--max-material-tokens`, and `--max-workers` values remain authoritative, subject to host/model capacity and resource-safe execution.
 
+`routing.native_model_max_workers` sets the default and ceiling for newly
+prepared native waves and context relays by exact bound model ID. A smaller
+explicit width or host limit still applies. Models without an entry retain
+their existing defaults. This setting does not resize existing bindings.
+
 ## Large-inventory startup budget
 
 At 10,000 or more records, startup is a bounded linear phase. The primary and independent workers each enumerate the source once; each changed inventory generation gets one ordered core comparison. If that comparison is incomplete, status emits an `inventory_reconciler` task bound to the cached pair and current gap vector. A lower gap score requires another bounded gap-only generation; it does not authorize a rescan or a terminal failure report. Do not add another full extraction, whole-tree rescan, per-record agent, proof file, or speculative tool before context.
@@ -139,6 +147,11 @@ At 10,000 or more records, startup is a bounded linear phase. The primary and in
 An unchanged verified inventory uses its saved path/size/mtime binding instead of reparsing the complete inventory on every status, translation, review, or resume command. JSONL input is streamed, and one command reuses the same in-memory segments when translation input and context inventory are the same file. A changed binding falls back to full semantic fingerprint verification.
 
 Segment loading classifies known input fields once per file and only reconstructs records when neighbor enrichment changes their context. Streaming inventory hashes reuse one canonical JSON encoder per sequence; their digest remains identical to hashing the equivalent complete JSON array.
+Context manifests index SHA-256-bound private chunk payloads. Claim and commit
+validate the index and only the selected chunk; a finalizer validates the
+complete manifest once. Already sealed manifests with embedded rows remain
+valid and their exact fragments can be reused.
+
 
 `native-pass-step` validates only tasks in the wave it is about to dispatch or import. It stores imported-wave counters in its control checkpoint and does not reopen every pending task or old shard at each step. Final merge still validates the complete binding once. Repeated discovery, unchanged inventory verification, and all-task validation are not startup progress and must not postpone the first semantic wave.
 
