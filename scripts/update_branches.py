@@ -267,7 +267,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--jobs", type=int, choices=range(1, 9), default=DEFAULT_VALIDATION_JOBS)
     parser.add_argument("--require-ancestry", action="store_true", help="Require main ancestry, including for equivalent core content")
     parser.add_argument("--provision-dependencies", action="store_true",
-                        help="Install required branch-declared Python test dependencies into the external state directory")
+                        help="Allow installing missing declared environments; exact cached environments are reused without this flag")
     parser.add_argument("--apply", action="store_true",
                         help="Advance named local branches or exact clean worktrees using validated fast-forwards/merges")
     args = parser.parse_args(argv)
