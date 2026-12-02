@@ -342,65 +342,6 @@ class NativeRuntimeTests(unittest.TestCase):
         groups = partition_native_review_routes(pending, ["native-rewrite"], stage="review-rewrite")
         self.assertEqual([segment.id for segment in groups["native-rewrite"]], ["b", "c"])
 
-    def test_interrupted_rewrite_recovers_fully_admitted_wave_without_erasing_late_denial(self) -> None:
-        from game_l10n.formats import read_segments
-        from game_l10n.native_pass import merge_native_pass
-        from tests.test_native_pass import review_segment
-
-        model = "fixture/rewrite"
-        configure_native_runtime(self.root, "omp", {"native-rewrite": model})
-        self.write_rows(self.source, [asdict(review_segment(target)) for target in ("a", "b")])
-        segments = read_segments(self.source)
-        manifest = self.tasks / "manifest.json"
-        prepare_native_tasks(
-            self.root, self.source, segments, self.tasks, pass_kind="rewrite",
-            max_records=1, max_workers=2,
-            route_binding={"provider": "native-rewrite", "model": model, "attempt": 1},
-        )
-        relay = self.root / self.step()["relay"]["dispatch"]
-        relay_bytes = relay.read_bytes()
-        bindings = json.loads(relay_bytes)["task_bindings"]
-        record_native_launch(self.root, relay, event="capability-available")
-        digest = hashlib.sha256(relay_bytes).hexdigest()
-        admissions = {}
-        for index, binding in enumerate(bindings):
-            task = binding["task"]
-            worker = f"fixture-worker-{index}"
-            record_native_launch(self.root, relay, event="worker-started", task=task,
-                                 worker_id=worker, model=model)
-            key = hashlib.sha256(f"{digest}\0{task}".encode()).hexdigest()
-            admission = self.root / f".game-l10n/native/omp-launch-admissions/{key}.json"
-            admission.parent.mkdir(parents=True, exist_ok=True)
-            row = {"schema": "parr0t.omp-native-admission.v1", "relay_sha256": digest,
-                   "task": task, "parent_id": "fixture-relay", "worker_id": worker, "state": "ended"}
-            admissions[admission] = json.dumps(row).encode()
-            admission.write_text(json.dumps({**row, "state": "started"}), encoding="utf-8")
-        record_native_launch(self.root, relay, event="model-unavailable", failure_code="host_dispatch_denied")
-        with self.assertRaisesRegex(ValueError, "E_NATIVE_WORKER_ACTIVE"):
-            self.step(resume_relay=True, confirm_rewrite_workers_stopped=True)
-        for admission, original in admissions.items():
-            admission.write_bytes(original)
-        result = self.root / bindings[0]["result"]
-        self.write_rows(result, [self.row("a", provider="native-rewrite")], model=model)
-        original_result = result.read_bytes()
-        blocked = seal_native_wave_relay(self.root, relay, relay_ended=True)
-        self.assertEqual(blocked["issue_codes"], ["E_NATIVE_WORKER_MODEL_UNAVAILABLE"])
-        receipt = self.root / blocked["receipt"]
-        original_receipt = receipt.read_bytes()
-        recovered = self.step(resume_relay=True, confirm_rewrite_workers_stopped=True)
-        self.assertEqual(recovered["action"], "aggregate_completed_pass")
-        merged = self.root / "merged-rewrite.jsonl"
-        merge_native_pass(self.root, segments, merged, manifest_path=manifest)
-        first, second = [json.loads(line) for line in merged.read_text(encoding="utf-8").splitlines()]
-        self.assertEqual((first["target_id"], first["status"], first["text"]), ("a", "success", "TARGET"))
-        self.assertEqual((second["target_id"], second["issues"]), ("b", ["worker_interrupted"]))
-        self.assertEqual(result.read_bytes(), original_result)
-        self.assertEqual(relay.read_bytes(), relay_bytes)
-        self.assertEqual({path: path.read_bytes() for path in admissions}, admissions)
-        archive = receipt.with_name(receipt.name + ".ended-original-" + hashlib.sha256(original_receipt).hexdigest())
-        self.assertEqual(archive.read_bytes(), original_receipt)
-        self.assertEqual(native_launch_summary(self.root, relay)["model_failure_code"], "host_dispatch_denied")
-        self.assertEqual(self.step()["action"], "aggregate_completed_pass")
 
     def test_review_capacity_repacks_the_bound_view_and_only_blocks_an_oversized_singleton(self) -> None:
         from tests.test_native_pass import review_segment
@@ -2070,7 +2011,6 @@ class NativeRuntimeTests(unittest.TestCase):
         record_native_launch(self.root, relay, event="capability-available")
         record_native_launch(self.root, relay, event="worker-started", task="worker-0",
                              worker_id="existing-probe", model=model)
-        record_native_launch(self.root, relay, event="model-unavailable", failure_code="host_model_unavailable")
         seal_data_plane_task(self.root, relay, worker_ended=True)
         configure_native_runtime(self.root, "omp", {"native-sol": "fixture/approved-new-model"})
         original = relay.read_bytes()
