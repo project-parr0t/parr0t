@@ -60,3 +60,20 @@ Display-candidate count equals included plus proven-unused. Included count must 
 8. Keep occurrence identity separate from evidence storage. Cache shared method, file and type proofs once and reference their content fingerprints from occurrence records; never deduplicate physical occurrences or discard their source/location/display bindings. Large deterministic parse caches should be serialized directly by native parsing code from file inputs, not embedded in generated prompts, Python literals or tool-RPC text payloads. This is a lossless storage/transport rule, not a target-count, artifact-size or whole-job usage limit.
 
 RPG-style map/event engines can commonly implement this contract for fixed start maps, literal transfers, common-event calls, autorun/parallel roots, encounter tables, and active plugin registries. Binary or reflection-heavy engines should report the capability unavailable or conservatively retain uncertain categories rather than inventing a completeness claim.
+
+A selected SDK may seal an unchanged occurrence cohort and exact source hashes
+in a private sidecar. `--missing-dialogue-cohort-from` restricts context
+preparation or workset export to that sealed inventory revision; it does not
+attest completed translation or reuse a result on source text equality alone.
+When a previous exact priority workset is already qualified, pass it to
+`--retain-priority-context-workset` to avoid reanalyzing those same occurrences.
+If task sizing changes after dispatch, `rebatch-unstarted-native-translation`
+leaves the imported prefix on its original manifest and repacks only the
+unadmitted suffix under the same route and semantic attempt.
+
+`--residual-context-seeds` prepares context for one position per surface group
+not already represented in the exact retained workset; it is not evidence
+for the unexamined occurrences in that group.
+To use validated fragments before sibling slots finish, export from the
+exact prepared `--context-relay` with `--include-committed-active`.
+

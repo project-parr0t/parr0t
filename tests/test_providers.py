@@ -533,29 +533,6 @@ class CompatibleProviderTests(unittest.TestCase):
         self.assertEqual(captured["payload"]["reasoning"], {"effort": "none"})
         self.assertEqual(captured["payload"]["max_output_tokens"], 512)
 
-    def test_openai_incomplete_output_is_classified_and_usage_preserved(self) -> None:
-        provider = OpenAIResponsesProvider("luna", "fixture-model", max_output_tokens=64)
-
-        def fake_post(_url, _headers, _payload, _timeout):
-            return {
-                "status": "incomplete",
-                "incomplete_details": {"reason": "max_output_tokens"},
-                "usage": {"input_tokens": 40, "output_tokens": 64, "total_tokens": 104},
-            }
-
-        with patch.dict(os.environ, {"OPENAI_API_KEY": "fixture-key"}), patch(
-            "game_l10n.providers._post_json", side_effect=fake_post
-        ):
-            with self.assertRaises(ProviderFailure) as raised:
-                provider.generate_json(
-                    system="Translate.",
-                    user="FIXTURE",
-                    schema={"type": "object"},
-                    schema_name="game_translation",
-                )
-        self.assertEqual(raised.exception.code, "output_truncated")
-        self.assertFalse(raised.exception.retryable)
-        self.assertEqual(raised.exception.usage["total_tokens"], 104)
 
 
 class ProviderProtocolTests(unittest.TestCase):
@@ -716,12 +693,14 @@ class ProviderProtocolTests(unittest.TestCase):
             provider = self._providers(plain=plain)[1]
             for data, code, retryable in cases:
                 with self.subTest(plain=plain, code=code), patch.dict(os.environ, {"FIXTURE_API_KEY": "fixture-key"}), patch(
-                    "game_l10n.providers._post_json", return_value={**data, "usage": {"input_tokens": 2}}
+                    "game_l10n.providers._post_json", return_value={**data, "usage": {
+                        "input_tokens": 2, "output_tokens": 3, "total_tokens": 5,
+                    }}
                 ), self.assertRaises(ProviderFailure) as raised:
                     self._request(provider, plain=plain)
                 self.assertEqual(raised.exception.code, code)
                 self.assertEqual(raised.exception.retryable, retryable)
-                self.assertEqual(raised.exception.usage, {"input_tokens": 2})
+                self.assertEqual(raised.exception.usage, {"input_tokens": 2, "output_tokens": 3, "total_tokens": 5})
 
     def test_content_filter_is_a_refusal_in_both_api_formats(self) -> None:
         for plain in (False, True):

@@ -8,11 +8,15 @@ from pathlib import Path
 from game_l10n.control_plane import establish_control_plane_entry
 from game_l10n.coverage import save_inventory_attestation
 from game_l10n.data_plane_task import (
+    _context_claim_status,
     claim_context_chunk,
     commit_context_fragment,
+    export_context_workset,
     prepare_data_plane_task,
+    record_data_plane_relay_event,
 )
 from game_l10n.errors import ConfigurationError
+from game_l10n.formats import read_segments
 from game_l10n.store import stable_hash
 from tests import context_result_provenance
 
@@ -21,7 +25,7 @@ class ContextClaimBindingTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
-        root = Path(self.temporary.name)
+        root = Path(self.temporary.name).resolve()
         self.work, sdk, game = (root / name for name in ("work", "sdk", "game"))
         for path in (self.work, sdk, game):
             path.mkdir()
@@ -45,7 +49,7 @@ class ContextClaimBindingTests(unittest.TestCase):
             "implementation_fingerprint": "synthetic-independent-v1",
         }), encoding="utf-8")
         save_inventory_attestation(self.work, primary, independent)
-        config = {
+        self.config = {
             "game_roots": [str(game)], "sdk_root": str(sdk),
             "sdk_selection": {"inventory_fingerprint": "synthetic-sdk"},
             "files": {"context_pack": "context/context-pack.json"},
@@ -56,7 +60,7 @@ class ContextClaimBindingTests(unittest.TestCase):
         self.output = self.work / ".game-l10n/data-plane/context_analyzer"
         prepare_data_plane_task(
             self.work, self.output, worker_role="context_analyzer",
-            config=config, sdk_activation={"status": "active"},
+            config=self.config, sdk_activation={"status": "active"},
         )
         self.task_path = self.output / "task.json"
 
@@ -159,17 +163,43 @@ class ContextClaimBindingTests(unittest.TestCase):
         with self.assertRaisesRegex(ConfigurationError, "E_CONTEXT_FRAGMENT_INVALID"):
             claim_context_chunk(self.work, self.task_path, slot=claim["slot"])
 
+    def test_claim_validates_only_its_selected_payload_and_rejects_changed_next_payload(self) -> None:
+        task = json.loads(self.task_path.read_bytes())
+        entries = json.loads((self.work / task["input_context_manifest"]).read_bytes())["chunks"]
+        next_chunk = self.work / ".game-l10n/context-progress/chunks" / (entries[1]["payload_sha256"] + ".json")
+        next_chunk.write_bytes(b"{}")
+        first_path, first = self.claim(slot=1)
+        self.assertEqual(first["rows"][0]["id"], "synthetic-0")
+        commit_context_fragment(self.work, self.task_path, first_path, self.result(first))
+        with self.assertRaisesRegex(ConfigurationError, "E_CONTEXT_MANIFEST_INVALID"):
+            self.claim(slot=1)
+
     def test_valid_claims_remain_exclusive_and_preserve_committed_progress(self) -> None:
         first_path, first = self.claim(slot=1)
         second_path, second = self.claim(slot=2)
         self.assertNotEqual(first["binding_id"], second["binding_id"])
         commit_context_fragment(self.work, self.task_path, first_path, self.result(first))
+        status = _context_claim_status(self.work, self.output / "relay.json")
+        self.assertEqual(status["claims"], dict(unclaimed=0, claimed=1, committed=1, failed=0, invalid=0))
+        self.assertEqual(status["slots_with_valid_claims"], 2)
         pending = claim_context_chunk(self.work, self.task_path, slot=1)
         self.assertEqual(pending["status"], "exhausted")
         self.assertEqual((pending["success"], pending["pending"]), (1, 1))
         commit_context_fragment(self.work, self.task_path, second_path, self.result(second))
         completed = claim_context_chunk(self.work, self.task_path, slot=2)
         self.assertEqual((completed["success"], completed["pending"]), (2, 0))
+
+    def test_workset_exports_historical_commits_from_one_ended_slot(self) -> None:
+        relay = self.output / "relay.json"
+        for slot in (1, 2):
+            record_data_plane_relay_event(self.work, relay, event="worker-started", slot=slot)
+        for _ in range(2):
+            claim_path, claim = self.claim(slot=1)
+            commit_context_fragment(self.work, self.task_path, claim_path, self.result(claim))
+        record_data_plane_relay_event(self.work, relay, event="worker-ended", slot=1)
+        workset = self.work / "ready.json"
+        export_context_workset(self.work, workset, retained={}, previous=[], config=self.config)
+        self.assertEqual([segment.id for segment in read_segments(workset)], ["synthetic-0", "synthetic-1"])
 
 
 if __name__ == "__main__":

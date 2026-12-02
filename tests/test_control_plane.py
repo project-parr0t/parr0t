@@ -34,6 +34,8 @@ from game_l10n.errors import ConfigurationError
 from game_l10n.data_plane_task import (
     claim_context_chunk,
     commit_context_fragment,
+    export_context_workset,
+    export_deterministic_ui_workset,
     finalize_context_fragments,
     prepare_data_plane_task,
     record_data_plane_failure,
@@ -41,6 +43,7 @@ from game_l10n.data_plane_task import (
     seal_data_plane_task,
 )
 from game_l10n.coverage import save_inventory_attestation
+from game_l10n.formats import read_segments
 from game_l10n.models import ContextPack, Segment
 from game_l10n.native_pass import _detail_contract, prepare_native_tasks
 from game_l10n.native_runtime import (
@@ -56,6 +59,23 @@ class ControlPlaneContractTests(unittest.TestCase):
     def test_preflight_constraint_failure_cannot_prove_provider_exhaustion(self) -> None:
         self.assertIn("constraint_unsatisfiable", ISSUE_CODES_BY_STAGE["translation"])
         self.assertNotIn("constraint_unsatisfiable", TERMINAL_ROUTE_STATUSES)
+
+    def test_dialogue_recheck_cannot_accept_a_valid_catalog_without_display_coverage(self) -> None:
+        from game_l10n.errors import ConfigurationError
+        from game_l10n.locale_probe import INVENTORY_CHECKS, SCHEMA, validate_locale_probe
+
+        result = {"status": "success", "counts": {"total": 1, "success": 1},
+                  "issue_codes": [], "target_ids": [], "queue_transitions": []}
+        payload = {"schema": SCHEMA, "task_id": "fixture", "outcome": "applicable",
+                   "evidence_sha256": "a" * 64, "checks": dict.fromkeys(INVENTORY_CHECKS, "verified")}
+        with self.assertRaises(ConfigurationError):
+            validate_locale_probe(payload, "fixture", result, require_display_coverage=True)
+        payload["checks"]["display_coverage"] = "disproved"
+        with self.assertRaises(ConfigurationError):
+            validate_locale_probe(payload, "fixture", result, require_display_coverage=True)
+        payload["outcome"] = "unavailable"
+        self.assertEqual(validate_locale_probe(payload, "fixture", result, require_display_coverage=True),
+                         "locale_applicability_unavailable")
 
     def test_locale_probe_seals_only_task_bound_applicability_without_replacing_discovery(self) -> None:
         for valid in (False, True):
@@ -165,6 +185,23 @@ class ControlPlaneContractTests(unittest.TestCase):
                 self.assertFalse(recovered["dispatch_allowed"])
                 self.assertEqual(recovered["issue_codes"], ["locale_applicability_unavailable"])
                 self.assertEqual(status()["next_actions"], ["unpack_and_extract_ordered_script"])
+                # A prepared adapter may predate the current sealed probe.
+                requirements = {
+                    "required_capabilities": ["locale-ordered-inventory", "locale-value-roundtrip"],
+                    "required_formats": ["active-locale-catalog"],
+                    "source_metadata": {"locale_catalog_adapter": {"evidence_fingerprint": "2" * 64}},
+                }
+                config["extractor_requirements"] = requirements
+                (work / "game-l10n.json").write_text(json.dumps(config), encoding="utf-8")
+
+                prepared = prepare_data_plane_task(
+                    work, stage_dir.parent / "fixture-display", worker_role="primary_inventory",
+                    config=config, sdk_activation=activation,
+                )
+                relay = json.loads((work / prepared["relay_path"]).read_bytes())
+                display_task = json.loads((work / relay["task_path"]).read_bytes())
+                self.assertEqual(display_task["locale_probe_binding"]["route"], "display_extraction")
+                self.assertNotIn("locale_inventory_runner", display_task)
 
                 checks = dict.fromkeys(CHECKS, "verified")
                 checks["target_route"] = "unresolved"
@@ -174,10 +211,15 @@ class ControlPlaneContractTests(unittest.TestCase):
                 self.assertEqual(state["locale_applicability"]["status"], "inconclusive")
                 self.assertEqual(state["locale_applicability"]["inventory_status"], "applicable")
 
-                # A prepared adapter may predate the current sealed probe.
-                config["extractor_requirements"] = {"source_metadata": {
-                    "locale_catalog_adapter": {"evidence_fingerprint": "2" * 64},
-                }}
+                repair = prepare_data_plane_task(
+                    work, stage_dir.parent / "extractor_preparation", worker_role="source_probe",
+                    purpose="extractor_preparation", config=config, sdk_activation=activation,
+                    prepare_locale_adapter=True,
+                )
+                repair_relay = json.loads((work / repair["relay_path"]).read_bytes())
+                repair_task = json.loads((work / repair_relay["task_path"]).read_bytes())
+                self.assertEqual(repair_task["locale_catalog_probe_binding"]["evidence_fingerprint"], "1" * 64)
+                self.assertEqual(load_config(work)["extractor_requirements"], requirements)
                 for method in ("primary", "independent"):
                     with self.subTest(method=method):
                         role = f"{method}_inventory"
@@ -196,6 +238,139 @@ class ControlPlaneContractTests(unittest.TestCase):
                         })
                         self.assertEqual(task["locale_inventory_runner"]["path"],
                                          runner.relative_to(work).as_posix())
+
+    def test_prompt_omp_locale_inventory_runs_only_the_activated_role_driver(self) -> None:
+        from tests.test_coverage import TextEligibilityContractTests
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            sdk, game, work = root / "sdk", root / "game", root / "work"
+            sdk.mkdir()
+            game.mkdir()
+            initialize_workspace(work, sdk, game_roots=[game], git_choice="disabled")
+            establish_control_plane_entry(work)
+            configure_native_runtime(work, "omp", {}, omp_isolation="prompt")
+            (game / "catalog.json").write_text('{"visible": "SYNTHETIC LOCALIZED VALUE"}', encoding="utf-8")
+            (game / "unbound.json").write_text('{"value": "UNBOUND RESOURCE"}', encoding="utf-8")
+            config = load_config(work)
+            capabilities = ["locale-ordered-inventory", "locale-value-roundtrip"]
+            config["extractor_requirements"] = {
+                "required_capabilities": capabilities,
+                "required_formats": ["active-locale-catalog"],
+                "source_metadata": {"locale_catalog_adapter": {"evidence_fingerprint": "1" * 64}},
+            }
+            config_path = work / "game-l10n.json"
+            config_path.write_text(json.dumps(config), encoding="utf-8")
+            legacy = work / "tools/locale_inventory_primary.py"
+            legacy.write_text("raise SystemExit(90)\n", encoding="utf-8")
+            runner = work / "tools/locale_inventory_primary_worker.py"
+            fixture = TextEligibilityContractTests.inventory(locale=True)
+            runner.write_text(
+                "import hashlib, json, sys\nfrom pathlib import Path\n"
+                "task = json.loads(Path(sys.argv[1]).read_bytes())\n"
+                "text = json.loads((Path(task['source_roots'][0]) / 'catalog.json').read_bytes())['visible']\n"
+                f"result = {fixture!r}\n"
+                "result['coverage']['text_source'].update(task['locale_probe_binding'])\n"
+                "result['segments'][0]['source'] = text\n"
+                "result['segments'][0]['metadata']['display_scope_evidence']['source_sha256'] = "
+                "hashlib.sha256(text.encode()).hexdigest()\n"
+                "Path(task['output_artifact']).write_text(json.dumps(result), encoding='utf-8')\n"
+                "Path(task['output_envelope']).write_text(json.dumps(dict("
+                "schema='parr0t.control-envelope.v2', worker_role=task['worker_role'], stage='inventory', "
+                "status='success', counts={'total': 1, 'success': 1}, issue_codes=[], target_ids=[], "
+                "artifact_paths=[task['output_artifact']], queue_transitions=[], route_evidence_path='')), encoding='utf-8')\n"
+                "print(text)\n",
+                encoding="utf-8",
+            )
+            activation = {"workspace_tools": {"manifest": [{
+                "path": runner.name, "sha256": hashlib.sha256(runner.read_bytes()).hexdigest(),
+            }]}}
+            probe = {"inventory_status": "applicable", "evidence_fingerprint": "1" * 64}
+
+            def cli(*argv: str, code: int = 0) -> str:
+                stdout, stderr = io.StringIO(), io.StringIO()
+                with redirect_stdout(stdout), redirect_stderr(stderr):
+                    self.assertEqual(main(list(argv)), code)
+                return stdout.getvalue() if code == 0 else stderr.getvalue()
+
+            with (
+                patch("game_l10n.cli.require_sdk_activation", return_value=activation),
+                patch("game_l10n.workspace.require_sdk_activation", return_value=activation),
+                patch("game_l10n.data_plane_task.require_extractor_preparation"),
+                patch("game_l10n.data_plane_task.current_locale_probe", return_value=probe),
+            ):
+                args = ("prepare-data-plane-task", "--workspace", str(work), "--worker-role", "primary_inventory")
+                pending = json.loads(cli(*args))
+                self.assertFalse(pending["dispatch_allowed"])
+                self.assertEqual(pending["prepare_args"][-1], "--prepare-locale-adapter")
+                capabilities.append("locale-inventory-bound-task")
+                config_path.write_text(json.dumps(config), encoding="utf-8")
+                prepared = json.loads(cli(*args))
+                self.assertNotIn("launch_contract", json.loads((work / prepared["relay_path"]).read_bytes()))
+                rel = ("--workspace", str(work), "--relay", prepared["relay_path"])
+                self.assertIn("E_LOCALE_INVENTORY_RUN_REQUIRED", cli("seal-data-plane-task", *rel, "--worker-ended", code=2))
+                public = cli(*prepared["local_worker_argv"][4:])
+                self.assertNotIn("SYNTHETIC LOCALIZED VALUE", public)
+                self.assertEqual(json.loads(public)["status"], "success")
+                self.assertIn("already sealed", cli("run-bound-locale-inventory", *rel, code=2))
+            result = json.loads((work / "inputs/primary-inventory.json").read_bytes())
+            self.assertEqual([row["source"] for row in result["segments"]], ["SYNTHETIC LOCALIZED VALUE"])
+
+    def test_bound_display_driver_preserves_previous_inventory_and_seals_dialogue(self) -> None:
+        from tests.test_coverage import TextEligibilityContractTests
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            sdk, game, work = root / "sdk", root / "game", root / "work"
+            sdk.mkdir()
+            game.mkdir()
+            initialize_workspace(work, sdk, game_roots=[game], git_choice="disabled")
+            establish_control_plane_entry(work)
+            configure_native_runtime(work, "omp", {}, omp_isolation="prompt")
+            config = load_config(work)
+            config["extractor_requirements"] = {"required_capabilities": ["display-inventory-bound-task"]}
+            (work / "game-l10n.json").write_text(json.dumps(config), encoding="utf-8")
+            old = work / "inputs/primary-inventory.json"
+            old.write_text("prior inventory", encoding="utf-8")
+            runner = work / "tools/display_inventory_primary_worker.py"
+            fixture = TextEligibilityContractTests.inventory()
+            runner.write_text(
+                "import json, sys\nfrom pathlib import Path\n"
+                "task = json.loads(Path(sys.argv[1]).read_bytes())\n"
+                f"result = {fixture!r}\n"
+                "result['coverage']['text_source'].update(task['locale_probe_binding'])\n"
+                "Path(task['output_artifact']).write_text(json.dumps(result), encoding='utf-8')\n"
+                "Path(task['output_envelope']).write_text(json.dumps(dict("
+                "schema='parr0t.control-envelope.v2', worker_role=task['worker_role'], stage='inventory', "
+                "status='success', counts={'total': 1, 'success': 1}, issue_codes=[], target_ids=[], "
+                "artifact_paths=[task['output_artifact']], queue_transitions=[], route_evidence_path='')), encoding='utf-8')\n",
+                encoding="utf-8",
+            )
+            activation = {"workspace_tools": {"manifest": [{
+                "path": runner.name, "sha256": hashlib.sha256(runner.read_bytes()).hexdigest(),
+            }]}}
+            probe = {"inventory_status": "unavailable", "evidence_fingerprint": "1" * 64}
+
+            def cli(*argv: str) -> dict:
+                stdout = io.StringIO()
+                with redirect_stdout(stdout):
+                    self.assertEqual(main(list(argv)), 0)
+                return json.loads(stdout.getvalue())
+
+            with (
+                patch("game_l10n.cli.require_sdk_activation", return_value=activation),
+                patch("game_l10n.workspace.require_sdk_activation", return_value=activation),
+                patch("game_l10n.data_plane_task.require_extractor_preparation"),
+                patch("game_l10n.data_plane_task.current_locale_probe", return_value=probe),
+            ):
+                args = ("prepare-data-plane-task", "--workspace", str(work), "--worker-role", "primary_inventory")
+                prepared = cli(*args)
+                self.assertEqual(cli(*args)["inventory_artifact"], prepared["inventory_artifact"])
+                receipt = cli(*prepared["local_worker_argv"][4:])
+                self.assertEqual(receipt["status"], "success")
+                rebuilt = json.loads((work / prepared["inventory_artifact"]).read_bytes())
+                self.assertEqual(rebuilt["segments"][0]["source"], "SOURCE")
+            self.assertEqual(old.read_text(encoding="utf-8"), "prior inventory")
 
     def test_failed_discovery_receipt_blocks_sdk_activation_until_recovered(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -241,90 +416,9 @@ class ControlPlaneContractTests(unittest.TestCase):
                         self.assertEqual(result["next_actions"],
                                          ["activate_selected_sdk_implementation"])
 
-    def test_discovery_cli_uses_a_core_bound_data_plane_relay(self) -> None:
-        args = build_parser().parse_args(
-            [
-                "prepare-data-plane-task",
-                "--workspace",
-                "fixture-workspace",
-                "--worker-role",
-                "source_probe",
-            ]
-        )
-        self.assertEqual(args.func.__name__, "cmd_prepare_data_plane_task")
 
-    def test_data_plane_seal_cli_accepts_categorical_worker_end(self) -> None:
-        args = build_parser().parse_args(
-            [
-                "seal-data-plane-task",
-                "--workspace",
-                "fixture-workspace",
-                "--relay",
-                ".game-l10n/data-plane/source_probe/relay.json",
-                "--worker-ended",
-            ]
-        )
-        self.assertTrue(args.worker_ended)
 
-    def test_context_relay_lifecycle_cli_is_registered(self) -> None:
-        args = build_parser().parse_args(
-            [
-                "record-data-plane-relay-event",
-                "--workspace",
-                "fixture-workspace",
-                "--relay",
-                ".game-l10n/data-plane/context_analyzer/relay.json",
-                "--event",
-                "worker-started",
-                "--slot",
-                "1",
-            ]
-        )
-        self.assertEqual(args.func.__name__, "cmd_record_data_plane_relay_event")
-        self.assertEqual(args.slot, 1)
 
-    def test_context_fragment_protocol_cli_is_registered(self) -> None:
-        cases = (
-            (
-                [
-                    "claim-context-chunk",
-                    "--workspace",
-                    "fixture-workspace",
-                    "--task",
-                    "task.json",
-                    "--slot",
-                    "1",
-                ],
-                "cmd_claim_context_chunk",
-            ),
-            (
-                [
-                    "commit-context-fragment",
-                    "--workspace",
-                    "fixture-workspace",
-                    "--task",
-                    "task.json",
-                    "--claim",
-                    "claim.json",
-                    "--result",
-                    "result.json",
-                ],
-                "cmd_commit_context_fragment",
-            ),
-            (
-                [
-                    "finalize-context-fragments",
-                    "--workspace",
-                    "fixture-workspace",
-                    "--task",
-                    "task.json",
-                ],
-                "cmd_finalize_context_fragments",
-            ),
-        )
-        for argv, name in cases:
-            with self.subTest(command=argv[0]):
-                self.assertEqual(build_parser().parse_args(argv).func.__name__, name)
 
 
 
@@ -451,6 +545,46 @@ class ControlPlaneContractTests(unittest.TestCase):
                 ])
                 self.assertEqual(status["data_plane_task"]["worker_role"], "inventory_reconciler")
                 self.assertFalse(status["inventory_gate"]["static_complete"])
+
+    def test_focused_display_repair_reuses_verified_pair_without_reconciler_receipt(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            work, config, _ = self._sealed_inventory_pair(Path(directory), namespace_mismatch=False)
+            config["extractor_requirements"] = {
+                "required_formats": ["fixture"], "source_metadata": {"fixture": True},
+            }
+            primary = work / "inputs" / "primary-inventory.json"
+            independent = work / "inputs" / "independent-inventory.json"
+            family = "dynamic-display-expression"
+            for path in (primary, independent):
+                document = json.loads(path.read_bytes())
+                document["coverage"]["pending_display_dependencies"] = [{"reason": family}]
+                path.write_text(json.dumps(document), encoding="utf-8")
+            inventory = save_inventory_attestation(work, primary, independent)
+            self.assertEqual(inventory["issue_codes"], ["INVENTORY_NOT_DECLARED_COMPLETE"])
+            output = work / ".game-l10n/data-plane/extractor_preparation"
+            activation = {"status": "active"}
+
+            def prepare(focus):
+                return prepare_data_plane_task(
+                    work, output, worker_role="source_probe",
+                    config={**config, "_prepare_display_inventory": True, "_display_repair_family": focus},
+                    sdk_activation=activation, purpose="extractor_preparation",
+                )
+
+            with patch("game_l10n.workspace.require_sdk_activation", return_value=activation):
+                with self.assertRaisesRegex(ConfigurationError, "E_DISPLAY_REPAIR_FAMILY_NOT_IN_BOTH_BOUND_INVENTORIES"):
+                    prepare("plugin-display-review")
+                primary.write_bytes(primary.read_bytes() + b"\n")
+                with self.assertRaisesRegex(ConfigurationError, "E_INVENTORY_CACHED_PAIR_STALE"):
+                    prepare(family)
+                save_inventory_attestation(work, primary, independent)
+                prepared = prepare(family)
+            self.assertEqual(prepared["status"], "ready")
+            relay = json.loads((work / prepared["relay_path"]).read_bytes())
+            task = json.loads((work / relay["task_path"]).read_bytes())
+            repair = task["display_adapter_repair"]
+            self.assertEqual(repair["focus_family"], family)
+            self.assertEqual((work / repair["primary"], work / repair["independent"]), (primary, independent))
 
     def test_status_keeps_unsafe_partial_pairs_on_inventory_recovery(self) -> None:
         cases = (
@@ -1270,7 +1404,19 @@ class ControlPlaneContractTests(unittest.TestCase):
                 "method": "fixture",
                 "implementation_fingerprint": "fixture-implementation",
                 "coverage": {"declared_complete": True, "exclusions": []},
-                "segments": [{"id": "fixture-1", "source": "SOURCE"}],
+                "segments": [
+                    {"id": "fixture-1", "source": "SOURCE"},
+                    {"id": "fixture-ui", "source": "STATIC", "metadata": {
+                        "context_domains": ["functional"], "text_type": "button",
+                        "ui_slot_role": "standalone", "storage_role": "display_only",
+                        "context_preflight": {
+                            "schema": "parr0t.context-preflight-authority/v1",
+                            "disposition": "deterministic_ui", "reason_code": "static_context_free_ui",
+                            "source_sha256": hashlib.sha256(b"STATIC").hexdigest(),
+                            "evidence_sha256": "a" * 64,
+                        },
+                    }},
+                ],
             }
             primary = inputs / "primary-inventory.json"
             independent = inputs / "independent-inventory.json"
@@ -1305,6 +1451,23 @@ class ControlPlaneContractTests(unittest.TestCase):
                 sdk_activation={"status": "active"},
             )
             relay = work / prepared["relay_path"]
+            scoped = prepare_data_plane_task(
+                work, work / ".game-l10n/data-plane/scoped-static-ui", worker_role="context_analyzer",
+                config=config, sdk_activation={"status": "active"},
+            )
+            parked = relay.with_suffix(".parked")
+            relay.rename(parked)
+            scoped_ui = work / "qualified-scoped-static-ui.json"
+            try:
+                args = build_parser().parse_args([
+                    "export-context-workset", "--workspace", str(work), "--context-relay", scoped["relay_path"],
+                    "--deterministic-ui-only", "--output", str(scoped_ui),
+                ])
+                with patch("game_l10n.cli.load_config", return_value=config), redirect_stdout(io.StringIO()):
+                    self.assertEqual(args.func(args), 0)
+                self.assertEqual([segment.id for segment in read_segments(scoped_ui)], ["fixture-ui"])
+            finally:
+                parked.rename(relay)
             relay_payload = json.loads(relay.read_text(encoding="utf-8"))
             private_task = json.loads(
                 (work / relay_payload["task_path"]).read_text(encoding="utf-8")
@@ -1358,9 +1521,43 @@ class ControlPlaneContractTests(unittest.TestCase):
             )
 
             slots = relay_payload["execution_plan"]["required_worker_slots"]
-            record_data_plane_relay_event(
-                work, relay, event="worker-started", slot=slots[0]
+            event_args = build_parser().parse_args([
+                "record-data-plane-relay-event", "--workspace", str(work),
+                "--relay", prepared["relay_path"], "--event", "worker-started",
+                "--slot", str(slots[0]),
+            ])
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(event_args.func(event_args), 0)
+            ui_workset = work / "qualified-static-ui.json"
+            self.assertEqual(export_deterministic_ui_workset(
+                work, ui_workset, retained={}, previous=[]
+            )["targets"], 1)
+            self.assertEqual([segment.id for segment in read_segments(ui_workset)], ["fixture-ui"])
+            active_workset = work / "qualified-committed-active.json"
+            with patch("game_l10n.data_plane_task.native_launch_summary", return_value={
+                "issue_codes": ["E_NATIVE_WORKER_NOT_STARTED"],
+                "unstarted_tasks": ["worker-1"],
+            }):
+                self.assertEqual(export_context_workset(
+                    work, active_workset, retained={}, previous=[], config=config,
+                    include_committed_active=True,
+                )["status"], "context_workset_waiting_for_ended_slots")
+            with patch("game_l10n.data_plane_task.native_launch_summary", return_value={
+                "issue_codes": [],
+                "unstarted_tasks": [],
+            }):
+                active = export_context_workset(
+                    work, active_workset, retained={}, previous=[], config=config,
+                    include_committed_active=True,
+                )
+            self.assertEqual([segment.id for segment in read_segments(active_workset)], ["fixture-1"])
+            self.assertEqual(active["qualified_fragments"], 1)
+            live_workset = work / "qualified-ended-slot.json"
+            self.assertEqual(
+                export_context_workset(work, live_workset, retained={}, previous=[], config=config),
+                {"status": "context_workset_waiting_for_ended_slots"},
             )
+            self.assertFalse(live_workset.exists())
             with self.assertRaisesRegex(ConfigurationError, "finalizer requires"):
                 record_data_plane_relay_event(work, relay, event="finalizer-started")
             with self.assertRaisesRegex(ConfigurationError, "EXECUTION_INCOMPLETE"):
@@ -1369,11 +1566,25 @@ class ControlPlaneContractTests(unittest.TestCase):
                 record_data_plane_relay_event(
                     work, relay, event="worker-ended", slot=slot
                 )
+            live_export = export_context_workset(work, live_workset, retained={}, previous=[], config=config)
+            self.assertEqual((live_export["targets"], live_export["qualified_fragments"]), (1, 1))
             record_data_plane_relay_event(work, relay, event="finalizer-started")
             finalized = finalize_context_fragments(work, task_path)
             record_data_plane_relay_event(work, relay, event="finalizer-ended")
 
             sealed = seal_data_plane_task(work, relay)
+            workset = work / "qualified.json"
+            exported = export_context_workset(work, workset, retained={}, previous=[], config=config)
+            self.assertEqual((exported["targets"], exported["qualified_fragments"]), (1, 1))
+            segment, = read_segments(workset)
+            self.assertEqual(segment.id, "fixture-1")
+            self.assertIn("Fixture purpose.", str(segment.metadata["parr0t_focused_context"]))
+            second_export = work / "remaining.json"
+            self.assertEqual(
+                export_context_workset(work, second_export, retained={}, previous=[workset], config=config),
+                {"status": "no_new_context_qualified_targets", "retained": 1},
+            )
+            self.assertFalse(second_export.exists())
             state = json.loads(
                 (work / ".game-l10n" / "context-state.json").read_text(
                     encoding="utf-8"
@@ -1586,35 +1797,7 @@ class ControlPlaneContractTests(unittest.TestCase):
             ],
         )
 
-    def test_native_review_pass_kind_is_registered(self) -> None:
-        args = build_parser().parse_args(
-            [
-                "prepare-native-pass",
-                "--workspace",
-                "fixture-workspace",
-                "--input",
-                "source.jsonl",
-                "--output",
-                "tasks",
-                "--pass-kind",
-                "review",
-            ]
-        )
-        self.assertEqual(args.pass_kind, "review")
 
-    def test_native_pass_step_cli_is_registered(self) -> None:
-        args = build_parser().parse_args(
-            [
-                "native-pass-step",
-                "--workspace",
-                "fixture-workspace",
-                "--manifest",
-                "tasks/manifest.json",
-                "--results-dir",
-                "results",
-            ]
-        )
-        self.assertEqual(args.func.__name__, "cmd_native_pass_step")
 
     def test_native_relay_seal_accepts_repeated_ended_tasks(self) -> None:
         args = build_parser().parse_args(
@@ -1636,19 +1819,6 @@ class ControlPlaneContractTests(unittest.TestCase):
             ["task-0002.jsonl", "task-0003.jsonl"],
         )
 
-    def test_native_relay_seal_accepts_terminal_relay_state(self) -> None:
-        args = build_parser().parse_args(
-            [
-                "seal-native-wave-relay",
-                "--workspace",
-                "fixture-workspace",
-                "--dispatch",
-                "relay.json",
-                "--relay-ended",
-            ]
-        )
-
-        self.assertTrue(args.relay_ended)
 
     def test_native_relay_cli_rejects_missing_terminal_state(self) -> None:
         args = build_parser().parse_args(

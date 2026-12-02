@@ -162,6 +162,48 @@ class NativeRuntimeTests(unittest.TestCase):
         sealed = self.invoke_argv(payload["command_argv"]["seal"])
         self.assertIn("E_NATIVE_WORKER_NOT_STARTED", sealed["issue_codes"])
 
+    def test_omp_wave_preflight_emits_exact_task_inputs_only_for_unstarted_workers(self) -> None:
+        step, relay, payload = self.prepare()
+        launch = payload["launch_contract"]
+        first, second = launch["tasks"]
+        argv = payload["command_argv"]["capability-available"]
+        prompt = step["relay"]["prompt"].splitlines()
+        self.assertEqual(prompt[0], "PARR0T_OMP_RELAY=" + relay.relative_to(self.root).as_posix())
+        self.assertIs(native_launch_summary(self.root, relay)["launch_observed"], False)
+        initial = self.invoke_argv(argv)["omp_task_input"]
+        self.assertEqual(json.loads(prompt[2]), initial)
+        self.assertEqual(json.loads(prompt[-1]), payload["command_argv"]["seal"])
+        self.assertEqual(set(initial), {"i", "context", "tasks"})
+        self.assertIsInstance(initial["i"], str)
+        self.assertTrue(initial["i"].strip())
+        self.assertEqual(
+            [(item["task"], item["model"]) for item in initial["tasks"]],
+            [(f"PARR0T_OMP_TASK={slot}", launch["model"]) for slot in (first, second)],
+        )
+        self.invoke_argv([
+            "fixture-worker" if item == "<worker-id>" else item
+            for item in payload["command_argv"]["worker-started"][first]
+        ])
+        remaining = self.invoke_argv(argv)["omp_task_input"]
+        self.assertEqual(remaining, {**initial, "tasks": initial["tasks"][1:]})
+        self.assertEqual(native_launch_summary(self.root, relay)["started_workers"], 1)
+
+    def test_omp_handoff_groups_keep_each_exact_slot_once_and_seal_once(self) -> None:
+        configure_native_runtime(self.root, "omp", {})
+        prepare_native_tasks(
+            self.root, self.source, self.segments, self.tasks, max_records=1, max_workers=2,
+            route_binding={"provider": "native-luna", "attempt": 1},
+        )
+        step = self.step(omp_handoff_width=1)
+        relay = self.root / step["relay"]["dispatch"]
+        payload = json.loads(relay.read_bytes())
+        lines = step["relay"]["prompt"].splitlines()
+        groups = [json.loads(line) for line in lines if line.startswith("{")]
+        self.assertEqual([len(group["tasks"]) for group in groups], [1, 1])
+        initial = self.invoke_argv(payload["command_argv"]["capability-available"])["omp_task_input"]
+        self.assertEqual([item for group in groups for item in group["tasks"]], initial["tasks"])
+        self.assertEqual(json.loads(lines[-1]), payload["command_argv"]["seal"])
+
     def test_wave_worker_receives_the_bound_result_contract_after_unstarted_upgrade(self) -> None:
         from game_l10n.native_runtime import _relay_worker_dispatches
 
@@ -187,6 +229,21 @@ class NativeRuntimeTests(unittest.TestCase):
             dispatch = upgraded["launch_contract"]["worker_dispatches"][binding["task"]]
             self.assertIn(instructions, dispatch["worker_prompt"])
         self.assertIs(native_launch_summary(self.root, relay)["launch_observed"], False)
+
+    def test_compact_worker_view_is_bound_and_rejects_changed_bytes(self) -> None:
+        from game_l10n.native_runtime import _relay_worker_dispatches
+
+        _, relay, payload = self.prepare()
+        binding = payload["task_bindings"][0]
+        view = (self.root / binding["task"]).with_suffix(".worker-view.json")
+        view.write_bytes(b'{"records":[],"values":[null]}')
+        binding["worker_view"] = {"file": view.relative_to(self.root).as_posix(),
+                                  "sha256": hashlib.sha256(view.read_bytes()).hexdigest()}
+        prompts = _relay_worker_dispatches(self.root, relay, payload, payload["launch_contract"])
+        self.assertIn(str(view.resolve()), prompts[binding["task"]]["worker_prompt"])
+        view.write_bytes(b'{"records":[],"values":[]}')
+        with self.assertRaisesRegex(ValueError, "compact worker material changed"):
+            _relay_worker_dispatches(self.root, relay, payload, payload["launch_contract"])
 
     def test_admitted_worker_cannot_be_sealed_until_its_real_terminal_event(self) -> None:
         _, output, relay = self.prepare_probe()
@@ -284,6 +341,41 @@ class NativeRuntimeTests(unittest.TestCase):
         pending = read_segments(collected / "unresolved-input.jsonl")
         groups = partition_native_review_routes(pending, ["native-rewrite"], stage="review-rewrite")
         self.assertEqual([segment.id for segment in groups["native-rewrite"]], ["b", "c"])
+
+
+    def test_review_capacity_repacks_the_bound_view_and_only_blocks_an_oversized_singleton(self) -> None:
+        from tests.test_native_pass import review_segment
+
+        model, cap = "fixture/review", 10_000
+        (self.root / "game-l10n.json").write_text(json.dumps({"execution": {
+            "native_review_worker_view_token_caps": {model: cap},
+        }}), encoding="utf-8")
+        configure_native_runtime(self.root, "omp", {"native-luna": model})
+        route = {"provider": "native-luna", "model": model, "attempt": 1}
+        options = {"pass_kind": "review", "max_records": 6, "min_records": 2,
+                   "max_material_tokens": 100_000, "route_binding": route}
+        segments = [review_segment(f"line-{i}", source=chr(0x65E5 + i) * 4500) for i in range(6)]
+        for segment in segments:
+            segment.metadata["file"] = "f" * 4000
+        self.write_rows(self.source, [asdict(s) for s in segments])
+        prepare_native_tasks(self.root, self.source, segments, self.tasks, **options)
+        dispatch = self.root / self.step()["relay"]["dispatch"]
+        bindings = json.loads(dispatch.read_bytes())["task_bindings"]
+        ids = []
+        for binding in bindings:
+            rows = [json.loads(line) for line in (self.root / binding["task"]).read_bytes().splitlines()]
+            ids.extend(row["target_id"] for row in rows)
+            view = (self.root / binding["worker_view"]["file"]).read_bytes()
+            self.assertLessEqual((len(view) + 2) // 3, cap)
+        self.assertEqual(len(bindings), 3)
+        self.assertEqual(ids, [s.id for s in segments])
+
+        oversized = [review_segment("too-long", source="\u65e5" * 11000)]
+        oversized_source = self.root / "oversized.jsonl"
+        self.write_rows(oversized_source, [asdict(s) for s in oversized])
+        with self.assertRaisesRegex(ValueError, "E_NATIVE_INPUT_CAPACITY_EXCEEDED"):
+            prepare_native_tasks(self.root, oversized_source, oversized, self.root / "oversized", **options)
+        self.assertFalse((self.root / "oversized" / "manifest.json").exists())
 
 
     def test_operational_failure_requires_cancellation_and_preserves_valid_success(self) -> None:
@@ -586,6 +678,28 @@ class NativeRuntimeTests(unittest.TestCase):
         self.assertEqual(self.step()["action"], "dispatch_isolated_wave_relay")
         self.assertEqual((self.tasks / "manifest.json").read_bytes(), before)
 
+    def test_analysis_can_inspect_recorded_launch_failure_without_enabling_execution(self) -> None:
+        from game_l10n.framework_session import change_framework_mode
+        from game_l10n.native_runtime import native_launch_evidence
+        from tests.framework_approval_fixture import issue_approval
+
+        _, relay, _ = self.prepare()
+        record_native_launch(self.root, relay, event="capability-unavailable")
+        receipt = self.root / seal_native_wave_relay(self.root, relay, relay_ended=True)["receipt"]
+        paths = (relay, relay.with_name(relay.stem + "-launch.json"), receipt)
+        original = [path.read_bytes() for path in paths]
+        (self.root / "game-l10n.json").write_text("{}", encoding="utf-8")
+        change_framework_mode(self.root, "analysis", user_requested=True,
+                              approval=issue_approval(self.root, "analysis"))
+        observed = native_launch_evidence(self.root, relay)
+        self.assertEqual((observed["started_workers"], len(observed["unstarted_tasks"])), (0, 2))
+        self.assertEqual(observed["issue_codes"], ["E_NATIVE_DISPATCH_UNAVAILABLE"])
+        with self.assertRaisesRegex(ConfigurationError, "FRAMEWORK_INACTIVE"):
+            record_native_launch(self.root, relay, event="capability-available")
+        with self.assertRaisesRegex(ConfigurationError, "FRAMEWORK_INACTIVE"):
+            self.step(resume_relay=True)
+        self.assertEqual([path.read_bytes() for path in paths], original)
+
     def test_unavailable_relay_preserves_evidence_and_uses_approved_fresh_route(self) -> None:
         _, relay, payload = self.prepare()
         self.assertEqual(payload["launch_contract"]["model"], "openai-codex/gpt-6-luna:high")
@@ -594,6 +708,14 @@ class NativeRuntimeTests(unittest.TestCase):
         self.assertEqual(sealed["issue_codes"], ["E_NATIVE_DISPATCH_UNAVAILABLE"])
         self.assertEqual(sealed["ended_tasks_recorded"], 0)
         self.assertEqual(list(self.results.glob("*.jsonl")), [])
+        from game_l10n.native_operational_wave import prepare_zero_start_translation_successor
+
+        before = [path.read_bytes() for path in (relay, relay.with_name(relay.stem + "-launch.json"),
+                                                self.root / sealed["receipt"])]
+        with self.assertRaisesRegex(ValueError, "E_NATIVE_OPERATIONAL_CAPABILITY_REPAIR_REQUIRED"):
+            prepare_zero_start_translation_successor(self.root, relay, [])
+        self.assertEqual([path.read_bytes() for path in (relay, relay.with_name(relay.stem + "-launch.json"),
+                                                        self.root / sealed["receipt"])], before)
         original = relay.read_bytes()
         blocked = self.step()
         self.assertEqual(blocked["action"], "repair_native_runtime")
@@ -695,6 +817,202 @@ class NativeRuntimeTests(unittest.TestCase):
             self.step(resume_relay=True)
         self.assertEqual((relay.read_bytes(), receipt.read_bytes()), original)
 
+    def test_late_model_denial_does_not_replace_admitted_workers(self) -> None:
+        _, relay, payload = self.prepare()
+        contract = payload["launch_contract"]
+        record_native_launch(self.root, relay, event="capability-available")
+        for n, task in enumerate(contract["tasks"], 1):
+            record_native_launch(self.root, relay, event="worker-started", task=task,
+                                 worker_id=f"fixture-worker-{n}", model=contract["model"])
+        with self.assertRaisesRegex(ValueError, "no remaining slot"):
+            record_native_launch(self.root, relay, event="model-unavailable", failure_code="host_dispatch_denied")
+        for n, target in enumerate(("a", "b"), 1):
+            self.write_rows(self.results / f"task-{n:04d}.jsonl", [self.row(target)], model=contract["model"])
+        seal_native_wave_relay(self.root, relay, relay_ended=True)
+        completed = self.step()
+        self.assertEqual(completed["action"], "aggregate_completed_pass")
+        self.assertEqual(completed["imported_wave"]["success"], 2)
+
+    def test_operational_successor_binds_only_the_denied_wave_without_consuming_a_call(self) -> None:
+        from game_l10n.native_operational_wave import (
+            prepare_unstarted_translation_rebatch, prepare_zero_start_translation_successor,
+        )
+
+        primary, fallback = "openai-codex/gpt-6-luna:high", "openai-codex/gpt-6.1-sol:high"
+        configure_native_runtime(self.root, "omp", {"native-luna": primary, "native-sol": fallback})
+        prepare_native_tasks(
+            self.root, self.source, self.segments, self.tasks, max_records=1, max_workers=1,
+            route_binding={"provider": "native-luna", "model": primary, "attempt": 1},
+        )
+        relay = self.root / self.step()["relay"]["dispatch"]
+        record_native_launch(self.root, relay, event="model-unavailable", failure_code="host_dispatch_denied")
+        receipt = self.root / seal_native_wave_relay(self.root, relay, relay_ended=True)["receipt"]
+        original = (relay.read_bytes(), receipt.read_bytes())
+        routes = [
+            {"provider": "native-luna", "model": primary, "max_retries": 2},
+            {"provider": "native-sol", "model": fallback, "max_retries": 0},
+        ]
+        with patch("game_l10n.native_operational_wave.active_execution_environment_policy", return_value=None):
+            with self.assertRaisesRegex(ValueError, "SUCCESSOR_NOT_AUTHORIZED"):
+                prepare_zero_start_translation_successor(self.root, relay, routes)
+        with patch("game_l10n.native_operational_wave.active_execution_environment_policy",
+                   return_value=APPROVED_EXECUTION_POLICY):
+            result = prepare_zero_start_translation_successor(self.root, relay, routes)
+        self.assertEqual((result["records"], result["semantic_attempts_consumed"]), (1, 0))
+        self.assertEqual(result["successor"], {"provider": "native-sol", "model": fallback, "attempt": 1})
+        self.assertEqual([json.loads(line)["id"] for line in
+                          (self.root / result["input"]).read_text(encoding="utf-8").splitlines()], ["a"])
+        self.assertEqual((relay.read_bytes(), receipt.read_bytes()), original)
+
+        successor_manifest = Path(result["manifest"])
+        successor_results = self.root / result["results_dir"]
+        with patch("game_l10n.native_operational_wave.active_execution_environment_policy",
+                   return_value=APPROVED_EXECUTION_POLICY):
+            with self.assertRaisesRegex(ValueError, "OPERATIONAL_SUCCESSOR_INCOMPLETE"):
+                prepare_unstarted_translation_rebatch(
+                    self.root, self.tasks / "manifest.json", routes, 8000,
+                    after_operational_successor=successor_manifest,
+                )
+
+        def advance_successor():
+            return native_control_step(
+                self.root, successor_manifest, successor_results, require_relay_receipt=True, require_runtime=True,
+            )
+
+        successor_relay = self.root / advance_successor()["relay"]["dispatch"]
+        info = json.loads(successor_relay.read_bytes())
+        binding, = info["task_bindings"]
+        record_native_launch(self.root, successor_relay, event="capability-available")
+        record_native_launch(self.root, successor_relay, event="worker-started", task=binding["task"],
+                             worker_id="fixture-successor", model=fallback)
+        self.write_rows(self.root / binding["result"], [self.row("a", provider="native-sol")], model=fallback)
+        seal_native_wave_relay(self.root, successor_relay, relay_ended=True)
+        self.assertEqual(advance_successor()["imported_wave"]["success"], 1)
+
+        with patch("game_l10n.native_operational_wave.active_execution_environment_policy",
+                   return_value=APPROVED_EXECUTION_POLICY):
+            suffix = prepare_unstarted_translation_rebatch(
+                self.root, self.tasks / "manifest.json", routes, 8000,
+                after_operational_successor=successor_manifest,
+            )
+        self.assertEqual(suffix["operational_wave_completed"], 1)
+        self.assertEqual(suffix["successor"], {"provider": "native-luna", "model": primary, "attempt": 1})
+        self.assertEqual([json.loads(line)["id"] for line in
+                          (self.root / suffix["input"]).read_text(encoding="utf-8").splitlines()], ["b"])
+        self.assertEqual((relay.read_bytes(), receipt.read_bytes()), original)
+
+    def test_approval_rebatch_recovers_only_unapproved_targets_from_a_sealed_zero_start_wave(self):
+        from game_l10n.formats import read_segments, write_results
+        from game_l10n.models import TranslationResult
+        from game_l10n.native_operational_wave import prepare_unstarted_translation_rebatch
+        from game_l10n.native_review import _lock_review_approvals
+
+        model = "openai-codex/gpt-6-luna:high"
+        configure_native_runtime(self.root, "omp", {"native-luna": model})
+        prepare_native_tasks(self.root, self.source, self.segments, self.tasks, max_records=1, max_workers=2,
+                             route_binding={"provider": "native-luna", "model": model, "attempt": 1})
+        relay = self.root / self.step()["relay"]["dispatch"]
+        payload = json.loads(relay.read_bytes())
+        routes = [{"provider": "native-luna", "model": model, "max_retries": 0}]
+        manifest = self.tasks / "manifest.json"
+        approved = self.root / "approved.json"
+        row = TranslationResult("a", "SOURCE A", "TARGET", "reviewed", candidate_generation=1,
+                                candidate_digest=stable_hash("TARGET"), acceptance_authority="reviewer")
+        _lock_review_approvals(self.root, [row])
+        write_results(approved, [row])
+        record_native_launch(self.root, relay, event="capability-unavailable")
+        with self.assertRaisesRegex(ValueError, "E_NATIVE_RELAY_RECEIPT_REQUIRED"):
+            prepare_unstarted_translation_rebatch(self.root, manifest, routes, 8000, retain_approved=approved)
+        receipt = self.root / seal_native_wave_relay(self.root, relay, relay_ended=True)["receipt"]
+        paths = (relay, relay.with_name(relay.stem + "-launch.json"), receipt)
+        originals = [path.read_bytes() for path in paths]
+        digest = hashlib.sha256(relay.read_bytes()).hexdigest()
+        task = payload["launch_contract"]["tasks"][0]
+        key = hashlib.sha256(f"{digest}\0{task}".encode()).hexdigest()
+        admission = self.root / ".game-l10n/native/omp-launch-admissions" / f"{key}.json"
+        admission.parent.mkdir(parents=True, exist_ok=True)
+        admission.write_text(json.dumps({"schema": "parr0t.omp-native-admission.v1",
+                                        "relay_sha256": digest, "task": task, "state": "ended",
+                                        "worker_id": "fixture-ended"}), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "E_NATIVE_REBATCH_WAVE_ALREADY_OBSERVED"):
+            prepare_unstarted_translation_rebatch(self.root, manifest, routes, 8000, retain_approved=approved)
+        admission.unlink()
+        result = prepare_unstarted_translation_rebatch(self.root, manifest, routes, 8000, retain_approved=approved)
+        self.assertEqual((result["imported_prefix"], result["retained_approved"], result["unstarted_targets"]), (0, 1, 1))
+        self.assertEqual(result["successor"], payload["route_binding"])
+        self.assertEqual([item.id for item in read_segments(self.root / result["input"])], ["b"])
+        self.assertEqual([path.read_bytes() for path in paths], originals)
+        with self.assertRaisesRegex(ValueError, "E_NATIVE_TRANSLATION_SUFFIX_REBATCHED"):
+            record_native_launch(self.root, relay, event="capability-available")
+        self.assertEqual(prepare_unstarted_translation_rebatch(
+            self.root, manifest, routes, 8000, retain_approved=approved), result)
+
+    def test_approval_rebatch_preserves_exact_source_and_fences_the_prepared_old_relay(self):
+        from game_l10n.formats import read_segments, write_results
+        from game_l10n.models import TranslationResult
+        from game_l10n.native_operational_wave import prepare_unstarted_translation_rebatch
+        from game_l10n.native_review import _lock_review_approvals
+
+        self.segments.append(Segment("c", "SOURCE C"))
+        self.write_rows(self.source, [asdict(row) for row in self.segments])
+        model = "openai-codex/gpt-6-luna:high"
+        configure_native_runtime(self.root, "omp", {"native-luna": model})
+        route = {"provider": "native-luna", "model": model, "attempt": 1}
+        manifest = self.tasks / "manifest.json"
+        prepare_native_tasks(self.root, self.source, self.segments, self.tasks,
+                             max_records=1, max_workers=1, route_binding=route)
+        first = self.root / self.step()["relay"]["dispatch"]
+        binding, = json.loads(first.read_bytes())["task_bindings"]
+        record_native_launch(self.root, first, event="capability-available")
+        record_native_launch(self.root, first, event="worker-started", task=binding["task"],
+                             worker_id="FixtureRelay.One", model=model)
+        self.write_rows(self.root / binding["result"], [self.row("a")], model=model)
+        first_receipt = self.root / seal_native_wave_relay(self.root, first, relay_ended=True)["receipt"]
+        first_bytes = first_receipt.read_bytes()
+        old = self.root / self.step()["relay"]["dispatch"]
+        approved = self.root / "approved.json"
+        rows = [
+            TranslationResult(key, source, "TARGET", "reviewed", candidate_generation=1,
+                              candidate_digest=stable_hash("TARGET"), acceptance_authority="reviewer")
+            for key, source in (("b", "SOURCE B"), ("c", "STALE SOURCE C"))
+        ]
+        write_results(approved, rows)
+        routes = [{"provider": "native-luna", "model": model, "max_retries": 0}]
+        with self.assertRaisesRegex(ValueError, "E_NATIVE_REVIEW_ACCEPTED_RESULT_INVALID"):
+            prepare_unstarted_translation_rebatch(self.root, manifest, routes, 8000, retain_approved=approved)
+        _lock_review_approvals(self.root, rows)
+        result = prepare_unstarted_translation_rebatch(self.root, manifest, routes, 8000, retain_approved=approved)
+        self.assertEqual((result["retained_approved"], result["unstarted_targets"], result["successor"]), (1, 1, route))
+        self.assertEqual([row.id for row in read_segments(self.root / result["input"])], ["c"])
+        self.assertEqual(first_receipt.read_bytes(), first_bytes)
+        with self.assertRaisesRegex(ValueError, "E_NATIVE_TRANSLATION_SUFFIX_REBATCHED"):
+            record_native_launch(self.root, old, event="capability-available")
+        with self.assertRaisesRegex(ValueError, "E_NATIVE_TRANSLATION_SUFFIX_REBATCHED"):
+            self.step()
+        self.assertEqual(
+            prepare_unstarted_translation_rebatch(self.root, manifest, routes, 8000, retain_approved=approved), result,
+        )
+
+    def test_unreadable_ended_dispatch_is_rebuilt_only_before_any_admission(self) -> None:
+        _, relay, original = self.prepare()
+        damaged = b"{\nnot JSON\n"
+        relay.write_bytes(damaged)
+        with self.assertRaisesRegex(ValueError, "E_NATIVE_RELAY_DISPATCH_UNREADABLE"):
+            self.step()
+        self.assertEqual(relay.read_bytes(), damaged)
+
+        resumed = self.step(resume_relay=True)
+        self.assertEqual(resumed["action"], "dispatch_isolated_wave_relay")
+        self.assertEqual(json.loads(relay.read_bytes()), original)
+        archive = relay.with_name(f"{relay.name}.unreadable-original-{hashlib.sha256(damaged).hexdigest()}")
+        self.assertEqual(archive.read_bytes(), damaged)
+
+        record_native_launch(self.root, relay, event="capability-available")
+        relay.write_bytes(damaged)
+        with self.assertRaisesRegex(ValueError, "E_NATIVE_RELAY_DISPATCH_UNREADABLE"):
+            self.step(resume_relay=True)
+        self.assertEqual(relay.read_bytes(), damaged)
+
     def test_ended_preflight_without_admission_can_redispatch_same_slots(self) -> None:
         _, relay, payload = self.prepare()
         sealed = seal_native_wave_relay(self.root, relay, relay_ended=True)
@@ -709,6 +1027,103 @@ class NativeRuntimeTests(unittest.TestCase):
         archive = receipt.with_name(receipt.name + ".legacy-" + hashlib.sha256(original).hexdigest())
         self.assertEqual(archive.read_bytes(), original)
         self.assertFalse(receipt.exists())
+
+    def test_relay_cli_cannot_seal_before_dispatch_but_preserves_observed_host_failure(self):
+        _, relay, _ = self.prepare()
+        args = build_parser().parse_args([
+            "seal-native-wave-relay", "--workspace", str(self.root),
+            "--dispatch", str(relay), "--relay-ended",
+        ])
+        with patch("game_l10n.cli.load_config", return_value={}), patch("game_l10n.cli.require_sdk_activation"):
+            with self.assertRaisesRegex(ValueError, "E_NATIVE_RELAY_PREFLIGHT_REQUIRED"):
+                args.func(args)
+            self.assertFalse(relay.with_name(relay.stem + "-receipt.json").exists())
+            record_native_launch(self.root, relay, event="capability-unavailable")
+            out = StringIO()
+            with redirect_stdout(out):
+                self.assertEqual(args.func(args), 0)
+        closed = json.loads(out.getvalue())
+        self.assertEqual(closed["issue_codes"], ["E_NATIVE_DISPATCH_UNAVAILABLE"])
+        self.assertEqual(closed["counts"]["ready_tasks"], 0)
+
+    def test_closed_omp_owner_recovers_only_the_unstarted_slot_and_blocks_late_old_start(self):
+        _, relay, payload = self.prepare()
+        first, second = payload["launch_contract"]["tasks"]
+        model = payload["launch_contract"]["model"]
+        record_native_launch(self.root, relay, event="capability-available")
+        record_native_launch(self.root, relay, event="worker-started", task=first, worker_id="OldRelay.One", model=model)
+        digest = hashlib.sha256(relay.read_bytes()).hexdigest()
+
+        def admit(task, state, owner="OldRelay", worker=None):
+            key = hashlib.sha256(f"{digest}\0{task}".encode()).hexdigest()
+            path = self.root / ".game-l10n/native/omp-launch-admissions" / f"{key}.json"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps({"schema": "parr0t.omp-native-admission.v1", "relay_sha256": digest,
+                                       "task": task, "state": state, "parent_id": owner, "worker_id": worker}))
+            return path
+
+        active = admit(first, "started", worker="OldRelay.One")
+        orphan = admit(second, "reserved")
+        original = orphan.read_bytes()
+        with self.assertRaisesRegex(ValueError, "E_NATIVE_WORKER_ACTIVE"):
+            self.step(resume_relay=True, closed_omp_relay_owner="OldRelay")
+        self.assertEqual(orphan.read_bytes(), original)
+        active = admit(first, "ended", worker="OldRelay.One")
+        first_result = self.results / Path(first).name
+        self.write_rows(first_result, [self.row("a")])
+        with self.assertRaisesRegex(ValueError, "E_NATIVE_WORKER_ACTIVE"):
+            self.step(resume_relay=True, closed_omp_relay_owner="OtherRelay")
+        prior_end, prior_result = active.read_bytes(), first_result.read_bytes()
+        recovered = self.step(resume_relay=True, closed_omp_relay_owner="OldRelay")
+        self.assertEqual(recovered["relay"]["tasks"], 1)
+        self.assertEqual((active.read_bytes(), first_result.read_bytes()), (prior_end, prior_result))
+        self.assertEqual(json.loads(orphan.with_suffix(".closed.json").read_bytes())["reservations"]["OldRelay"],
+                         json.loads(original))
+        admit(second, "reserved", owner="FreshRelay")
+        with self.assertRaisesRegex(ValueError, "E_NATIVE_CLOSED_OMP_RESERVATION_INVALID"):
+            record_native_launch(self.root, relay, event="worker-started", task=second,
+                                 worker_id="OldRelay.Two", model=model)
+        record_native_launch(self.root, relay, event="worker-started", task=second,
+                             worker_id="FreshRelay.Two", model=model)
+        admit(second, "ended", owner="FreshRelay", worker="FreshRelay.Two")
+        self.write_rows(self.results / Path(second).name, [self.row("b")])
+        seal_native_wave_relay(self.root, relay, relay_ended=True)
+        self.assertEqual(self.step()["imported_wave"]["success"], 2)
+
+    def test_host_relay_end_recovers_orphan_reservation_but_does_not_end_a_started_worker(self):
+        _, relay, payload = self.prepare()
+        a, b = payload["launch_contract"]["tasks"]
+        model = payload["launch_contract"]["model"]
+        digest = hashlib.sha256(relay.read_bytes()).hexdigest()
+        record_native_launch(self.root, relay, event="capability-available")
+        record_native_launch(self.root, relay, event="worker-started", task=a, worker_id="Relay.One", model=model)
+
+        def admission(task, state, worker=None):
+            key = hashlib.sha256(f"{digest}\0{task}".encode()).hexdigest()
+            path = self.root / ".game-l10n/native/omp-launch-admissions" / f"{key}.json"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps({"schema": "parr0t.omp-native-admission.v1", "relay_sha256": digest,
+                                       "task": task, "state": state, "parent_id": "Relay", "worker_id": worker}))
+            return path
+
+        reservation = admission(b, "reserved")
+        original = reservation.read_bytes()
+        key = hashlib.sha256(f"{digest}\0Relay".encode()).hexdigest()
+        proof = self.root / ".game-l10n/native/omp-relay-ends" / f"{key}.json"
+        proof.parent.mkdir(parents=True)
+        proof.write_text(json.dumps({"schema": "parr0t.omp-native-relay-end.v1", "relay_sha256": digest, "owner": "Relay"}))
+        admission(a, "started", "Relay.One")
+        with self.assertRaisesRegex(ValueError, "E_NATIVE_WORKER_ACTIVE"):
+            seal_native_wave_relay(self.root, relay, relay_ended=True)
+        self.assertEqual(reservation.read_bytes(), original)
+        with self.assertRaisesRegex(ValueError, "relay has ended"):
+            record_native_launch(self.root, relay, event="worker-started", task=b, worker_id="Relay.Two", model=model)
+        admission(a, "ended", "Relay.One")
+        self.write_rows(self.results / Path(a).name, [self.row("a")])
+        receipt = seal_native_wave_relay(self.root, relay, relay_ended=True)
+        self.assertEqual(receipt["issue_codes"], ["E_NATIVE_WORKER_NOT_STARTED"])
+        self.assertEqual((receipt["counts"]["ready_tasks"], receipt["counts"]["pending_tasks"]), (1, 1))
+        self.assertEqual(self.step(resume_relay=True)["relay"]["tasks"], 1)
 
     def test_zero_start_wave_denial_requires_changed_host_policy_to_resume(self) -> None:
         original_policy, repaired_policy = "1" * 64, "2" * 64
@@ -736,6 +1151,12 @@ class NativeRuntimeTests(unittest.TestCase):
         self.assertEqual(launch["unstarted_tasks"], payload["launch_contract"]["tasks"])
 
     def test_host_denial_preserves_ended_started_peer_without_importing_unstarted_output(self) -> None:
+        self._assert_failure_preserves_ended_peer("host_dispatch_denied")
+
+    def test_host_model_unavailability_preserves_ended_started_peer(self) -> None:
+        self._assert_failure_preserves_ended_peer("host_model_unavailable")
+
+    def _assert_failure_preserves_ended_peer(self, failure_code: str) -> None:
         _, relay, payload = self.prepare()
         first, second = payload["task_bindings"]
         model = payload["launch_contract"]["model"]
@@ -752,7 +1173,7 @@ class NativeRuntimeTests(unittest.TestCase):
         }), encoding="utf-8")
         self.write_rows(self.root / first["result"], [self.row("a")])
         self.write_rows(self.root / second["result"], [self.row("b")])
-        record_native_launch(self.root, relay, event="model-unavailable", failure_code="host_dispatch_denied")
+        record_native_launch(self.root, relay, event="model-unavailable", failure_code=failure_code)
         seal_native_wave_relay(self.root, relay, relay_ended=True)
 
         step = self.step()
@@ -951,6 +1372,7 @@ class NativeRuntimeTests(unittest.TestCase):
         self.assertEqual(self.step()["action"], "wait_for_active_wave")
         pending = record_native_launch(self.root, relay, event="capability-available")
         self.assertEqual(pending["unstarted_tasks"], [second["task"]])
+        self.assertEqual(json.loads(resumed["relay"]["prompt"].splitlines()[2]), pending["omp_task_input"])
         with self.assertRaisesRegex(ValueError, "worker already started"):
             record_native_launch(self.root, relay, event="worker-started", task=first["task"],
                                  worker_id="duplicate-worker", model=model)
@@ -975,6 +1397,76 @@ class NativeRuntimeTests(unittest.TestCase):
         self.assertEqual(len(list(self.results.glob("*.model-rejected-*"))), 1)
         seal_native_wave_relay(self.root, relay, relay_ended=True)
         self.assertEqual(self.step()["action"], "repair_native_runtime")
+
+    def test_late_model_observation_preserves_terminal_mismatch_but_conflicting_duplicate_does_not_poison(self) -> None:
+        _, relay, payload = self.prepare()
+        model = payload["launch_contract"]["model"]
+        binding = payload["task_bindings"][0]
+        task, result = binding["task"], self.root / binding["result"]
+        record_native_launch(self.root, relay, event="capability-available")
+        record_native_launch(self.root, relay, event="worker-started", task=task, worker_id="worker-a", model=model)
+        self.write_rows(result, [self.row("a")])
+        with self.assertRaisesRegex(ValueError, "worker already started"):
+            record_native_launch(self.root, relay, event="worker-started", task=task,
+                                 worker_id="worker-a", model="fixture/wrong-request")
+        self.assertTrue(result.is_file())
+
+        observed = record_native_launch(self.root, relay, event="worker-started", task=task,
+                                        worker_id="worker-a", model=model, observed_model="fixture/actual-model")
+        self.assertEqual(observed["issue_codes"], ["E_NATIVE_WORKER_MODEL_MISMATCH"])
+        self.assertFalse(result.exists())
+        receipt = self.root / seal_native_wave_relay(self.root, relay, relay_ended=True)["receipt"]
+        sealed = receipt.read_bytes()
+        step = self.step(resume_relay=True)
+        self.assertEqual(step["action"], "repair_native_runtime")
+        self.assertEqual(step["issue_codes"], ["E_NATIVE_WORKER_MODEL_MISMATCH"])
+        self.assertEqual(receipt.read_bytes(), sealed)
+
+    def test_denied_confirmation_allows_bound_author_to_check_without_an_earlier_advisory(self) -> None:
+        from game_l10n.models import AttemptRecord
+        from game_l10n.native_review import (
+            _bound_result, _issue_review_queue, _pending_segment, _prepare_same_model_confirmation,
+            _review_queue_parents,
+        )
+        from tests.test_native_pass import review_segment
+
+        primary, fallback = "native-strong-review", "native-review-fallback"
+        judge, author = "fixture/independent", "fixture/author"
+        config = {"routing": {"review_triagers": ["native-triage"], "reviewers": [primary, fallback],
+                             "rewriters": ["native-rewrite"], "review_model_call_limits": {author: 3}}}
+        (self.root / "game-l10n.json").write_text(json.dumps(config), encoding="utf-8")
+        configure_native_runtime(self.root, "omp", {primary: judge, fallback: author, "native-rewrite": author})
+        candidate = review_segment("correction")
+        candidate.metadata["_parr0t_candidate"]["content_provenance"] = {"model": author}
+        result = _bound_result(candidate)
+        result.attempts = [
+            AttemptRecord("review", primary, "rewrite", model=judge, candidate_generation=1),
+            AttemptRecord("review-rewrite", "native-rewrite", "success", model=author, candidate_generation=1),
+        ]
+        parents = {}
+        for stage in ("escalation", "rewrite", "confirmation"):
+            rows = [_pending_segment(candidate, result)]
+            _issue_review_queue(self.root, rows, stage, stable_hash(stage), parents)
+            parents = _review_queue_parents(rows)
+        source = self.root / "confirmation-input.jsonl"
+        self.write_rows(source, [asdict(row) for row in rows])
+        prepare_native_tasks(self.root, source, rows, self.tasks, pass_kind="review", review_tier="strong",
+                             route_binding={"provider": primary, "model": judge, "attempt": 1})
+        dispatch = self.root / self.step()["relay"]["dispatch"]
+        with self.assertRaisesRegex(ValueError, "DENIAL_UNVERIFIED"):
+            _prepare_same_model_confirmation(self.root, source, config, expected_records=1, denied_dispatch=dispatch)
+        record_native_launch(self.root, dispatch, event="model-unavailable", failure_code="host_dispatch_denied")
+        seal_native_wave_relay(self.root, dispatch, relay_ended=True)
+        prepared = _prepare_same_model_confirmation(
+            self.root, source, config, expected_records=1, denied_dispatch=dispatch,
+        )
+        from game_l10n.formats import read_segments
+        [selected] = read_segments(self.root / prepared["input"])
+        state = _bound_result(selected)
+        self.assertEqual((selected.id, prepared["model"]), (candidate.id, author))
+        self.assertEqual(state.attempts, result.attempts)
+        self.assertEqual(state.metadata["same_model_fallback"]["prior_calls"], 1)
+        self.assertEqual(self.step()["issue_codes"], ["E_NATIVE_WORKER_MODEL_UNAVAILABLE"])
 
     def test_direct_wave_import_cannot_bypass_launch_evidence(self) -> None:
         _, relay, payload = self.prepare()
@@ -1519,7 +2011,6 @@ class NativeRuntimeTests(unittest.TestCase):
         record_native_launch(self.root, relay, event="capability-available")
         record_native_launch(self.root, relay, event="worker-started", task="worker-0",
                              worker_id="existing-probe", model=model)
-        record_native_launch(self.root, relay, event="model-unavailable", failure_code="host_model_unavailable")
         seal_data_plane_task(self.root, relay, worker_ended=True)
         configure_native_runtime(self.root, "omp", {"native-sol": "fixture/approved-new-model"})
         original = relay.read_bytes()

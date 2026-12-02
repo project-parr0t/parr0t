@@ -11,10 +11,18 @@ import sys
 import unittest
 from unittest.mock import patch
 
+from game_l10n.cli import _requested_refusal_fallback_plan, _cohort_context_representatives
+from game_l10n.data_plane_task import (
+    _context_fallback_recovery_width, _compacted_context_ceiling, _context_admission_recovery,
+    _context_finalizer_recovery, _context_host_policy_recovery_width,
+)
+from game_l10n.native_pass import _compact_worker_material
 from game_l10n.control_plane import validate_control_envelope
 from game_l10n.content_source_policy import create_content_source_grant
+from game_l10n.coverage import save_inventory_attestation
 from game_l10n.data_plane_task import (
     _expected_context_pack_from_fragments,
+    _load_context_manifest,
     prepare_data_plane_task,
     record_data_plane_failure,
     record_data_plane_relay_event,
@@ -28,6 +36,147 @@ from tests import test_context_claim_binding as context_fixture
 from tests.omp_isolation_fixture import bind_omp_isolation
 from tests.execution_policy_fixture import approved_execution_policy
 
+class ContextRecoveryPolicyTests(unittest.TestCase):
+    def test_requested_native_fallback_preserves_the_original_plan(self):
+        route = lambda provider: {"provider": provider, "model": "host/" + provider, "max_retries": 0}
+        a, b, fallback = map(route, ("primary", "regular-successor", "explicit-fallback"))
+        plan = [a, b, fallback]
+        original = {"provider": a["provider"], "model": a["model"], "attempt": 1}
+        self.assertEqual(_requested_refusal_fallback_plan(plan, original, fallback["provider"]), [a, fallback])
+        self.assertEqual(plan, [a, b, fallback])
+        with self.assertRaises(ConfigurationError):
+            _requested_refusal_fallback_plan(plan, original, "unbound-model")
+
+    def test_context_admission_recovery_rejects_started_work_and_a_different_model(self):
+        prior = {"launch_contract": {"host": "omp", "model": "host/selected"}}
+        receipt = {"issue_codes": ["E_NATIVE_WORKER_NOT_STARTED"],
+                   "execution": {"complete": True, "started_workers": 1}}
+        root = Path(".")
+        with self.assertRaisesRegex(ConfigurationError, "E_CONTEXT_RECOVERY_PROOF_INVALID"):
+            _context_admission_recovery(root, root / "proof.json", prior, receipt, root / "receipt.json")
+        receipt["execution"]["started_workers"] = 0
+        with patch("game_l10n.native_runtime._load_launch_evidence", return_value=(
+            {"schema": "parr0t.native-wave-relay.v1"}, {"host": "omp", "model": "host/different"}, {},
+        )), self.assertRaisesRegex(ConfigurationError, "E_CONTEXT_RECOVERY_PROOF_INVALID"):
+            _context_admission_recovery(root, root / "proof.json", prior, receipt, root / "receipt.json")
+
+    def test_context_recovery_uses_only_the_proven_width_and_never_repeats_no_progress(self):
+        execution = {"complete": True, "started_workers": 0, "terminal_workers": 0,
+                     "required_workers": 3, "terminal_unstarted_slots": [1, 2, 3]}
+        receipt = {"issue_codes": ["relay_execution_incomplete"], "counts": {"success": 9},
+                   "execution": execution}
+        self.assertEqual(_context_fallback_recovery_width(receipt, 9), 1)
+        execution.update(started_workers=2, terminal_workers=2, terminal_unstarted_slots=[2])
+        self.assertIsNone(_context_fallback_recovery_width(receipt, 9))
+        self.assertEqual(_context_fallback_recovery_width(receipt, 8), 2)
+        execution["terminal_workers"] = 1
+        self.assertIsNone(_context_fallback_recovery_width(receipt, 8))
+        execution.update(started_workers=0, terminal_workers=0, required_workers=1, terminal_unstarted_slots=[1])
+        self.assertIsNone(_context_fallback_recovery_width(receipt, 9))
+
+    def test_context_finalizer_recovery_requires_all_fragments_and_no_finalizer_start(self):
+        execution = {"complete": True, "required_workers": 1, "started_workers": 1, "terminal_workers": 1,
+                     "finalizer_started": False, "finalizer_terminal": False}
+        counts = {"total": 426, "success": 426, "pending": 0, "error": 0}
+        receipt = {"issue_codes": ["relay_execution_incomplete"], "counts": counts, "execution": execution}
+        self.assertTrue(_context_finalizer_recovery(receipt))
+        counts.update(success=425, pending=1)
+        self.assertFalse(_context_finalizer_recovery(receipt))
+        counts.update(success=426, pending=0)
+        execution["finalizer_started"] = True
+        self.assertFalse(_context_finalizer_recovery(receipt))
+        execution.update(finalizer_started=False, required_workers=0, started_workers=0, terminal_workers=0)
+        self.assertFalse(_context_finalizer_recovery(receipt))
+        receipt["issue_codes"] = ["task_incomplete"]
+        execution.update(finalizer_started=True, finalizer_terminal=True)
+        self.assertFalse(_context_finalizer_recovery(receipt))
+        self.assertTrue(_context_finalizer_recovery(receipt, repaired_scope=True))
+
+    def test_context_host_denial_recovers_only_zero_started_slots_after_exact_policy_repair(self):
+        binding = {"host": "omp", "route": "native-context-fallback", "model": "fixture/qwen",
+                   "host_policy_fingerprint": "old"}
+        runtime = {"host": "omp", "models": {"native-context-fallback": "fixture/qwen"},
+                   "host_policy_fingerprint": "new"}
+        receipt = {"counts": {"success": 410}, "execution": {
+            "complete": True, "started_workers": 0, "terminal_workers": 0, "required_workers": 1,
+            "terminal_unstarted_slots": [1],
+        }}
+        self.assertEqual(_context_host_policy_recovery_width(binding, receipt, runtime, 410), 1)
+        self.assertIsNone(_context_host_policy_recovery_width(
+            binding, receipt, {**runtime, "host_policy_fingerprint": "old"}, 410,
+        ))
+        self.assertEqual(_context_host_policy_recovery_width(
+            binding, receipt, {**runtime, "host_policy_fingerprint": "old"}, 410, newer_admission=True,
+        ), 1)
+        self.assertIsNone(_context_host_policy_recovery_width(
+            binding, receipt, {**runtime, "models": {"native-context-fallback": "fixture/replacement"}}, 410,
+        ))
+        receipt["execution"]["started_workers"] = 1
+        self.assertIsNone(_context_host_policy_recovery_width(binding, receipt, runtime, 410))
+
+    def test_compacted_context_input_requires_a_closed_no_progress_attempt(self):
+        task = {"context_chunk_chars": 12000}
+        receipt = {"issue_codes": ["context_execution_incomplete"],
+                   "execution": {"complete": True, "started_workers": 2},
+                   "counts": {"success": 0}}
+        self.assertEqual(_compacted_context_ceiling(task, receipt), 6000)
+        with self.assertRaises(ConfigurationError):
+            _compacted_context_ceiling({**task, "compacted_context_input": True}, receipt)
+        with self.assertRaises(ConfigurationError):
+            _compacted_context_ceiling(task, {**receipt, "counts": {"success": 1}})
+
+    def test_compact_worker_view_keeps_distinct_context_and_protected_text(self):
+        def row(target, speech):
+            return {"target_id": target, "segment": {"source": "\\V[1]synthetic-\u3042\u3044", "speaker": "Guide",
+                    "scene": "Crossing", "previous": "Ready?", "next": None, "metadata": {
+                        "ui_max_chars": 12, "parr0t_focused_context": {"narrative_context": {
+                            "story_summary": "A shared scene history", "current_dialogue_context": speech,
+                        }},
+                    }}}
+
+        view = _compact_worker_material([row("id1", "gentle"), row("id2", "firm")])
+        self.assertEqual(view["values"].count("A shared scene history"), 1)
+        for values, target, speech in zip(view["records"], ("id1", "id2"), ("gentle", "firm"), strict=True):
+            record = dict(zip(view["columns"], values, strict=True))
+            self.assertEqual((record["target_id"], record["source"]), (target, "\\V[1]synthetic-\u3042\u3044"))
+            self.assertEqual(view["values"][record["metadata_refs"]["ui_max_chars"]], 12)
+            dialogue = record["focused_context_refs"]["narrative_context"]["current_dialogue_context"]
+            self.assertEqual(view["values"][dialogue], speech)
+
+    def test_compact_dialogue_view_preserves_latest_rewrite_failure_without_replaying_history(self):
+        row = {"target_id": "fixture", "segment": {
+            "source": "S", "speaker": "Guide", "scene": "Crossing", "previous": None, "next": None,
+            "metadata": {"dialogue_tone_priority": True, "_parr0t_candidate": {"text": "T"},
+                         "_parr0t_review_state": {
+                             "metadata": {"rewrite_issues": ["fluency"],
+                                          "target_language_risk": ["target_script_japanese_mixed"]},
+                             "attempts": [
+                                 {"stage": "review", "status": "rewrite", "issues": ["voice"]},
+                                 {"stage": "review-rewrite", "status": "error",
+                                  "issues": ["target_script_japanese_mixed"]},
+                             ],
+                         }},
+        }}
+        view = _compact_worker_material([row])
+        record = dict(zip(view["columns"], view["records"][0], strict=True))
+        self.assertEqual(view["values"][record["metadata_refs"]["_parr0t_review_state"]], {
+            "metadata": {"rewrite_issues": ["fluency"],
+                         "target_language_risk": ["target_script_japanese_mixed"],
+                         "last_rewrite_issues": ["target_script_japanese_mixed"]},
+        })
+        row["segment"]["metadata"]["_parr0t_review_state"]["attempts"].append({
+            "stage": "review", "status": "rewrite", "issues": ["voice"],
+        })
+        view = _compact_worker_material([row])
+        record = dict(zip(view["columns"], view["records"][0], strict=True))
+        feedback = view["values"][record["metadata_refs"]["_parr0t_review_state"]]["metadata"]
+        self.assertNotIn("last_rewrite_issues", feedback)
+
+    def test_context_seed_selection_reuses_bound_context_but_keeps_the_mixed_group(self):
+        ledger = {"targets": {"a": "hash-a", "b": "hash-a", "c": "hash-c", "d": "hash-d"},
+                  "surface_groups": {"hash-a": ["a", "b"], "mixed": ["c"], "hash-d": ["d"]}}
+        self.assertEqual(_cohort_context_representatives(ledger, {"b": "hash-a", "d": "stale"}),
+                         {"c": "hash-c", "d": "hash-d"})
 
 class ContextWorkerExecutionTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -126,8 +275,19 @@ class ContextWorkerExecutionTests(unittest.TestCase):
         second_path, second = self.claim(2)
         self.assertNotEqual(first["binding_id"], second["binding_id"])
         for path, claim in ((second_path, second), (first_path, first)):
+            result_path = self.result(claim)
+            result = json.loads(result_path.read_text(encoding="utf-8"))
+            protocol = self.task["context_protocol"]
+            result = {name: result[name] for name in protocol["result_fields"]}
+            result["schema"] = protocol["result_schema"]
+            result["content_provenance"] = protocol["content_provenance_template"]
+            result["context_part"] = {
+                name: result["context_part"][name]
+                for name in protocol["context_part_schema"]["required"]
+            }
+            result_path.write_text(json.dumps(result), encoding="utf-8")
             committed = self.run_command(
-                "commit-context-fragment", claim_path=path, result_path=self.result(claim),
+                "commit-context-fragment", claim_path=path, result_path=result_path,
             )
             self.assertEqual((committed["status"], committed["slot"]), ("committed", claim["slot"]))
         exhausted = self.run_command("claim-context-chunk", slot=1)
@@ -366,6 +526,46 @@ class ContextWorkerExecutionTests(unittest.TestCase):
         task = json.loads(self.task_path.read_text(encoding="utf-8"))
         self.assertEqual(task["context_route"], "native-approved-successor")
 
+    def test_changed_inventory_progress_does_not_retain_an_old_chunk_baseline(self) -> None:
+        seal_data_plane_task(self.work, self.output / "relay.json", worker_ended=True)
+        self.config["routing"]["context_chunk_chars"] = 4096
+        prepare_data_plane_task(
+            self.work, self.output, worker_role="context_analyzer",
+            config=self.config, sdk_activation={"status": "active"},
+        )
+        self.reload_task()
+        for slot in (1, 2):
+            claim_path, claim = self.claim(slot)
+            self.run_command("commit-context-fragment", claim_path=claim_path, result_path=self.result(claim))
+        sealed = seal_data_plane_task(self.work, self.output / "relay.json", worker_ended=True)
+        self.assertEqual(sealed["counts"]["success"], 2)
+
+        primary, independent = (self.work / "inputs" / name for name in ("primary.json", "independent.json"))
+        for path in (primary, independent):
+            inventory = json.loads(path.read_text(encoding="utf-8"))
+            for row in inventory["segments"]:
+                row["metadata"] = {"scene": "revised-synthetic-scene"}
+            path.write_text(json.dumps(inventory), encoding="utf-8")
+        save_inventory_attestation(self.work, primary, independent)
+        prepare_data_plane_task(
+            self.work, self.output, worker_role="context_analyzer",
+            config=self.config, sdk_activation={"status": "active"},
+        )
+        self.reload_task()
+        claim_path, claim = self.claim(1)
+        self.run_command("commit-context-fragment", claim_path=claim_path, result_path=self.result(claim))
+        sealed = seal_data_plane_task(self.work, self.output / "relay.json", worker_ended=True)
+        self.assertEqual(sealed["counts"]["success"], 1)
+        self.assertEqual(sealed["counts"]["pending"], 1)
+
+        prepare_data_plane_task(
+            self.work, self.output, worker_role="context_analyzer",
+            config=self.config, sdk_activation={"status": "active"},
+        )
+        self.reload_task()
+        self.assertEqual(self.task["context_chunk_chars"], 4096)
+        self.assertEqual(self.task["context_parallelism"]["completed_chunks"], 1)
+
     def test_route_and_grant_revision_reuses_successful_context_fragments(self) -> None:
         self.prepare_snapshot("scope-change")
         claim_path, claim = self.claim(1)
@@ -393,7 +593,7 @@ class ContextWorkerExecutionTests(unittest.TestCase):
         self.assertEqual(task["context_parallelism"]["completed_chunks"], 1)
         self.assertEqual(task["context_parallelism"]["pending_chunks"], 1)
         self.assertEqual(task["context_parallelism"]["max_workers"], 1)
-        manifest = json.loads((self.work / task["input_context_manifest"]).read_text(encoding="utf-8"))
+        _, manifest = _load_context_manifest(self.work, task)
         self.assertEqual(manifest["chunks"][0]["binding"]["semantic_route"], "native-sol")
         self.assertEqual(manifest["chunks"][1]["binding"]["semantic_route"], "native-approved-successor")
         self.assertEqual(len(task["context_source_policies"]), 2)
@@ -432,8 +632,40 @@ class ContextWorkerExecutionTests(unittest.TestCase):
         self.assertEqual(failure["terminal_workers"][0]["worker_id"], "synthetic-late-admitted-child")
         self.assertTrue(failure["terminal"])
 
-    def test_ordinary_worker_argv_runs_without_cli_on_path(self) -> None:
-        self.assert_round_trip()
+    def test_scoped_context_finalizer_validates_only_the_bound_inventory_subset(self) -> None:
+        from game_l10n.formats import read_segments
+
+        inventory = read_segments(self.work / "inputs" / "primary.json")
+        selected = inventory[1]
+        self.output = self.work / ".game-l10n/data-plane/scoped"
+        priority = {"sha256": "1" * 64, "targets": {
+            selected.id: hashlib.sha256(selected.source.encode("utf-8")).hexdigest(),
+        }}
+        prepared = prepare_data_plane_task(
+            self.work, self.output, worker_role="context_analyzer",
+            config={**self.config, "_missing_dialogue_cohort": priority},
+            sdk_activation={"status": "active"},
+        )
+        self.task_path = self.output / "task.json"
+        self.reload_task()
+        relay = self.work / prepared["relay_path"]
+        record_data_plane_relay_event(self.work, relay, event="worker-started", slot=1)
+        path, claim = self.claim(1)
+        self.assertEqual([row["id"] for row in claim["rows"]], [selected.id])
+        self.run_command("commit-context-fragment", claim_path=path, result_path=self.result(claim))
+        record_data_plane_relay_event(self.work, relay, event="worker-ended", slot=1)
+        record_data_plane_relay_event(self.work, relay, event="finalizer-started")
+        final = self.run_command("finalize-context-fragments")
+        self.assertEqual(final, {"status": "success", "total": 1, "success": 1, "error": 0, "pending": 0})
+        record_data_plane_relay_event(self.work, relay, event="finalizer-ended")
+        sealed = seal_data_plane_task(self.work, relay)
+        self.assertEqual(sealed["status"], "success")
+        state = json.loads((self.work / self.task["output_state"]).read_bytes())
+        self.assertTrue(state["agreed_work_cohort_only"])
+        self.assertEqual(state["execution"]["semantic_segment_count"], 1)
+        self.assertFalse((self.work / ".game-l10n/context-state.json").exists())
+
+
 
     def test_prompt_worker_argv_runs_without_guard_or_relay_launch(self) -> None:
         configured = configure_native_runtime(

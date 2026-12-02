@@ -13,25 +13,6 @@ from game_l10n.store import ResultStore, stable_hash
 
 
 class ResultStoreTests(unittest.TestCase):
-    def test_corrupt_staged_candidate_is_ignored(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "results.sqlite3"
-            store = ResultStore(path)
-            candidate = "TARGET"
-            result = TranslationResult(
-                segment_id="one",
-                source="SOURCE",
-                candidate_digest=stable_hash(candidate),
-            )
-            store.put_staged_candidate("batch", 0, result, candidate)
-            with closing(sqlite3.connect(path)) as database:
-                database.execute(
-                    "UPDATE staged_candidates SET result_payload = ? WHERE batch_key = ?",
-                    ("{broken", "batch"),
-                )
-                database.commit()
-
-            self.assertEqual(store.get_staged_candidates("batch"), {})
 
 
     def test_malformed_final_cache_row_is_a_miss_without_losing_healthy_rows(self) -> None:
@@ -87,7 +68,7 @@ class ResultStoreTests(unittest.TestCase):
             store.put_staged_candidate("batch", 0, result, "TARGET")
             store.put_staged_candidate("batch", 1, result, "TARGET")
             payload = asdict(result)
-            for value in ("null", "[]", json.dumps({**payload, "attempts": None})):
+            for value in ("{broken", "null", "[]", json.dumps({**payload, "attempts": None})):
                 with self.subTest(payload=value):
                     with closing(sqlite3.connect(path)) as database:
                         database.execute("UPDATE staged_candidates SET result_payload=? WHERE segment_index=0", (value,))

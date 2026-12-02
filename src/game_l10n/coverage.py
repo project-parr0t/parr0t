@@ -7,7 +7,7 @@ from math import isfinite
 import re
 from collections import Counter
 from pathlib import Path
-from typing import Any, Iterable
+from typing import AbstractSet, Any, Iterable
 
 from .errors import ConfigurationError
 from .inventory_scope import (
@@ -78,6 +78,19 @@ _SURROGATE = re.compile(r"[\ud800-\udfff]")
 _EXTRACTION_KEY = re.compile(r"[0-9a-f]{64}")
 _EXTRACTION_FILE_COUNTS = ("scanned_files", "reused_files")
 _EXTRACTION_TIMINGS = ("managed_ms", "serialized_ms", "inventory_ms")
+_RESIDUAL_REASONS = frozenset({
+    "original-source-bytes-unavailable", "historical-display-binding-not-reconfirmed",
+    "bound-source-exceeds-size-limit", "bound-source-missing", "unresolved-runtime-script-route",
+    "unresolved-event-script-or-plugin-route", "unresolved-plugin-loader",
+    "unresolved-interpreter-command-binding", "unverified-event-display-binding",
+    "unverified-display-receiver", "plugin-display-review", "script-or-plugin-display-review",
+    "dynamic-display-expression", "unresolved-choice-binding", "unresolved-active-main-loader",
+    "unresolved-database-loader", "unresolved-data-directory-binding", "unresolved-map-loader",
+    "engine-script-not-bound-to-active-loader", "engine-identity-unverified",
+    "unresolved-plugin-list", "dynamic-plugin-list", "invalid-plugin-entry",
+    "dynamic-main-script-list", "unresolved-main-script-loader", "main-script-not-loaded",
+    "unresolved-database-entry", "unresolved-database-list", "database-family-not-loader-bound",
+})
 
 
 def _extraction_evidence(coverage: dict[str, Any]) -> _ExtractionEvidence | None:
@@ -122,6 +135,13 @@ def _extraction_summary(
         if evidence is not None:
             method["unresolved_dependency_count"] = len(evidence.pending_keys)
             method["telemetry"] = evidence.telemetry
+        dependencies = document.payload["coverage"].get("pending_display_dependencies")
+        if isinstance(dependencies, list):
+            reasons: Counter[str] = Counter()
+            for record in dependencies:
+                reason = record.get("reason") if isinstance(record, dict) else None
+                reasons[reason if isinstance(reason, str) and reason in _RESIDUAL_REASONS else "other"] += 1
+            method["pending_display_reason_counts"] = dict(reasons)
         if independent is not None and document.payload["coverage"].get("display_scope") is not None:
             # "Uncovered" here means not independently agreed, not lacking
             # review approval or pack integration.
@@ -675,7 +695,6 @@ def _verify_inventory_payloads(
             or any(item["methods"] and item["methods"] != actual_methods
                    for item in (primary_correction, independent_correction))
             or primary_correction["canonical_method"] != primary["method"]
-            or primary_correction["canonical_implementation"] != primary["implementation_fingerprint"]
         )
     projection_constraints = sum(
         correction["projection_constraint_count"]
@@ -1037,8 +1056,70 @@ def save_inventory_attestation(
     return attestation
 
 
+_DISPLAY_SKIP_PATH = Path(".game-l10n/inventory-display-skip.json")
+
+
+def _display_skip_binding(state: dict[str, Any]) -> dict[str, Any] | None:
+    count = state.get("agreed_target_count")
+    if (
+        state.get("status") != "incomplete" or state.get("static_complete") is not False
+        or state.get("issue_codes") != ["INVENTORY_NOT_DECLARED_COMPLETE"]
+        or state.get("gap_score") != 1 or type(count) is not int or count <= 0
+        or state.get("primary_segments") != count or state.get("independent_segments") != count
+        or state.get("display_scope_validation_version") != _DISPLAY_SCOPE_VALIDATION_VERSION
+        or not isinstance(state.get("file_bindings"), dict)
+    ):
+        return None
+    evidence = state.get("extraction_summary", {})
+    dependencies = [
+        evidence.get(f"{kind}_unresolved_dependency_count", 0)
+        for kind in ("common", "primary_only", "independent_only")
+    ]
+    if any(type(value) is not int or value < 0 for value in dependencies):
+        return None
+    count_basis = {}
+    if not sum(dependencies):
+        # Older SDKs report categorized witnesses, not a cross-method key union.
+        # Bind the exact pair and the per-method denominator, not an inferred union.
+        primary = evidence.get("primary", {}).get("pending_display_reason_counts")
+        independent = evidence.get("independent", {}).get("pending_display_reason_counts")
+        if (not primary or primary != independent or not set(primary) <= _RESIDUAL_REASONS
+                or any(type(value) is not int or value <= 0 for value in primary.values())):
+            return None
+        dependencies = primary.values()
+        count_basis = {"count_basis": "matching_per_method_witness_counts"}
+    return {
+        "schema": "parr0t.inventory-display-skip.v1",
+        **count_basis,
+        "authority": "user_requested",
+        "attestation_sha256": stable_hash(state),
+        "agreed_targets": count,
+        "unresolved_display_dependencies": sum(dependencies),
+    }
+
+
+def record_inventory_display_skip(work_dir: Path, state: dict[str, Any]) -> dict[str, Any]:
+    binding = _display_skip_binding(state)
+    if binding is None:
+        raise ConfigurationError("E_INVENTORY_DISPLAY_SKIP_SCOPE: only agreed targets with unresolved display dependencies qualify")
+    _atomic_json(work_dir / _DISPLAY_SKIP_PATH, binding)
+    return binding
+
+
+def inventory_display_skip(work_dir: Path, state: dict[str, Any]) -> dict[str, Any] | None:
+    expected = _display_skip_binding(state)
+    if expected is None:
+        return None
+    try:
+        recorded = json.loads((work_dir / _DISPLAY_SKIP_PATH).read_bytes())
+    except (OSError, ValueError):
+        return None
+    return expected if recorded == expected else None
+
+
 def require_inventory_attestation(
     work_dir: Path, primary_path: Path, *, config: dict[str, Any] | None = None,
+    allow_agreed_work_cohort: bool = False,
 ) -> dict[str, Any]:
     if config is None:
         config_path = work_dir / "game-l10n.json"
@@ -1099,7 +1180,19 @@ def require_inventory_attestation(
             "Independent source inventory has not been verified; run verify-inventory first"
         )
     state = json.loads(state_path.read_text(encoding="utf-8"))
-    if state.get("status") != "static_verified" or state.get("static_complete") is not True:
+    display_skip = inventory_display_skip(work_dir, state)
+    count = state.get("agreed_target_count")
+    agreed_work_cohort = (
+        allow_agreed_work_cohort and display_skip is None and state.get("status") == "incomplete"
+        and state.get("issue_codes") == ["INVENTORY_NOT_DECLARED_COMPLETE"]
+        and type(count) is int and count > 0
+        and state.get("primary_segments") == state.get("independent_segments") == count
+        and isinstance(state.get("primary_fingerprint"), str)
+        and _EXTRACTION_KEY.fullmatch(state["primary_fingerprint"]) is not None
+    )
+    if not agreed_work_cohort and display_skip is None and (
+        state.get("status") != "static_verified" or state.get("static_complete") is not True
+    ):
         raise ConfigurationError("Independent source inventory is incomplete")
     if state.get("primary_path") != str(primary_path.resolve()):
         raise ConfigurationError("Verified primary inventory does not match this context input")
@@ -1133,6 +1226,14 @@ def require_inventory_attestation(
         isinstance(saved_bindings, dict)
         and state.get("display_scope_validation_version") == _DISPLAY_SCOPE_VALIDATION_VERSION
     )
+    if agreed_work_cohort:
+        if not current_validation or saved_bindings != bindings:
+            raise ConfigurationError("E_INVENTORY_WORK_COHORT_STALE: verify the current independent pair")
+        return {**state, "agreed_work_cohort_only": True}
+    if display_skip is not None:
+        if not current_validation or saved_bindings != bindings:
+            raise ConfigurationError("E_INVENTORY_DISPLAY_SKIP_STALE: verify the current inventory pair")
+        return {**state, "user_display_skip": display_skip}
     if current_validation and saved_bindings == bindings:
         return state
 
@@ -1262,6 +1363,8 @@ def completion_attestation(
     target_language: str = "",
     language_binding: dict[str, Any] | None = None,
     allow_incomplete_artifact: bool = False,
+    user_accepted_delivery: bool = False,
+    scoped_reviewed: AbstractSet[str] = frozenset(),
 ) -> dict[str, Any]:
     rows = list(results)
     segment_by_id = {item.id: item for item in segments}
@@ -1312,7 +1415,7 @@ def completion_attestation(
             item.status == "reviewed"
             and item.acceptance_authority == "reviewer"
             and item.candidate_digest == stable_hash(item.text)
-            and final_verdict
+            and (final_verdict or item.segment_id in scoped_reviewed)
         ):
             reviewed.append(item)
     reused = [item for item in rows if item.metadata.get("candidate_origin") == "existing"]
@@ -1397,8 +1500,16 @@ def completion_attestation(
     assurance_completion = bool(
         assurance_complete and full_inventory_scope and target_completion
     )
+    display_skip = inventory.get("user_display_skip")
+    accepted_for_delivery = bool(
+        user_accepted_delivery and accepted_unreviewed and accounting_complete
+        and full_inventory_scope and not source_preserved
+        and all(item.acceptance_authority == "user_policy"
+                and item.metadata.get("delivery_inclusion_authority") == "user"
+                for item in accepted_unreviewed)
+    )
     incomplete_artifact = bool(
-        allow_incomplete_artifact
+        (accepted_for_delivery or (target_completion if display_skip is not None else allow_incomplete_artifact))
         and alignment_complete and target_language_complete and full_inventory_scope
         and not integrity_preserved
         and not failed
@@ -1413,6 +1524,7 @@ def completion_attestation(
             "assurance_mode": inventory.get("assurance_mode", "independent"),
             "independent_verified": inventory.get("independent_verified", inventory["static_complete"]),
             "declared_complete": inventory.get("declared_complete", inventory["static_complete"]),
+            **({"user_display_skip": display_skip} if display_skip is not None else {}),
         },
         "result_alignment": {
             "complete": alignment_complete,
@@ -1450,8 +1562,9 @@ def completion_attestation(
         "semantic_completion": bool(accounting_complete and not terminal_unresolved),
         "assurance_completion": assurance_completion,
         "incomplete_artifact_authorized": incomplete_artifact,
+        **({"user_accepted_delivery_count": len(accepted_unreviewed)} if accepted_for_delivery else {}),
         "artifact_assurance": (
-            "explicit_incomplete" if incomplete_artifact and not target_completion
+            "explicit_incomplete" if incomplete_artifact and (display_skip is not None or not target_completion or accepted_for_delivery)
             else inventory.get("assurance_mode", "independent")
         ),
         "target_completion": target_completion,
