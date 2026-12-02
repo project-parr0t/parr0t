@@ -1,7 +1,7 @@
 import { test } from "bun:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import createLifecycle, { publishHostModels } from "../src/game_l10n/templates/native-relay-lifecycle.mjs";
@@ -27,6 +27,7 @@ async function fixture(run, { reconciliation = false, wave = false } = {}) {
       launch_contract: { host: "omp", tasks: keys, model: "synthetic/model:high", worker_dispatches: dispatches },
       execution_plan: { tracking_required: !reconciliation && !wave },
       command_argv: {
+        ...(wave ? { seal: ["seal"] } : {}),
         "capability-available": ["preflight"],
         "worker-started": Object.fromEntries(keys.map(key => [key, ["start", key, "<worker-id>"]])),
         "relay-events": {
@@ -37,14 +38,25 @@ async function fixture(run, { reconciliation = false, wave = false } = {}) {
       },
     };
     const relayBytes = JSON.stringify(relay);
+    const endDirectory = path.join(realpathSync(workspace), ".game-l10n/native/omp-relay-ends");
     const relaySha = createHash("sha256").update(relayBytes).digest("hex");
     writeFileSync(relayPath, relayBytes);
     const started = new Set();
     const events = [];
     let failPreflight = false;
+    const receiptPath = path.join(workspace, "relay-receipt.json");
+    let seals = 0;
     async function executeCore(argv) {
       if (argv[0] === "preflight" && failPreflight) return { code: 1, stdout: "", killed: false };
+      if (wave && argv[0] === "preflight") {
+        writeFileSync(path.join(workspace, "relay-launch.json"),
+          JSON.stringify({ schema: "parr0t.native-launch.v1", capability: "available" }));
+      }
       if (argv[0] === "start") started.add(argv[1]);
+      if (argv[0] === "seal") {
+        seals++;
+        writeFileSync(receiptPath, "{}");
+      }
       if (argv[0] === "event") {
         if (argv[1].startsWith("end:")) assert.ok(started.has(argv[1].replace("end:", "worker-")));
         events.push(argv[1]);
@@ -72,17 +84,18 @@ async function fixture(run, { reconciliation = false, wave = false } = {}) {
     const timingDir = path.join(workspace, "logs", "native-wave-timing");
     const timingLog = path.join(workspace, "logs/inventory-reconciliation-timing.jsonl");
     await run({ dispatch, enter, lifecycle, make, parent, events, started, taskPath, taskBytes, timingLog, keys, relaySha, timingDir,
+      receiptPath, sealCount: () => seals,
+      endDirectory,
       failPreflight: value => { failPreflight = value; } });
   } finally { rmSync(workspace, { recursive: true, force: true }); }
 }
 
 test("wave timing uses only settled lifecycle events and deduplicates the exact binding", async () => {
-  await fixture(async ({ dispatch, enter, lifecycle, make, parent, keys, relaySha, timingDir }) => {
+  await fixture(async ({ dispatch, enter, lifecycle, make, parent, keys, relaySha, timingDir, receiptPath, sealCount }) => {
     assert.equal((await dispatch(keys, "dispatch")).block, undefined);
-    const early = make();
-    await early.before_agent_start({ prompt: "Synthetic relay" }, parent);
-    await early.agent_end({}, parent);
+    await lifecycle.agent_end({ willContinue: true }, parent);
     assert.equal(existsSync(timingDir), false);
+    assert.equal(existsSync(receiptPath), false);
     const terminal = {
       get provider_generation_ms() { throw new Error("must not infer generation time"); },
       get messages() { throw new Error("must not inspect history"); },
@@ -95,12 +108,15 @@ test("wave timing uses only settled lifecycle events and deduplicates the exact 
     const relayEvent = path.join(timingDir, `${relaySha}.json`);
     await lifecycle.agent_end({ awaitingAsyncWork: true }, parent);
     assert.equal(existsSync(relayEvent), false);
+    assert.equal(sealCount(), 0);
     await lifecycle.agent_end(terminal, parent);
     const first = readFileSync(relayEvent, "utf8");
+    assert.equal(existsSync(receiptPath), true);
     const replay = make();
     await replay.before_agent_start({ prompt: "Synthetic replay" }, parent);
     await replay.agent_end(terminal, parent);
     assert.equal(readFileSync(relayEvent, "utf8"), first);
+    assert.equal(sealCount(), 1);
     const records = readdirSync(timingDir).map(name => JSON.parse(readFileSync(path.join(timingDir, name), "utf8")));
     assert.deepEqual(records.map(record => record.event).sort(), ["relay_ended", "worker_ended", "worker_ended"]);
     assert.deepEqual(records.filter(record => record.task_sha256).map(record => record.task_sha256).sort(),
@@ -111,6 +127,30 @@ test("wave timing uses only settled lifecycle events and deduplicates the exact 
       assert.ok(Number.isInteger(record.elapsed_ms) && record.elapsed_ms >= 0);
       assert.equal(record.provider_generation_ms, null);
     }
+  }, { wave: true });
+});
+
+test("terminal native relays record their own end and seal abandoned reservations without inventing starts", async () => {
+  await fixture(async ({ dispatch, enter, lifecycle, parent, keys, relaySha, endDirectory, receiptPath, started }) => {
+    const premature = await lifecycle.tool_call(
+      { toolName: "parr0t_process", input: { argv: ["seal-native-wave-relay", "--relay-ended"] } }, parent,
+    );
+    assert.equal(premature.block, true);
+    assert.equal((await dispatch(keys, "partial")).block, undefined);
+    // A successful async tool return need not mean every slot was admitted.
+    lifecycle.tool_result({ toolCallId: "partial", isError: false });
+    const first = await enter(keys[0], "SyntheticRelay.First");
+    await first.end({});
+    await lifecycle.agent_end({ awaitingAsyncWork: true }, parent);
+    assert.equal(existsSync(endDirectory), false);
+    assert.equal(existsSync(receiptPath), false);
+    await lifecycle.agent_end({}, parent);
+    const key = createHash("sha256").update(`${relaySha}\0${parent.agent.id}`).digest("hex");
+    assert.deepEqual(JSON.parse(readFileSync(path.join(endDirectory, `${key}.json`), "utf8")), {
+      schema: "parr0t.omp-native-relay-end.v1", relay_sha256: relaySha, owner: parent.agent.id,
+    });
+    assert.equal(existsSync(receiptPath), true);
+    assert.deepEqual([...started], [keys[0]]);
   }, { wave: true });
 });
 

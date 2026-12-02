@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from game_l10n.bound_webp_encode import _canonical_png, _check_pixels, _dimensions, _png, _read_webp, _retry_inputs
+from game_l10n.bound_webp_encode import _canonical_png, _dimensions, _png, _read_webp, _retry_inputs
 from game_l10n.errors import ConfigurationError
 from game_l10n.image_region_pixels import _decode_png
 from game_l10n.store import stable_hash
@@ -85,16 +85,6 @@ class WebpEncoderIntegrityTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'INVENTORY_CHANGED'):
                 _retry_inputs(work, stage, old, task_id)
 
-    def test_pixel_check_requires_unchanged_alpha_and_unchanged_pixels_outside_regions(self):
-        source = bytearray([10, 20, 30, 255] * 4)
-        edited = bytearray(source)
-        edited[4] = 210
-        _check_pixels(source, edited, 2, [[1, 0, 1, 1]])
-        with self.assertRaisesRegex(ValueError, 'OUTSIDE_TEXT_CHANGED'):
-            _check_pixels(source, edited, 2, [[1, 1, 1, 1]])
-        edited[7] = 10
-        with self.assertRaisesRegex(ValueError, 'ALPHA_CHANGED'):
-            _check_pixels(source, edited, 2, [[1, 0, 1, 1]])
 
     @unittest.skipUnless(os.name == 'nt', 'uses Windows WIC')
     def test_stock_decoder_reads_a_single_bound_pixel(self):

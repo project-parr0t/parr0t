@@ -17,6 +17,23 @@ from tests.image_candidate_fixture import ready_image_candidate_fixture
 
 
 class DataPlaneAssetTests(unittest.TestCase):
+    def test_private_draft_subset_keeps_exact_asset_and_never_replaces_canonical_inventory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory).resolve()
+            path = work / "scope.json"
+            original = {"assets": [{"id": "held", "text_regions": ["one"]}, {"id": "ready", "text_regions": ["two", "three"]}],
+                        "coverage": {"requested_scope": "fixture"}}
+            path.write_text(json.dumps(original), encoding="utf-8")
+            before = path.read_bytes()
+            scope = {"inventory_path": path.name, "inventory_sha256": hashlib.sha256(before).hexdigest(),
+                     "status": "scope_incomplete", "target_count": 2}
+            picked = data_plane_task._selected_image_draft_scope(work, scope, [2])
+            self.assertEqual(json.loads((work / picked["inventory_path"]).read_bytes())["assets"], [original["assets"][1]])
+            self.assertEqual((picked["status"], picked["target_count"], picked["region_count"]), ("scope_incomplete", 1, 2))
+            self.assertEqual(path.read_bytes(), before)
+            with self.assertRaisesRegex(ConfigurationError, "E_IMAGE_COHORT_DRAFT_REQUIRED"):
+                data_plane_task._selected_image_draft_scope(work, scope, [2, 2])
+
     def _fixture(self, root: Path) -> tuple[Path, Path, Path, dict]:
         work, game, inventory = image_fixture.ImageLocalizationTests._fixture(self, root)
         establish_control_plane_entry(work)
@@ -111,11 +128,194 @@ class DataPlaneAssetTests(unittest.TestCase):
                     sdk_activation={"status": "active"}, inspection_assets=[game],
                 )
 
+    def test_scoped_image_relay_does_not_replace_canonical_inventory_or_receipt(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            work, game, inventory, config = self._fixture(Path(directory).resolve())
+            record_image_localization_policy(work, requested=True, user_requested=True)
+            role = "image_ui_inventory"
+            canonical = data_plane_task.data_plane_receipt_path(work, role)
+            canonical.parent.mkdir(parents=True, exist_ok=True)
+            canonical.write_bytes(b"earlier receipt")
+            original = inventory.read_bytes()
+            canonical_inventory = work / "inputs/image-ui-inventory.json"
+            canonical_inventory.parent.mkdir(parents=True, exist_ok=True)
+            canonical_inventory.write_bytes(original)
+            stage = canonical.parent.with_name("bounded-image-scope")
+            prepared = prepare_data_plane_task(
+                work, stage, worker_role=role, config=config, sdk_activation={"status": "active"},
+                inspection_assets=[game / "fixture-ui/title.png"],
+            )
+            task = json.loads((stage / "task.json").read_bytes())
+            scoped_output = work / task["output_artifact"]
+            self.assertEqual(scoped_output.parent, stage)
+            report = json.loads(original)
+            report["coverage"].update(candidate_asset_count=1, non_ui_asset_count=0,
+                                      requested_scope=task["image_inspection_requested_scope"])
+            scoped_output.write_text(json.dumps(report), encoding="utf-8")
+            (work / task["output_envelope"]).write_text(json.dumps({
+                "schema": "parr0t.control-envelope.v2", "worker_role": role,
+                "stage": "image_inventory", "status": "success", "target_ids": [],
+                "counts": {"total": 1, "success": 1}, "issue_codes": [],
+                "artifact_paths": [task["output_artifact"]], "queue_transitions": [], "route_evidence_path": "",
+            }), encoding="utf-8")
+            receipt = seal_data_plane_task(work, work / prepared["relay_path"], worker_ended=True)
+            self.assertEqual(receipt["status"], "partial")
+            self.assertEqual(work / receipt["receipt_path"], stage / "receipt.json")
+            self.assertEqual(canonical.read_bytes(), b"earlier receipt")
+            self.assertEqual(canonical_inventory.read_bytes(), original)
+            self.assertEqual(public_image_localization_state(work)["status"], "scope_required")
+
+    def test_cohort_join_only_counts_exact_complete_negative_classifications(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            work, game, inventory, config = self._fixture(Path(directory).resolve())
+            policy = record_image_localization_policy(work, requested=True, user_requested=True)
+            title = game / "fixture-ui/title.png"
+            other, unknown = title.with_name("other.png"), title.with_name("unknown.png")
+            for path in (other, unknown):
+                path.write_bytes(title.read_bytes())
+            role = "image_ui_inventory"
+            stage = data_plane_task.data_plane_receipt_path(work, role).parent
+            activation = {"status": "active"}
+            base = prepare_data_plane_task(work, stage, worker_role=role, config=config, sdk_activation=activation)
+            discovery_path = work / base["candidate_discovery"]
+            verify_image_ui_inventory(work, inventory, game_roots=[game],
+                                      candidate_discovery=json.loads(discovery_path.read_bytes()))
+            cached, inputs = data_plane_task._cached_preview_discovery(work, config["game_roots"])
+            self.assertEqual(cached, json.loads(discovery_path.read_bytes()))
+            self.assertEqual(inputs["input_image_candidates"], base["candidate_discovery"])
+            root_inventory = json.loads(inventory.read_bytes())
+            ready_relays = []
+            for name, candidate, done in (("other", other, True), ("unknown", unknown, False)):
+                output = stage.with_name(name)
+                prepared = prepare_data_plane_task(
+                    work, output, worker_role=role, config=config, sdk_activation=activation,
+                    inspection_assets=[candidate],
+                )
+                task = json.loads((output / "task.json").read_bytes())
+                report = {**root_inventory, "assets": [], "coverage": {
+                    "requested_scope": policy["requested_scope"], "candidate_asset_count": 1,
+                    "declared_complete": done, "confirmed_ui_text_asset_count": 0,
+                    "uncertain_asset_count": 0, "non_ui_asset_count": int(done), "unexamined_asset_count": int(not done),
+                }}
+                (work / task["output_artifact"]).write_text(json.dumps(report), encoding="utf-8")
+                (work / task["output_envelope"]).write_text(json.dumps({
+                    "schema": "parr0t.control-envelope.v2", "worker_role": role,
+                    "stage": "image_inventory", "status": "success" if done else "partial", "target_ids": [],
+                    "counts": {"total": 1, "success": int(done), "pending": int(not done)}, "issue_codes": [],
+                    "artifact_paths": [task["output_artifact"]], "queue_transitions": [], "route_evidence_path": "",
+                }), encoding="utf-8")
+                relay = work / prepared["relay_path"]
+                self.assertEqual(seal_data_plane_task(work, relay, worker_ended=True)["status"], "partial")
+                ready_relays.append(relay)
+            base_relay = work / base["relay_path"]
+            joined = data_plane_task._collect_image_cohorts(work, base_relay, ready_relays)
+            self.assertEqual((joined["status"], joined["target_count"], joined["classified_assets"], joined["unexamined_assets"]),
+                             ("scope_incomplete", 1, 2, 1))
+            self.assertEqual(joined["target_source_kinds"], {"loose_source": 1})
+            with self.assertRaisesRegex(ConfigurationError, "E_IMAGE_COHORT_PREDECESSOR_REQUIRED"):
+                data_plane_task._collect_image_cohorts(work, base_relay, ready_relays[1:])
+
+    def test_join_recovers_exact_ordinals_without_relabeling_a_failed_envelope(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            work, game, inventory, config = self._fixture(Path(directory).resolve())
+            policy = record_image_localization_policy(work, requested=True, user_requested=True)
+            title = game / "fixture-ui/title.png"
+            other = title.with_name("other.png")
+            other.write_bytes(image_fixture.rgba_png((2, 2)))
+            other.with_name("copy.png").write_bytes(other.read_bytes())
+            role = "image_ui_inventory"
+            stage = data_plane_task.data_plane_receipt_path(work, role).parent
+            activation = {"status": "active"}
+            base = prepare_data_plane_task(work, stage, worker_role=role, config=config, sdk_activation=activation)
+            discovery = json.loads((work / base["candidate_discovery"]).read_bytes())
+            verify_image_ui_inventory(work, inventory, game_roots=[game], candidate_discovery=discovery)
+            ordinal = next(i for i, row in enumerate(discovery["bound_local_assets"], 1)
+                           if row["path"] == str(other))
+            binding = {"sheets": [{"asset_ordinals": [ordinal]}], "asset_count": 1}
+            output = stage.with_name("scoped")
+            with patch("game_l10n.windows_image_preview._bind_preview_sheets", return_value=binding):
+                prepared = prepare_data_plane_task(
+                    work, output, worker_role=role, config=config, sdk_activation=activation,
+                    image_preview_index=inventory, image_preview_sheets=[1],
+                )
+            task = json.loads((output / "task.json").read_bytes())
+            report = json.loads(inventory.read_bytes())
+            report["assets"] = []
+            report["coverage"] = {
+                "requested_scope": policy["requested_scope"], "candidate_asset_count": 1,
+                "declared_complete": True, "confirmed_ui_text_asset_count": 0,
+                "uncertain_asset_count": 0, "non_ui_asset_count": 1, "unexamined_asset_count": 0,
+            }
+            (work / task["output_artifact"]).write_text(json.dumps(report), encoding="utf-8")
+            observations = work / task["image_cohort_observations"]
+            evidence = {"schema": "parr0t.image-cohort-observations.v1", "task_id": task["task_id"],
+                        "records": [{"ordinal": ordinal, "decision": "no_text"}]}
+            observations.write_text(json.dumps(evidence), encoding="utf-8")
+            (work / task["output_envelope"]).write_text(json.dumps({
+                "schema": "parr0t.control-envelope.v2", "worker_role": role,
+                "stage": "image_inventory", "status": "partial", "target_ids": [],
+                "counts": {"total": 1, "success": 1}, "issue_codes": ["rejected-fixture-code"],
+                "artifact_paths": [task["output_artifact"], task["image_cohort_observations"]],
+                "queue_transitions": [], "route_evidence_path": "",
+            }), encoding="utf-8")
+            relay = work / prepared["relay_path"]
+            failed = seal_data_plane_task(work, relay, worker_ended=True)
+            self.assertEqual(failed["issue_codes"], ["malformed_response", "invalid_envelope_issue_codes"])
+            receipt = work / failed["receipt_path"]
+            rejected = receipt.read_bytes()
+            base_relay = work / base["relay_path"]
+            joined = data_plane_task._collect_image_cohorts(work, base_relay, [relay])
+            self.assertEqual((joined["recovered_cohorts"], joined["classified_assets"], joined["unexamined_assets"]),
+                             (1, 3, 0))
+            self.assertEqual(joined["identical_no_text_reuses"], 1)
+            self.assertEqual(receipt.read_bytes(), rejected)
+            evidence["records"][0]["decision"] = "uncertain"
+            observations.write_text(json.dumps(evidence), encoding="utf-8")
+            with self.assertRaisesRegex(ConfigurationError, "E_IMAGE_COHORT_BINDING_INVALID"):
+                data_plane_task._collect_image_cohorts(work, base_relay, [relay])
+
+    def test_partial_cohort_observations_never_credit_pending_ordinals(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory).resolve()
+            artifact = work / "observations.json"
+            task = {"task_id": "fixture", "image_cohort_observations": artifact.name,
+                    "image_preview": {"sheets": [{"asset_ordinals": [2, 3]}]},
+                    "bound_local_assets": [{"path": name} for name in ("out-of-scope", "checked", "pending")]}
+            coverage = {"non_ui_asset_count": 1, "uncertain_asset_count": 0, "unexamined_asset_count": 1}
+            payload = {"schema": "parr0t.image-cohort-observations.v1", "task_id": "fixture",
+                       "records": [{"ordinal": 2, "decision": "no_text"}, {"ordinal": 3, "decision": "unexamined"}]}
+            artifact.write_text(json.dumps(payload), encoding="utf-8")
+            collect = data_plane_task._image_cohort_observations
+            self.assertEqual(collect(work, task, [artifact.name], coverage, {}, sealing=True), {"checked"})
+            self.assertEqual(collect(work, task, [artifact.name], coverage, {}), {"checked"})
+            payload["records"][1]["ordinal"] = 1
+            artifact.write_text(json.dumps(payload), encoding="utf-8")
+            with self.assertRaisesRegex(ConfigurationError, "E_IMAGE_COHORT_OBSERVATIONS_INVALID"):
+                collect(work, task, [artifact.name], coverage, {})
+    def test_scoped_raw_ordinals_keep_global_identity_when_only_selected_assets_are_bound(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory).resolve()
+            artifact = work / "observations.json"
+            task = {"task_id": "fixture", "image_cohort_observations": artifact.name,
+                    "image_candidate_ordinals": [421, 105],
+                    "bound_local_assets": [{"path": "pending"}, {"path": "inspected"}]}
+            coverage = {"non_ui_asset_count": 1, "uncertain_asset_count": 0, "unexamined_asset_count": 1}
+            records = [{"ordinal": 105, "decision": "no_text"}, {"ordinal": 421, "decision": "unexamined"}]
+            payload = {"schema": "parr0t.image-cohort-observations.v1", "task_id": "fixture", "records": records}
+            artifact.write_text(json.dumps(payload), encoding="utf-8")
+            collect = data_plane_task._image_cohort_observations
+            self.assertEqual(collect(work, task, [artifact.name], coverage, {}, sealing=True), {"inspected"})
+            records[0]["ordinal"] = 2
+            artifact.write_text(json.dumps(payload), encoding="utf-8")
+            with self.assertRaisesRegex(ConfigurationError, "E_IMAGE_COHORT_OBSERVATIONS_INVALID"):
+                collect(work, task, [artifact.name], coverage, {}, sealing=True)
+
+
     def test_media_binding_probe_seals_only_seed_references(self) -> None:
         import contextlib
         import io
         from argparse import Namespace
-        from game_l10n.cli import cmd_engine_media_bindings_status
+        from game_l10n.cli import cmd_engine_media_bindings_status, main
 
         with tempfile.TemporaryDirectory() as directory:
             work, game, _, config = self._fixture(Path(directory).resolve())
@@ -162,6 +362,31 @@ class DataPlaneAssetTests(unittest.TestCase):
             seed.write_text("{}", encoding="utf-8")
             with self.assertRaisesRegex(ConfigurationError, "bound seed changed"):
                 cmd_engine_media_bindings_status(args)
+            refresh = [
+                "prepare-data-plane-task", "--workspace", str(work),
+                "--worker-role", role, "--purpose", purpose,
+                "--output", ".game-l10n/data-plane/font-refresh",
+            ]
+            with (
+                patch("game_l10n.cli.load_config", return_value=config),
+                patch("game_l10n.cli.native_runtime", return_value={"host": "omp", "omp_isolation": "prompt"}),
+                patch("game_l10n.cli.bind_data_plane_launch"),
+                patch("game_l10n.cli.require_sdk_activation", return_value=activation),
+                patch("game_l10n.workspace.require_sdk_activation", return_value=activation),
+                contextlib.redirect_stdout(io.StringIO()) as stdout,
+            ):
+                self.assertEqual(main([*refresh, "--refresh-engine-media-assets-from", str(relay)]), 0)
+            new_relay = work / json.loads(stdout.getvalue())["relay_path"]
+            relay_binding = json.loads(new_relay.read_bytes())
+            new_task = json.loads((work / relay_binding["task_path"]).read_bytes())
+            self.assertEqual(
+                [(item["path"], item["sha256"]) for item in new_task["bound_local_assets"]],
+                [(str(seed), hashlib.sha256(seed.read_bytes()).hexdigest())],
+            )
+            self.assertNotEqual(new_task["task_id"], task["task_id"])
+            with self.assertRaisesRegex(ConfigurationError, "bound seed changed"):
+                cmd_engine_media_bindings_status(args)
+
 
     def test_full_request_automatically_binds_candidates_and_holds_unchanged_opaque_sources(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

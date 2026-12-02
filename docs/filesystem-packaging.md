@@ -50,8 +50,54 @@ data-plane purpose binds the reviewed pack input and a workspace-owned
 `pack_local_locale.py` runner to an isolated build. Its sealed local ZIP is
 not a claim of image, font, or runtime completion.
 
+For an activated private display-extraction SDK, `prepare-data-plane-task --worker-role source_probe --purpose extractor_preparation --prepare-display-application` binds the attested inventory and exact final text to adapter preparation. Apply only verified display values or render-use projections, and prove reversal on a synthetic fixture. This step does not produce a ZIP or waive other delivery gates.
+
 `verified_partial_local_package` is a separate, explicitly authorized local build from sealed, verified-only text and image payloads. Its README and release ID identify the incomplete scope; the local checkpoint covers only included text. It does not change the canonical inventory or attest complete localization.
 Prepare it with `--worker-role source_probe --purpose verified_partial_local_package --user-requested-partial-package`. Core seals it separately from full delivery and verifies that every checkpoint entry exactly matches the ordered accepted results. Use a `partial-` release ID and identify omissions in the package display name printed in its README.
+
+For a user-approved reviewed-only text patch, first bind the current inventory's
+unresolved-display omission and run `collect-reviewed-candidates --scan-collected-batches`.
+The resulting binding retains only source-matching locked approvals, in inventory
+order. Pass it as `--reviewed-text-input` to the display application preparation
+and local partial package tasks. This text-only route does not reuse media,
+unreviewed candidates, or the canonical full-delivery result.
+The MZ packer checks the exact ordered engine control sequences in this input.
+Candidates that fail its bound control rule are counted and left unchanged;
+they do not enter the package.
+On an ended build error, `--reviewed-pack-repair-from <ended-pack-relay>`
+binds repair to that failure and the same reviewed-only input without replaying
+the failed build or changing which targets were approved.
+`reviewed-text-package-status --relay <pack-relay>` returns only the sealed
+success artifact locator and count, or the categorical failure.
+
+When the user explicitly requests a local work-in-progress ZIP containing
+safe unreviewed text, add `--include-current-safe-drafts --user-requested`
+to `collect-reviewed-candidates --scan-collected-batches`. It freezes exact
+locked approvals and the current, unambiguous imported translation or
+signed review-queue candidates. Only bound display operands that pass
+target-language, placeholder, integrity, and ordered engine-control checks
+may be included. Unreviewed entries remain `accepted_unreviewed`; missing,
+conflicting, or unsafe entries are omitted without changing their workflow
+status. Bind the resulting file to a distinct partial package task. The SDK
+applies and reverses the selected operands from bound original bytes and the
+Core verifies the finished ZIP against the snapshot. Semantic work on other
+checkpoints does not wait for this local build.
+If current source files differ, the offline snapshot may use only an exact,
+inventory-bound original backup. Older snapshots could omit unavailable files
+in their entirety. Repair snapshots that reuse context, retain previous package
+entries, or emit a missing workset require every selected file in the ZIP.
+They reuse only exact, unambiguous display bindings; new positions are not
+marked reviewed. Existing candidates stay on their review or repair routes.
+Certified plugin menu values and help render arguments may be patched without
+editing control operands. The installer keeps its original source-hash checks.
+Apply and restore the selected literal ranges in ordered passes; verification
+must not copy the remaining source or rebuild a file once per operand.
+
+When the user explicitly accepts an exact same-model review outcome, a bounded
+disposition may append those rows as `accepted_unreviewed` to an existing local
+text package. The base ZIP and user-acceptance receipt are hash-bound. Only the
+owning payload bytes may change; existing replacements, original hashes and
+backup paths stay unchanged. No same-model result is marked independently reviewed.
 
 The generated ZIP layout is fixed:
 

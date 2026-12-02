@@ -45,7 +45,7 @@ class NativeResumeCliTests(unittest.TestCase):
         tasks = work / "private" / name
         results = work / "private" / (name + "-actual-results")
         prepare_native_tasks(work, source, read_segments(source), tasks,
-                             route_binding={"provider": "native-luna", "attempt": 1})
+                             route_binding={"provider": "native-luna", "model": "gpt-6-luna", "attempt": 1})
         manifest = tasks / "manifest.json"
         step = native_control_step(work, manifest, results,
                                    usage_event_id=name, input_tokens=123)
@@ -78,6 +78,13 @@ class NativeResumeCliTests(unittest.TestCase):
             self.assertEqual(query["selected"]["step_command"], expected)
             after = {p.relative_to(work): p.read_bytes() for p in work.rglob("*") if p.is_file()}
             self.assertEqual(after, before)
+            (work / ".game-l10n/context-state.json").unlink()
+            code, independent = self._command("status", "--workspace", str(work))
+            self.assertEqual((code, independent["next_actions"]), (0, ["analyze_complete_script_context"]))
+            self.assertEqual(len(independent["parallel_work"]), 1)
+            parallel = independent["parallel_work"][0]
+            self.assertEqual(parallel["action"], "resume_native_checkpoint")
+            self.assertEqual(parallel["native_checkpoint"]["step_command"], expected)
             state_path = work / first["state"]
             old_state = json.loads(state_path.read_text(encoding="utf-8"))
             step_code, resumed = self._command(*selected["step_command"][1:])
@@ -103,6 +110,16 @@ class NativeResumeCliTests(unittest.TestCase):
             self.assertEqual(selected["next_actions"], ["resume_native_checkpoint"])
             self.assertEqual(selected["native_resume"]["selected"]["manifest"],
                              manifest.relative_to(work).as_posix())
+            (work / ".game-l10n/context-state.json").unlink()
+            configure_native_runtime(work, "codex", {"native-luna": "fixture/rebound-model"})
+            code, rebound = self._command("status", "--workspace", str(work))
+            self.assertEqual((code, rebound["next_actions"]), (0, ["analyze_complete_script_context"]))
+            self.assertEqual(rebound["parallel_work"], [])
+            (work / ".game-l10n/native/runtime.json").write_text("{}", encoding="utf-8")
+            code, invalid = self._command("status", "--workspace", str(work))
+            self.assertEqual(code, 0)
+            self.assertEqual(invalid["parallel_work"], [])
+            self.assertIn("E_NATIVE_RUNTIME_INVALID", invalid["state_issue_codes"])
 
 
 if __name__ == "__main__":

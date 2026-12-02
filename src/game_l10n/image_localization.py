@@ -326,6 +326,8 @@ def _validate_inventory(
     work_dir: Path,
     manifest_path: Path,
     game_roots: list[Path],
+    *,
+    checked_sources: _ImageSources | None = None,
 ) -> tuple[Path, dict[str, Any], int, _ImageSources]:
     resolved, payload = _load_workspace_json(
         work_dir, manifest_path, label="IMAGE_UI_INVENTORY"
@@ -382,7 +384,7 @@ def _validate_inventory(
     assets = payload.get("assets")
     if not isinstance(assets, list) or len(assets) != counts[1]:
         raise ConfigurationError("E_IMAGE_UI_INVENTORY_INVALID: confirmed asset count is inconsistent")
-    sources = _image_sources(work_dir, game_roots)
+    sources = checked_sources if checked_sources is not None else _image_sources(work_dir, game_roots)
     roots = sources.roots
     if not roots:
         raise ConfigurationError("E_IMAGE_UI_INVENTORY_INVALID: no configured game root")
@@ -525,6 +527,15 @@ def verify_image_ui_inventory(
     game_roots: list[Path],
     candidate_discovery: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    return _verify_image_ui_inventory(work_dir, manifest_path, game_roots=game_roots,
+                                      candidate_discovery=candidate_discovery)
+
+
+def _verify_image_ui_inventory(
+    work_dir: Path, manifest_path: Path, *, game_roots: list[Path],
+    candidate_discovery: dict[str, Any] | None = None, checked_sources: _ImageSources | None = None,
+    previous_scope: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     policy = image_localization_policy(work_dir)
     inspection_only = policy["status"] == "inspection_requested"
     if inspection_only:
@@ -550,7 +561,7 @@ def verify_image_ui_inventory(
                     "omitting it cannot replace an already-bound scope"
                 )
     resolved, payload, region_count, sources = _validate_inventory(
-        work_dir, manifest_path, game_roots
+        work_dir, manifest_path, game_roots, checked_sources=checked_sources,
     )
     target_count = len(payload["assets"])
     coverage = payload["coverage"]
@@ -574,6 +585,11 @@ def verify_image_ui_inventory(
             str((roots[asset["source_root_index"]] / asset["relative_path"]).resolve()): asset["source_sha256"]
             for asset in payload["assets"]
         }
+        discovery_digest = stable_hash(candidate_discovery)
+        prior = previous_scope if incomplete else None
+        reusable = bool(prior and prior.get("candidate_discovery", {}).get("digest") == discovery_digest
+                        and prior.get("source_roots") == [str(root) for root in roots]
+                        and prior.get("derived_assets_digest") == sources.derived_digest)
         candidates = {}
         for entry in candidate_discovery["bound_local_assets"]:
             if (
@@ -581,6 +597,9 @@ def verify_image_ui_inventory(
                 or not isinstance(entry.get("path"), str) or not _is_sha256(entry.get("sha256"))
             ):
                 raise ConfigurationError("E_IMAGE_CANDIDATE_DISCOVERY_INVALID")
+            if reusable:
+                candidates[entry["path"]] = entry["sha256"]
+                continue
             path = Path(entry["path"])
             _require_derived_asset(path, entry["sha256"], sources)
             if (
@@ -599,7 +618,7 @@ def verify_image_ui_inventory(
         if any(candidates.get(path) != digest for path, digest in verified_sources.items()):
             raise ConfigurationError("E_IMAGE_CANDIDATE_SCOPE_MISMATCH")
         discovery_binding = {
-            "digest": stable_hash(candidate_discovery),
+            "digest": discovery_digest,
             "requested_scope": policy["requested_scope"],
             "bound_asset_count": len(candidates),
             "reported_candidate_asset_count": coverage["candidate_asset_count"],
@@ -634,7 +653,7 @@ def verify_image_ui_inventory(
 
 
 
-def _current_scope(work_dir: Path) -> dict[str, Any] | None:
+def _current_scope(work_dir: Path, *, checked_sources: _ImageSources | None = None) -> dict[str, Any] | None:
     path = work_dir / SCOPE_PATH
     if not path.is_file():
         return None
@@ -710,9 +729,12 @@ def _current_scope(work_dir: Path) -> dict[str, Any] | None:
             )
         ):
             return None
+        if checked_sources is not None and [str(root) for root in checked_sources.game_roots] != receipt["game_roots"]:
+            return None
         try:
             _, current, regions, sources = _validate_inventory(
                 work_dir, inventory, [Path(root) for root in receipt["game_roots"]],
+                checked_sources=checked_sources,
             )
         except (ConfigurationError, OSError, ValueError):
             return None
@@ -814,12 +836,20 @@ def verify_image_localization_results(
     *,
     game_roots: list[Path],
 ) -> dict[str, Any]:
-    require_image_localization_requested(work_dir)
-    scope = _current_scope(work_dir)
-    if scope is None or scope["status"] != "verified_targets":
-        raise ConfigurationError(
-            "E_IMAGE_SCOPE_REQUIRED: verify a current nonempty UI-image inventory first"
-        )
+    return _verify_image_localization_results(work_dir, inventory_path, result_path, game_roots=game_roots)
+
+
+def _verify_image_localization_results(
+    work_dir: Path, inventory_path: Path, result_path: Path, *, game_roots: list[Path],
+    draft_scope: dict[str, Any] | None = None, draft_root: Path | None = None,
+) -> dict[str, Any]:
+    policy = require_image_localization_requested(work_dir)
+    draft = draft_scope is not None
+    scope = draft_scope if draft else _current_scope(work_dir)
+    if (scope is None or scope["status"] != ("scope_incomplete" if draft else "verified_targets")
+            or scope["request_revision"] != policy["request_revision"] or scope["policy_digest"] != _policy_digest(policy)
+            or not scope["target_count"] or (draft and draft_root is None)):
+        raise ConfigurationError("E_IMAGE_SCOPE_REQUIRED: verify a current nonempty UI-image inventory first")
     inventory_resolved, inventory, _, source_bindings = _validate_inventory(
         work_dir, inventory_path, game_roots
     )
@@ -843,7 +873,8 @@ def verify_image_localization_results(
     if len(result["assets"]) != len(inventory_assets):
         raise ConfigurationError("E_IMAGE_LOCALIZATION_RESULT_INVALID: result coverage is incomplete")
     unreviewed_count = 0
-    user_acceptance = _current_user_acceptance(work_dir, scope)
+    user_acceptance = _current_user_acceptance(work_dir, scope) if not draft else None
+    review_statuses = {"pending"} if draft else _REVIEW_STATUSES
     output_digests: list[dict[str, str]] = []
     for source, localized in zip(inventory_assets, result["assets"], strict=True):
         fields = {
@@ -865,7 +896,7 @@ def verify_image_localization_results(
             or localized.get("source_sha256") != source["source_sha256"]
             or localized.get("width") != source["width"]
             or localized.get("height") != source["height"]
-            or localized.get("review_status") not in _REVIEW_STATUSES
+            or localized.get("review_status") not in review_statuses
         ):
             raise ConfigurationError("E_IMAGE_LOCALIZATION_RESULT_INVALID: result asset binding is invalid")
         expected_regions = [item["id"] for item in source["text_regions"]]
@@ -873,7 +904,7 @@ def verify_image_localization_results(
             raise ConfigurationError("E_IMAGE_LOCALIZATION_RESULT_INVALID: text-region coverage is incomplete")
         review_status = localized["review_status"]
         acceptance = localized.get("user_acceptance_evidence_sha256")
-        if review_status == "reviewed":
+        if draft or review_status == "reviewed":
             if acceptance != "":
                 raise ConfigurationError("E_IMAGE_LOCALIZATION_RESULT_INVALID: reviewed output has user override evidence")
         else:
@@ -889,8 +920,9 @@ def verify_image_localization_results(
                 )
         output_relative = _safe_relative(localized.get("output_path"))
         output = (work_dir / Path(output_relative)).resolve()
-        if not is_within(output, work_dir.resolve()) or not output.is_file():
-            raise ConfigurationError("E_IMAGE_LOCALIZATION_RESULT_INVALID: localized asset is missing")
+        if (not is_within(output, work_dir.resolve()) or not output.is_file()
+                or (draft and not is_within(output, draft_root))):
+            raise ConfigurationError("E_IMAGE_LOCALIZATION_RESULT_INVALID: localized asset is missing or outside its output scope")
         if not _is_sha256(localized.get("output_sha256")) or _sha256(output) != localized["output_sha256"]:
             raise ConfigurationError("E_IMAGE_LOCALIZATION_RESULT_INVALID: localized asset digest changed")
         integrity = localized.get("integrity")
@@ -926,19 +958,20 @@ def verify_image_localization_results(
         )
     receipt = {
         "schema": RESULT_ATTESTATION_SCHEMA,
-        "status": "complete",
+        "status": "awaiting_independent_review" if draft else "complete",
         "request_revision": scope["request_revision"],
         "inventory_sha256": scope["inventory_sha256"],
         "result_path": result_resolved.relative_to(work_dir.resolve()).as_posix(),
         "result_sha256": _sha256(result_resolved),
         "target_count": len(result["assets"]),
-        "reviewed_count": len(result["assets"]) - unreviewed_count,
+        "reviewed_count": 0 if draft else len(result["assets"]) - unreviewed_count,
         "user_accepted_unreviewed_count": unreviewed_count,
         "output_set_digest": stable_hash(output_digests),
         "outputs": output_digests,
         "issue_codes": [],
     }
-    _atomic_json(work_dir / RESULT_ATTESTATION_PATH, receipt)
+    receipt_path = result_resolved.with_suffix(".draft-attestation.json") if draft else work_dir / RESULT_ATTESTATION_PATH
+    _atomic_json(receipt_path, receipt)
     return receipt
 
 
