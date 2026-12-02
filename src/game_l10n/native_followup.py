@@ -151,14 +151,159 @@ def _candidate_segment(segment: Segment, row: dict[str, Any]) -> Segment:
     return replace(segment, metadata=metadata)
 
 
+def _merged_native_translation_successes(work_dir, segments, manifest_path, manifest):
+    from .native_pass import merge_native_pass
+
+    if manifest.get("pass_kind") != "translation":
+        raise NativeFollowupError("E_NATIVE_TRANSLATION_PASS_REQUIRED")
+    with TemporaryDirectory(dir=work_dir / ".game-l10n" / "native") as scratch:
+        merged = Path(scratch) / "merged.jsonl"
+        summary = merge_native_pass(work_dir, segments, merged, manifest_path=manifest_path)
+        return {row["target_id"]: row for row in _read_jsonl(merged) if row["status"] == "success"}, summary
+
+
+def _bound_translation_segments(work_dir, manifest_path, manifest):
+    from .formats import read_segments
+    from .native_pass import _manifest_task_segments
+
+    source = (work_dir / manifest["source_artifact"]).resolve()
+    _relative(work_dir, source)
+    if source.is_file():
+        segments = read_segments(source)
+        if (len(segments) == manifest["records"]
+                and stable_hash_sequence(asdict(row) for row in segments) == manifest["source_fingerprint"]):
+            return segments
+    return _manifest_task_segments(manifest_path, manifest)
+
+
+def verified_native_translation_sources(work_dir: Path, manifest_path: Path) -> dict[str, str]:
+    """Retain only bound, imported translation successes; untouched targets are not retained."""
+    from .native_pass import _load_task_manifest
+
+    _relative(work_dir, manifest_path)
+    manifest = _load_task_manifest(work_dir, manifest_path)
+    segments = _bound_translation_segments(work_dir, manifest_path, manifest)
+    successes, _ = _merged_native_translation_successes(work_dir, segments, manifest_path, manifest)
+    return {item.id: item.source for item in segments if item.id in successes}
+
+
+def _locked_native_review_sources(work_dir: Path, approved: Path) -> dict[str, str]:
+    from .formats import read_translation_results
+    from .native_review import _review_approval_path
+
+    locked = {}
+    for row in read_translation_results(approved):
+        if (row.status != "reviewed" or row.acceptance_authority != "reviewer"
+                or row.candidate_digest != stable_hash(row.text)
+                or not _review_approval_path(work_dir, row.segment_id, row.source, row.candidate_generation,
+                                             row.candidate_digest).is_file()):
+            raise NativeFollowupError("E_NATIVE_REVIEW_ACCEPTED_RESULT_INVALID")
+        locked[row.segment_id] = row.source
+    return locked
+
+
+def _pool_native_triage_candidates(
+    work_dir: Path, source: Path, manifests: list[Path], approved: Path, output: Path,
+) -> dict[str, Any]:
+    """Pool distinct admitted successes without changing candidate or source bindings."""
+    from .formats import read_segments
+    from .native_pass import _load_task_manifest
+    from .native_review import _review_candidate_locked
+
+    for path in (source, approved, output, *manifests):
+        _relative(work_dir, path)
+    if output.suffix != ".json" or output.exists() or not manifests:
+        raise NativeFollowupError("E_NATIVE_REVIEW_OUTPUT_INVALID")
+    locked = _locked_native_review_sources(work_dir, approved)
+
+    candidates: dict[str, Segment] = {}
+    for manifest_path in manifests:
+        manifest = _load_task_manifest(work_dir, manifest_path)
+        segments = _bound_translation_segments(work_dir, manifest_path, manifest)
+        successes, summary = _merged_native_translation_successes(work_dir, segments, manifest_path, manifest)
+        if not summary["complete"]:
+            raise NativeFollowupError("E_NATIVE_TRIAGE_POOL_PASS_INCOMPLETE")
+        for segment in segments:
+            if segment.id not in successes:
+                continue
+            candidate = _candidate_segment(segment, successes[segment.id])
+            if segment.id in candidates and candidates[segment.id] != candidate:
+                raise NativeFollowupError("E_NATIVE_TRIAGE_POOL_CONFLICT")
+            candidates[segment.id] = candidate
+
+    ordered = []
+    already_locked = 0
+    for original in read_segments(source):
+        if original.id not in candidates:
+            continue
+        candidate = candidates.pop(original.id)
+        if original.source != candidate.source:
+            raise NativeFollowupError("E_NATIVE_TRIAGE_POOL_INVENTORY_CHANGED")
+        if locked.get(original.id) == original.source or _review_candidate_locked(work_dir, candidate):
+            already_locked += 1
+        else:
+            ordered.append(asdict(candidate))
+    if candidates:
+        raise NativeFollowupError("E_NATIVE_TRIAGE_POOL_INVENTORY_CHANGED")
+    _atomic_json(output, {
+        "schema": "parr0t.native-review-queue.v1", "adjacency": "bound", "segments": ordered,
+    })
+    return {"input": _relative(work_dir, output), "records": len(ordered), "already_locked": already_locked}
+
+
+def _pool_residual_native_candidates(work_dir, cohort, manifests, excluded, output):
+    from .formats import read_segments
+    from .native_pass import _load_task_manifest
+    from .native_review import _review_candidate_locked
+
+    for path in (output, *manifests, *excluded):
+        _relative(work_dir, path)
+    if output.suffix != ".json" or output.exists():
+        raise NativeFollowupError("E_NATIVE_REVIEW_OUTPUT_INVALID")
+    targets = cohort["targets"]
+    surfaces = {target: surface for surface, ids in cohort["surface_groups"].items() for target in ids}
+
+    def matched_surface(segment):
+        digest = hashlib.sha256(segment.source.encode("utf-8")).hexdigest()
+        return digest if digest == surfaces.get(segment.id) == targets.get(segment.id) else None
+
+    reserved = {surface for path in excluded for segment in read_segments(path)
+                if (surface := matched_surface(segment))}
+    locked, selected = set(), {}
+    for manifest_path in manifests:
+        manifest = _load_task_manifest(work_dir, manifest_path)
+        segments = _bound_translation_segments(work_dir, manifest_path, manifest)
+        successes, _ = _merged_native_translation_successes(work_dir, segments, manifest_path, manifest)
+        for segment in segments:
+            if segment.id not in successes or not (surface := matched_surface(segment)):
+                continue
+            if surface in reserved or surface in locked:
+                continue
+            candidate = _candidate_segment(segment, successes[segment.id])
+            if _review_candidate_locked(work_dir, candidate):
+                selected.pop(surface, None)
+                locked.add(surface)
+            else:
+                selected.setdefault(surface, candidate)
+    if selected:
+        _atomic_json(output, {
+            "schema": "parr0t.native-review-queue.v1", "adjacency": "bound",
+            "segments": [asdict(candidate) for candidate in selected.values()],
+        })
+    return {"input": _relative(work_dir, output) if selected else None, "records": len(selected),
+            "already_locked": len(locked), "already_queued": len(reserved)}
+
+
 def collect_native_translation_candidates(
     work_dir: Path, source: Path, manifest_path: Path | None, output: Path, *,
     previous: Iterable[Path] = (), retry_cohort: Path | None = None,
     pending_output: Path | None = None,
+    recovery_integrity: dict[str, Any] | None = None,
+    retained_reviewed: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Freeze new validated successes, without advancing the retry ledger."""
     from .formats import read_segments
-    from .native_pass import _load_task_manifest, merge_native_pass
+    from .native_pass import _load_task_manifest
 
     previous = tuple(previous)
     binding = manifest_path if manifest_path is not None else retry_cohort
@@ -198,28 +343,95 @@ def collect_native_translation_candidates(
         summary = {"missing": 0, "complete": True}
     else:
         manifest = _load_task_manifest(work_dir, manifest_path)
-        if manifest.get("pass_kind") != "translation":
-            raise NativeFollowupError("E_NATIVE_TRANSLATION_PASS_REQUIRED")
-        with TemporaryDirectory(dir=work_dir / ".game-l10n" / "native") as scratch:
-            merged = Path(scratch) / "merged.jsonl"
-            summary = merge_native_pass(work_dir, segments, merged, manifest_path=manifest_path)
-            accepted_rows = {row["target_id"]: row for row in _read_jsonl(merged)
-                             if row["status"] == "success"}
+        accepted_rows, summary = _merged_native_translation_successes(work_dir, segments, manifest_path, manifest)
         candidates = {item.id: _candidate_segment(item, accepted_rows[item.id])
                       for item in segments if item.id in accepted_rows}
+    recovery_counts: dict[str, int] = {}
+    recovery_shapes: dict[str, int] = {}
+    recovery_hints: dict[str, str] = {}
+    if recovery_integrity is not None:
+        from unicodedata import normalize
+
+        from .review_selection import target_language_review_reasons
+        from .validators import _DEFAULT_PROTECTED_RE
+
+        target = recovery_integrity["target_language"]
+        for segment in segments:
+            policy = segment.metadata.get("delivery_integrity_recovery")
+            if not isinstance(policy, dict) or policy.get("target_language") != target:
+                raise NativeFollowupError("E_NATIVE_TRANSLATION_RECOVERY_SCOPE_INVALID")
+            if segment.id not in candidates:
+                continue
+            candidate = candidates[segment.id].metadata[CANDIDATE_METADATA_KEY]["text"]
+            codes = {
+                issue.code for issue in validate_integrity(
+                    segment, candidate, recovery_integrity.get("glossary", []),
+                    extra_patterns=recovery_integrity.get("extra_patterns"),
+                    max_length_ratio=recovery_integrity.get("max_length_ratio", 4.0),
+                )
+            }
+            codes.update(target_language_review_reasons(candidate, target, segment.metadata))
+            if codes:
+                del candidates[segment.id]
+                for code in codes:
+                    recovery_counts[code] = recovery_counts.get(code, 0) + 1
+                visible = _DEFAULT_PROTECTED_RE.sub(" ", segment.source)
+                normalized = normalize("NFKC", visible).strip()
+                if normalized and normalized != visible.strip():
+                    recovery_hints[segment.id] = normalized
+                visible = normalized
+                if not any(c.isalpha() for c in visible):
+                    shape = "protected_or_symbol_only_source"
+                elif any("\u3040" <= c <= "\u30ff" for c in visible):
+                    shape = "japanese_kana_source"
+                elif any("\u3400" <= c <= "\u9fff" for c in visible):
+                    shape = "cjk_without_kana_source"
+                elif all(not c.isalpha() or c.isascii() for c in visible):
+                    shape = "ascii_prose_or_latin_display_name"
+                else:
+                    shape = "other_alphabetic_source"
+                label = shape + ("_unchanged" if candidate == segment.source else "_changed")
+                recovery_shapes[label] = recovery_shapes.get(label, 0) + 1
     skipped = set()
     for path in previous:
         for item in read_segments(path):
             if candidates.get(item.id) != item or item.id in skipped:
                 raise NativeFollowupError("E_NATIVE_TRANSLATION_PREVIOUS_CANDIDATE_INVALID")
             skipped.add(item.id)
-    _atomic_jsonl(output, (asdict(item) for target, item in candidates.items() if target not in skipped))
-    result = {"review_input": _relative(work_dir, output), "new_candidates": len(candidates) - len(skipped),
+    retained_ids = (
+        {item.id for item in segments if retained_reviewed.get(item.id) == item.source}
+        if retained_reviewed else set()
+    )
+    if retained_reviewed is not None:
+        from .native_review import _review_candidate_locked
+
+        retained_ids.update(
+            item.id for item in candidates.values()
+            if item.id not in skipped and item.id not in retained_ids and _review_candidate_locked(work_dir, item)
+        )
+    omitted = skipped | retained_ids
+    _atomic_jsonl(output, (asdict(item) for target, item in candidates.items() if target not in omitted))
+    result = {"review_input": _relative(work_dir, output), "new_candidates": len(candidates.keys() - omitted),
               "previous_candidates": len(skipped), "missing": summary["missing"],
               "complete": summary["complete"]}
+    if retained_reviewed is not None:
+        result["retained_reviewed_targets"] = len(retained_ids)
+    if recovery_integrity is not None:
+        result["integrity_issue_counts"] = dict(sorted(recovery_counts.items()))
+        result["rejected_source_shapes"] = dict(sorted(recovery_shapes.items()))
+        result["normalized_visible_hints"] = len(recovery_hints)
     if pending_output is not None:
-        _atomic_jsonl(pending_output, (asdict(item) for item in segments if item.id not in candidates))
-        result.update(pending_input=_relative(work_dir, pending_output), pending_targets=len(segments) - len(candidates))
+        _atomic_jsonl(pending_output, (
+            asdict(replace(item, metadata={
+                **item.metadata, "delivery_integrity_recovery": {
+                    **item.metadata["delivery_integrity_recovery"],
+                    "normalized_visible_source_reference": recovery_hints[item.id],
+                },
+            }) if item.id in recovery_hints else item)
+            for item in segments if item.id not in candidates and item.id not in retained_ids
+        ))
+        result.update(pending_input=_relative(work_dir, pending_output),
+                      pending_targets=len(segments) - len(candidates.keys() | retained_ids))
     return result
 
 

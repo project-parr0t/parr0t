@@ -109,7 +109,7 @@ class OmpIsolationTests(unittest.TestCase):
         launch = payload["launch_contract"]
         self.assertEqual(launch["message_isolation"], self.proof)
         marker = "PARR0T_OMP_RELAY=" + relay.relative_to(self.root).as_posix()
-        self.assertEqual(step["relay"]["prompt"], marker)
+        self.assertEqual(step["relay"]["prompt"].splitlines()[0], marker)
         self.assertEqual(launch["relay_prompt_line"], marker)
         self.assertEqual(launch["worker_prompt_line"], marker)
         transport = step["relay"]["tool_transport"]

@@ -73,12 +73,50 @@ class NativeFollowupTests(unittest.TestCase):
             self.assertEqual([item.id for item in read_segments(failed)], ["failed"])
             self.assertTrue(summary["complete"])
             self.assertEqual([item.id for item in read_segments(second)], ["next"])
+            from game_l10n.native_followup import verified_native_translation_sources
+
+            pending = root / "still-pending.jsonl"
+            fresh = root / "excluding-approved.jsonl"
+            retained = collect_native_translation_candidates(
+                root, source, manifest, fresh, pending_output=pending,
+                retained_reviewed={"ready": "Source", "failed": "Different source"},
+            )
+            self.assertEqual((retained["new_candidates"], retained["retained_reviewed_targets"]), (1, 1))
+            self.assertEqual([item.id for item in read_segments(fresh)], ["next"])
+            self.assertEqual([item.id for item in read_segments(pending)], ["failed"])
+            self.assertEqual(verified_native_translation_sources(root, manifest),
+                             {"ready": "Source", "next": "Source"})
             stale = asdict(read_segments(first)[0])
             stale["metadata"][CANDIDATE_METADATA_KEY]["text"] = "Edited"
             _write_jsonl(root / "stale.jsonl", [stale])
             with self.assertRaisesRegex(ValueError, "E_NATIVE_TRANSLATION_PREVIOUS_CANDIDATE_INVALID"):
                 collect_native_translation_candidates(root, source, manifest, root / "invalid.jsonl",
                                                       previous=(root / "stale.jsonl",))
+
+            from game_l10n.formats import write_results
+            from game_l10n.native_followup import _pool_native_triage_candidates
+            from game_l10n.native_review import _lock_review_approvals
+            from game_l10n.models import TranslationResult
+
+            approved = root / "approved.json"
+            locked = TranslationResult("ready", "Source", "Revised", "reviewed",
+                                       acceptance_authority="reviewer", candidate_generation=2,
+                                       candidate_digest=stable_hash("Revised"))
+            _lock_review_approvals(root, [locked])
+            write_results(approved, [locked])
+            pool = root / "triage.json"
+            counts = _pool_native_triage_candidates(root, source, [manifest, manifest], approved, pool)
+            self.assertEqual((counts["records"], counts["already_locked"]), (1, 1))
+            self.assertEqual(read_segments(pool), read_segments(second))
+
+            _lock_review_approvals(root, [TranslationResult(
+                "ready", "Source", "Translation", "reviewed", acceptance_authority="reviewer",
+                candidate_generation=1, candidate_digest=stable_hash("Translation"),
+            )])
+            exact = root / "excluding-locked.jsonl"
+            retained = collect_native_translation_candidates(root, source, manifest, exact, retained_reviewed={})
+            self.assertEqual((retained["new_candidates"], retained["retained_reviewed_targets"]), (1, 1))
+            self.assertEqual([item.id for item in read_segments(exact)], ["next"])
 
     def test_frozen_subset_keeps_root_lineage_and_historical_success_policy(self) -> None:
         from game_l10n.content_source_policy import (
