@@ -6,6 +6,7 @@ file existence, transport success, or a missing judge response.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import time
 from collections import Counter
@@ -51,6 +52,7 @@ _REVIEW_APPROVALS = Path(".game-l10n/native/review-approvals")
 _JAPANESE_REOPEN = "reopened_japanese_mixed"
 _PACKAGED_DRAFT_REVIEW = "packaged_draft_review"
 _LANGUAGE_REPAIR = "language_integrity_repair"
+_HELD_APPROVAL_CONFIRMATION = "held_approval_confirmation"
 _REVIEW_FOLLOWUP_CACHE = Path(".game-l10n/native/review-followup-cache")
 _REVIEW_ROUTES = {
     "review": {"escalation", "confirmation", "judge_fallback", "advisory_confirmation"},
@@ -102,6 +104,36 @@ def _issue_review_queue(
     """Attest the exact collected rows, independently of the user-supplied queue path."""
     if not segments:
         return
+    # Issuance must obey the same ancestry contract as admission. Otherwise an
+    # immutable successor can supersede its parent while never being resumable.
+    if route not in _REVIEW_PARENTS:
+        raise ValueError("E_NATIVE_REVIEW_EVIDENCE_INVALID")
+    ancestors = {}
+    for segment in segments:
+        current_route, parent = route, parents.get(segment.id)
+        seen = set()
+        while current_route != "escalation":
+            if not isinstance(parent, str) or parent in seen:
+                raise ValueError("E_NATIVE_REVIEW_EVIDENCE_INVALID")
+            seen.add(parent)
+            if parent not in ancestors:
+                try:
+                    ancestor = json.loads(_review_receipt_path(work_dir, parent).read_bytes())
+                except (OSError, ValueError):
+                    raise ValueError("E_NATIVE_REVIEW_EVIDENCE_INVALID") from None
+                if (not isinstance(ancestor, dict) or stable_hash(ancestor) != parent
+                        or ancestor.get("schema") != "parr0t.native-review-queue.v1"
+                        or not isinstance(ancestor.get("entries"), dict)):
+                    raise ValueError("E_NATIVE_REVIEW_EVIDENCE_INVALID")
+                ancestors[parent] = ancestor
+            ancestor = ancestors[parent]
+            entry = ancestor["entries"].get(segment.id)
+            if (ancestor.get("route") not in _REVIEW_PARENTS[current_route]
+                    or not isinstance(entry, dict)):
+                raise ValueError("E_NATIVE_REVIEW_EVIDENCE_INVALID")
+            current_route, parent = ancestor["route"], entry.get("parent")
+        if parent is not None:
+            raise ValueError("E_NATIVE_REVIEW_EVIDENCE_INVALID")
     receipt = {
         "schema": "parr0t.native-review-queue.v1",
         "route": route,
@@ -128,75 +160,115 @@ def _issue_review_queue(
 
 
 def _review_admission(
-    work_dir: Path, segments: list[Segment], routing: dict[str, Any], *, stage: str,
+    work_dir: Path, segments: list[Segment], routing: dict[str, Any], *, stage: str | None,
     queue_routes: dict[str, str] | None = None,
+    queue_ancestry: dict[str, frozenset[str]] | None = None,
+    require_receipts: bool = False,
+    diagnostics: list[dict[str, Any]] | None = None,
 ) -> dict[str, dict[str, int]]:
-    _require_candidate_bindings(segments, "rewrite")
+    def record(gate, category, key=None, **details):
+        if diagnostics is not None:
+            try:
+                receipt = _review_receipt_path(work_dir, key).relative_to(work_dir).as_posix()
+            except (OSError, ValueError):
+                receipt = None
+            if gate.startswith("queue.ancestry."):
+                details.setdefault("queue_route", route)
+                details.setdefault("ancestry_child_route", previous_route)
+            diagnostics.append({"gate": gate, "category": category, "receipt": receipt, **details})
+
+    def invalid(gate, category, key=None, *, code="E_NATIVE_REVIEW_EVIDENCE_INVALID", **details):
+        record(gate, category, key, **details)
+        raise ValueError(code)
+
+    try:
+        _require_candidate_bindings(segments, "rewrite")
+    except (KeyError, TypeError, ValueError, AttributeError, ConfigurationError):
+        record("queue.candidate_binding", "invalid_row")
+        raise
     route_counts: Counter[str] = Counter()
     reason_counts: Counter[str] = Counter()
     receipts: dict[str, dict[str, Any]] = {}
+    route = previous_route = None
 
-    def load(key: str) -> dict[str, Any]:
+    def load(key: str, *, ancestor=False) -> dict[str, Any]:
+        prefix = "queue.ancestry.receipt" if ancestor else "queue.receipt"
         if key not in receipts:
-            path = _review_receipt_path(work_dir, key)
+            try:
+                path = _review_receipt_path(work_dir, key)
+            except (OSError, ValueError):
+                invalid(prefix + ".path", "ancestry" if ancestor else "receipt_path", key)
             try:
                 receipt = json.loads(path.read_text(encoding="utf-8"))
             except (OSError, ValueError):
-                raise ValueError("E_NATIVE_REVIEW_EVIDENCE_INVALID") from None
-            if (not isinstance(receipt, dict) or stable_hash(receipt) != key
-                    or receipt.get("schema") != "parr0t.native-review-queue.v1"
+                invalid(prefix + ".content", "ancestry" if ancestor else "receipt_content", key)
+            if not isinstance(receipt, dict):
+                invalid(prefix + ".schema", "ancestry" if ancestor else "receipt_schema", key)
+            if stable_hash(receipt) != key:
+                invalid(prefix + ".sha256", "receipt_hash", key)
+            if (receipt.get("schema") != "parr0t.native-review-queue.v1"
                     or not isinstance(receipt.get("entries"), dict)
                     or not isinstance(receipt.get("route"), str)
                     or receipt["route"] not in _REVIEW_PARENTS):
-                raise ValueError("E_NATIVE_REVIEW_EVIDENCE_INVALID")
+                invalid(prefix + ".schema", "ancestry" if ancestor else "receipt_schema", key)
             receipts[key] = receipt
         return receipts[key]
 
-    def entry(receipt: dict[str, Any], target: str) -> dict[str, Any]:
+    def entry(receipt: dict[str, Any], target: str, key: str, *, ancestor=False) -> dict[str, Any]:
         value = receipt["entries"].get(target)
         if not isinstance(value, dict):
-            raise ValueError("E_NATIVE_REVIEW_EVIDENCE_INVALID")
+            invalid("queue.ancestry.entry" if ancestor else "queue.receipt.entry",
+                    "ancestry" if ancestor else "queue_signature", key)
         return value
 
     for segment in segments:
-        if not routing.get("review_triagers"):
+        if not routing.get("review_triagers") and not require_receipts:
             route_counts["no_triage" if stage != "review-triage" else "triage"] += 1
             continue
         if stage == "review-triage":
             if REVIEW_STATE_KEY in segment.metadata:
-                raise ValueError("E_NATIVE_REVIEW_TRIAGE_INPUT_INVALID")
+                invalid("queue.triage_input", "invalid_row", code="E_NATIVE_REVIEW_TRIAGE_INPUT_INVALID")
             route_counts["triage"] += 1
             continue
         state = segment.metadata.get(REVIEW_STATE_KEY)
         key = state.get("queue_receipt") if isinstance(state, dict) else None
         if not isinstance(key, str):
-            raise ValueError("E_NATIVE_REVIEW_EVIDENCE_REQUIRED")
+            invalid("queue.receipt.required", "receipt_path", code="E_NATIVE_REVIEW_EVIDENCE_REQUIRED")
         receipt = load(key)
         route = receipt.get("route")
         unsealed = replace(segment, metadata={
             **segment.metadata,
             REVIEW_STATE_KEY: {k: v for k, v in state.items() if k != "queue_receipt"},
         })
-        current = entry(receipt, segment.id)
-        if (route not in _REVIEW_ROUTES[stage]
-                or current.get("binding") != stable_hash(asdict(unsealed))):
-            raise ValueError("E_NATIVE_REVIEW_EVIDENCE_INVALID")
+        current = entry(receipt, segment.id, key)
+        if stage is not None and route not in _REVIEW_ROUTES[stage]:
+            invalid("queue.route", "queue_route", key)
+        if current.get("binding") != stable_hash(asdict(unsealed)):
+            invalid("queue.signature", "queue_signature", key)
         parent = current.get("parent")
         previous_route = route
         seen = {key}
         while previous_route != "escalation":
             if not isinstance(parent, str) or parent in seen:
-                raise ValueError("E_NATIVE_REVIEW_EVIDENCE_INVALID")
+                invalid("queue.ancestry.parent", "ancestry", key, queue_route=route,
+                        ancestry_child_route=previous_route,
+                        ancestry_failure="cycle" if isinstance(parent, str) and parent in seen else "missing_parent")
             seen.add(parent)
-            ancestor = load(parent)
+            ancestor = load(parent, ancestor=True)
             if ancestor["route"] not in _REVIEW_PARENTS[previous_route]:
-                raise ValueError("E_NATIVE_REVIEW_EVIDENCE_INVALID")
+                invalid("queue.ancestry.route", "ancestry", parent, queue_route=route,
+                        ancestry_child_route=previous_route, ancestry_parent_route=ancestor["route"],
+                        allowed_parent_routes=sorted(_REVIEW_PARENTS[previous_route]))
             previous_route = ancestor["route"]
-            parent = entry(ancestor, segment.id).get("parent")
+            ancestor_key = parent
+            parent = entry(ancestor, segment.id, ancestor_key, ancestor=True).get("parent")
         if parent is not None:
-            raise ValueError("E_NATIVE_REVIEW_EVIDENCE_INVALID")
+            invalid("queue.ancestry.root", "ancestry", key, queue_route=route,
+                    ancestry_child_route=previous_route, ancestry_failure="root_has_parent")
         if queue_routes is not None:
             queue_routes[segment.id] = route
+        if queue_ancestry is not None:
+            queue_ancestry[segment.id] = frozenset(seen)
         route_counts[route] += 1
         reason_counts.update(reason for reason in state["metadata"].get("strong_review_reasons", ())
                              if reason in _SELECTION_REASONS)
@@ -211,15 +283,221 @@ def _review_approval_path(
     )
 
 
+def _approval_context(segment):
+    from dataclasses import fields
+
+    metadata = {key: value for key, value in segment.metadata.items()
+                if key not in {CANDIDATE_METADATA_KEY, REVIEW_STATE_KEY}}
+    return {field.name: stable_hash(metadata if field.name == "metadata" else getattr(segment, field.name))
+            for field in fields(segment)}
+
+
+_CONTEXT_METADATA_FIELDS = (
+    "parr0t_focused_context", "parr0t_context_fragment_id", "delivery_context",
+    "text_type", "ui_slot_role", "source_language_authority", "terminology_concept_ids",
+    "source_location", "file", "storage_role", "display_binding_id",
+    "display_scope_evidence", "display_projection_of",
+    "dialogue_tone_priority",
+)
+_CONTEXT_FOCUS_FIELDS = (
+    "localization_context", "narrative_context", "functional_context", "knowledge_context",
+    "relevant_reference_cues", "character", "glossary",
+)
+
+# Only Core's typed preparation flag is construction-only. Unknown SDK/authored
+# metadata is deliberately not classified by spelling, prefixes or truthiness.
+_CONTEXT_WORKFLOW_FIELDS = {"dialogue_tone_priority": bool}
+_CONTEXT_REVIEW_ENRICHMENT_FIELDS = frozenset({
+    "parr0t_focused_context", "parr0t_context_fragment_id",
+})
+
+
+def _context_physical_locator(metadata):
+    """Resolve exact SDK positions, never target IDs or source-text equality."""
+    file = metadata.get("file")
+    positions = []
+    for name in ("source_location", "location"):
+        if name not in metadata:
+            continue
+        location = metadata[name]
+        if isinstance(location, dict):
+            local_file = location.get("file", file)
+            if file is not None and local_file != file:
+                return None
+            file = local_file
+            path = location.get("path")
+            if (not isinstance(path, list) or not path
+                    or any(not (isinstance(part, str) and bool(part)
+                               or type(part) is int and part >= 0) for part in path)):
+                return None
+            location = "/" + "/".join(str(part).replace("~", "~0").replace("/", "~1") for part in path)
+        if not isinstance(location, str) or not location or location != location.strip():
+            return None
+        # SDKs use field paths and typed offsets, optionally with exact nested
+        # projections. An arbitrary opaque string is not a physical position.
+        base = location.partition("#")[0]
+        scheme, separator, offset = base.partition(":")
+        if not (base.startswith("/") and len(base) > 1
+                or separator and scheme.isidentifier() and offset.isascii() and offset.isdecimal()):
+            return None
+        positions.append(location)
+    if (not isinstance(file, str) or not file.strip() or not positions
+            or any(position != positions[0] for position in positions[1:])):
+        return None
+    if "source_root_index" in metadata:
+        index = metadata["source_root_index"]
+        if type(index) is not int or index < 0:
+            return None
+    return file, positions[0]
+
+
+def _current_context_applicable(original, current, *, sealed_source_scope=False, current_source_verified=False):
+    """Compare authored facts directionally without rewriting either record.
+
+    ``sealed_source_scope`` is supplied only after reconstructing the exact
+    result from an admitted, manifest-bound, sealed strong review. That original
+    authored review scope is stronger evidence than a fragment reference: a
+    copied reference or a self-declared workset never establishes it.
+    """
+    from dataclasses import fields
+
+    if any(getattr(original, field.name) != getattr(current, field.name)
+           for field in fields(original) if field.name != "metadata"):
+        return False
+    left, right = original.metadata, current.metadata
+    changed = {name for name in left.keys() | right.keys()
+               if name not in {CANDIDATE_METADATA_KEY, REVIEW_STATE_KEY}
+               and (name not in left or name not in right or stable_hash(left[name]) != stable_hash(right[name]))}
+    if not changed:
+        return True
+    # A richer approved review can apply to a raw record only when the actual
+    # current reader and the immutable original scope are independently bound.
+    if not sealed_source_scope or not current_source_verified:
+        return False
+    location = _context_physical_locator(left)
+    evidence = left.get("display_scope_evidence")
+    if (location is None or location != _context_physical_locator(right)
+            or not isinstance(left.get("storage_role"), str) or not left["storage_role"]
+            or left.get("display_binding_id") != original.id
+            or not isinstance(evidence, dict) or evidence.get("kind") != "positive_display_binding"
+            or evidence.get("source_sha256") != hashlib.sha256(original.source.encode("utf-8")).hexdigest()):
+        return False
+    # These remain exact, including absence. No change in physical identity,
+    # display projection, storage, conditions, source authority or unknown facts
+    # can be hidden by the optional enrichment/workflow classification below.
+    for name in changed:
+        if name in _CONTEXT_WORKFLOW_FIELDS:
+            expected_type = _CONTEXT_WORKFLOW_FIELDS[name]
+            if any(name in metadata and type(metadata[name]) is not expected_type for metadata in (left, right)):
+                return False
+        elif name not in _CONTEXT_REVIEW_ENRICHMENT_FIELDS:
+            return False
+    if "parr0t_focused_context" in changed:
+        before = left.get("parr0t_focused_context")
+        after = right.get("parr0t_focused_context", {})
+        # Only the fixed optional top-level projection may be absent in raw
+        # inventory. Any present contradictory fact (including nested changes)
+        # or unknown authored focus field remains held.
+        if (not isinstance(before, dict) or not before or not isinstance(after, dict)
+                or not set(before).issubset(_CONTEXT_FOCUS_FIELDS)
+                or any(name not in before or stable_hash(value) != stable_hash(before[name]) for name, value in after.items())):
+            return False
+    if "parr0t_context_fragment_id" in changed:
+        # References are provenance locators, never proof. Omission is allowed
+        # under the stronger sealed scope; a newly copied/replaced ID is not.
+        if ("parr0t_context_fragment_id" in right
+                or not isinstance(left.get("parr0t_context_fragment_id"), str)
+                or not left["parr0t_context_fragment_id"]):
+            return False
+    return True
+
+
+def _context_metadata_changes(before, after):
+    """Classify held changes without exposing arbitrary metadata names or values."""
+    missing = object()
+    left, right = before.metadata, after.metadata
+    changed = {name for name in _CONTEXT_METADATA_FIELDS
+               if left.get(name, missing) != right.get(name, missing)}
+    if any(left.get(name, missing) != right.get(name, missing)
+           for name in left.keys() | right.keys()
+           if name not in _CONTEXT_METADATA_FIELDS and name not in {CANDIDATE_METADATA_KEY, REVIEW_STATE_KEY}):
+        changed.add("other")
+    left_focus, right_focus = left.get("parr0t_focused_context"), right.get("parr0t_focused_context")
+    if isinstance(left_focus, dict) and isinstance(right_focus, dict):
+        changed.update("parr0t_focused_context." + name for name in _CONTEXT_FOCUS_FIELDS
+                       if left_focus.get(name, missing) != right_focus.get(name, missing))
+    return changed
+
+
+def _triage_decision_valid(receipt):
+    decision = receipt.get("collector_decision")
+    if not isinstance(decision, dict):
+        return False
+    return (decision.get("schema") == "parr0t.triage-acceptance-decision.v1"
+            and decision.get("result_sha256") == receipt.get("result_sha256")
+            and decision.get("context") == receipt.get("context")
+            and decision.get("manifest_fingerprint") == receipt.get("provenance", {}).get("manifest_fingerprint")
+            and decision.get("verdict") == "ok" and decision.get("escalation_reasons") == []
+            and decision.get("integrity_passed") is True and decision.get("language_passed") is True
+            and isinstance(decision.get("policy"), dict)
+            and set(decision["policy"]) == {"sample_percent", "high_risk_categories", "routing", "target_language",
+                "glossary", "extra_patterns", "max_length_ratio", "reference_cues", "dialogue_contexts", "primary_translator"}
+            and all(isinstance(value, str) and len(value) == 64 for value in decision["policy"].values())
+            and isinstance(decision.get("route"), dict) and bool(decision["route"].get("provider"))
+            and bool(decision["route"].get("model")))
+
+
+def _review_approval_state(work_dir, row, *, segment=None, match_result=True):
+    path = _review_approval_path(work_dir, row.segment_id, row.source, row.candidate_generation, row.candidate_digest)
+    if not path.exists():
+        return "missing", None
+    try:
+        receipt = json.loads(path.read_bytes())
+        if not isinstance(receipt, dict):
+            return "invalid_receipt", None
+        if row.candidate_digest != stable_hash(row.text):
+            return "invalid_receipt", None
+        if receipt.get("schema") == "parr0t.native-review-approval.v1":
+            if (set(receipt) - {"schema", "dialogue_tone_binding"}
+                    or (match_result and "dialogue_tone_binding" in receipt
+                        and receipt["dialogue_tone_binding"] != stable_hash(row.to_dict()))):
+                return "invalid_receipt", None
+            return "legacy_context_held", receipt
+        unsigned = {key: value for key, value in receipt.items() if key != "receipt_sha256"}
+        candidate = {"target_id": row.segment_id, "source_sha256": hashlib.sha256(row.source.encode("utf-8")).hexdigest(),
+                     "generation": row.candidate_generation, "digest": row.candidate_digest}
+        context = receipt.get("context")
+        if (receipt.get("schema") != "parr0t.native-review-approval.v2"
+                or receipt.get("receipt_sha256") != stable_hash(unsigned)
+                or receipt.get("candidate") != candidate
+                or not isinstance(context, dict) or context.get("id") != stable_hash(row.segment_id)
+                or context.get("source") != stable_hash(row.source)
+                or not isinstance(receipt.get("provenance"), dict) or not receipt["provenance"].get("kind")
+                or not isinstance(receipt.get("result_sha256"), str) or len(receipt["result_sha256"]) != 64
+                or (match_result and receipt.get("result_sha256") != stable_hash(row.to_dict()))):
+            return "invalid_receipt", None
+        if ((receipt["provenance"].get("review_tier") == "triage" or "collector_decision" in receipt)
+                and not _triage_decision_valid(receipt)):
+            return "invalid_receipt", None
+        if segment is not None and context != _approval_context(segment):
+            return "context_mismatch_held", receipt
+        return "valid", receipt
+    except (OSError, ValueError, TypeError):
+        return "invalid_receipt", None
+
+
 def _review_candidate_locked(work_dir: Path, segment: Segment) -> bool:
     candidate = segment.metadata[CANDIDATE_METADATA_KEY]
     saved = segment.metadata.get(REVIEW_STATE_KEY, {})
     if (saved.get("metadata", {}).get(_JAPANESE_REOPEN) is True
             and JAPANESE_MIXED_REASON in target_language_review_reasons(candidate["text"], "ko", segment.metadata)):
         return False
-    return _review_approval_path(
-        work_dir, segment.id, segment.source, candidate["generation"], candidate["digest"],
-    ).is_file()
+    state, _ = _review_approval_state(work_dir, _bound_result(segment), segment=segment, match_result=False)
+    if state in {"legacy_context_held", "context_mismatch_held"}:
+        raise ValueError("E_NATIVE_REVIEW_APPROVAL_CONTEXT_HELD")
+    if state == "invalid_receipt":
+        raise ValueError("E_NATIVE_REVIEW_APPROVAL_RECEIPT_INVALID")
+    return state == "valid"
 
 
 def _last_review_attempt(result: TranslationResult) -> AttemptRecord | None:
@@ -298,6 +576,50 @@ def _dialogue_tone_route(result, scope, stage, models, model_limits):
     if cap is not None and _review_model_call_counts(result, model, models)[0] >= cap:
         return ""
     return route
+
+
+def _primary_fallback_route(result, scope, stage, models, model_limits):
+    primary, fallback = scope["model"], scope["fallback_model"]
+    bindings = {scope["provider"]: primary, scope["rewrite_provider"]: primary,
+                scope["fallback_provider"]: fallback}
+    if any(models.get(provider) != model for provider, model in bindings.items()):
+        return None
+    failed = any(a.model == primary and a.operational is not True
+                 and a.candidate_generation >= scope["generation"]
+                 and (a.stage in JUDGE_STAGES or a.stage == "review-rewrite")
+                 and a.status in {"error", "refused"} for a in result.attempts)
+    primary_cap = min(scope["max_calls"], (model_limits or {}).get(primary, scope["max_calls"]))
+    use_fallback = failed or _review_model_call_counts(result, primary, models)[0] >= primary_cap
+    model = fallback if use_fallback else primary
+    cap = min(scope["max_calls"], (model_limits or {}).get(model, scope["max_calls"]))
+    if _review_model_call_counts(result, model, models)[0] >= cap:
+        return ""
+    return (scope["fallback_provider"] if use_fallback else
+            scope["rewrite_provider"] if stage == "review-rewrite" else scope["provider"])
+
+
+def _replan_packaged_primary(work_dir, segment, result, *, primary, rewriter, fallback, models):
+    old = result.metadata.get(_PACKAGED_DRAFT_REVIEW)
+    if not old or old.get("kind") == "dialogue-tone":
+        return segment
+    if old.get("kind") == "primary-fallback" and (old["provider"], old["model"]) == (primary, models[primary]):
+        return segment
+    previous = segment.metadata[REVIEW_STATE_KEY]["queue_receipt"]
+    receipt = json.loads(_review_receipt_path(work_dir, previous).read_text(encoding="utf-8"))
+    scope = {**old, "kind": "primary-fallback", "provider": primary, "model": models[primary],
+             "rewrite_provider": rewriter, "fallback_provider": fallback,
+             "fallback_model": models[fallback], "generation": result.candidate_generation,
+             "previous_binding": {"provider": old["provider"], "model": old["model"], "receipt": previous},
+             "authorization": "user_requested_primary_replan"}
+    result.metadata[_PACKAGED_DRAFT_REVIEW] = scope
+    segment = replace(segment, metadata={**segment.metadata, _PACKAGED_DRAFT_REVIEW: scope})
+    segment = _pending_segment(segment, result)
+    parent = receipt["entries"][segment.id]["parent"]
+    _issue_review_queue(work_dir, [segment], receipt["route"], previous,
+                        {segment.id: parent} if parent is not None else {})
+    _atomic_json(_queue_transition_path(work_dir, segment.id, previous),
+                 {"first_successor": segment.metadata[REVIEW_STATE_KEY]["queue_receipt"]})
+    return segment
 
 
 def _tone_dialogue(segment):
@@ -412,7 +734,7 @@ def _replan_dialogue_tone_pending(segments, models, predecessor):
     return planned
 
 
-def _dialogue_tone_history(work_dir, paths, routing, history=None):
+def _dialogue_tone_history(work_dir, paths, routing, history=None, *, audit_all_review_routes=False):
     """Read explicitly located checkpoint evidence without upgrading old receipts."""
     from .native_pass import (
         _imported_native_waves, _load_review_split_chain, _native_control_plan_fingerprint,
@@ -420,7 +742,8 @@ def _dialogue_tone_history(work_dir, paths, routing, history=None):
     )
 
     if history is None:
-        history = {"scopes": {}, "manifests": {}, "approvals": {}, "paths": {}}
+        history = {"scopes": {}, "manifests": {}, "approvals": {}, "paths": {},
+                   "route_counts": Counter(), "unproven_policy_candidates": {}}
     pending = [(path, None) for path in paths]
     while pending:
         path, expected = pending.pop()
@@ -433,16 +756,42 @@ def _dialogue_tone_history(work_dir, paths, routing, history=None):
         if expected is not None and digest != expected:
             raise ValueError("E_DIALOGUE_TONE_CHECKPOINT_EVIDENCE_REQUIRED")
         history["paths"][path] = digest
-        if manifest.get("pass_kind") != "review" or manifest.get("execution_contract", {}).get("review_tier") != "strong":
+        tier = manifest.get("execution_contract", {}).get("review_tier")
+        if manifest.get("pass_kind") != "review" or (tier != "strong" and not audit_all_review_routes):
             raise ValueError("E_DIALOGUE_TONE_CHECKPOINT_EVIDENCE_REQUIRED")
         source = work_dir / manifest["source_artifact"]
         if source.resolve() != source or not source.is_relative_to(work_dir):
             raise ValueError("E_DIALOGUE_TONE_CHECKPOINT_EVIDENCE_REQUIRED")
-        segments = read_segments(source)
+        construction = {} if audit_all_review_routes else None
+        # Core split sources are exact serialized Segment JSONL. The generic
+        # reader can infer neighbors at blank seams; that is not their original
+        # authored context and must never replace the manifest-bound values.
+        if (manifest.get("review_split") or {}).get("depth", 0):
+            segments = [Segment(**row) for row in _read_jsonl(source)]
+            if construction is not None:
+                construction = {s.id: {"scope": "manifest_serialized", "previous": "serialized_bound",
+                                       "next": "serialized_bound"} for s in segments}
+        else:
+            # Capture the actual reader's construction, not a guess from the
+            # resulting strings (an explicit neighbor can equal an inferred one).
+            segments = read_segments(source, context_provenance=construction)
         if (len(segments) != manifest["records"]
                 or stable_hash_sequence(asdict(s) for s in segments) != manifest["source_fingerprint"]):
             raise ValueError("E_DIALOGUE_TONE_CHECKPOINT_EVIDENCE_REQUIRED")
-        _review_admission(work_dir, segments, routing, stage="review")
+        if construction is not None:
+            history.setdefault("context_construction", {}).update(
+                (id(segment), construction[segment.id]) for segment in segments)
+        route_kind = "strong" if tier == "strong" else "triage" if tier == "triage" else "unspecified_review"
+        history["route_counts"][route_kind] += 1
+        if tier != "strong":
+            # The historical manifest binds the tier and candidate, not the
+            # collector's sampling/risk/context policy. An OK alone cannot
+            # establish that escalation was unnecessary under that policy.
+            history["manifests"][digest] = {s.id: s for s in segments}
+            for segment in segments:
+                history.setdefault("unproven_policy_candidates", {}).setdefault(segment.id, []).append(segment)
+            continue
+        _review_admission(work_dir, segments, routing, stage="review", require_receipts=True)
         by_id = {s.id: s for s in segments}
         history["manifests"][digest] = by_id
         for segment in segments:
@@ -464,8 +813,28 @@ def _dialogue_tone_history(work_dir, paths, routing, history=None):
                    for wave in waves):
             continue
         _imported_native_waves(work_dir, path, manifest)
-        if _load_review_split_chain(work_dir, path, _native_control_plan_fingerprint(manifest)) is not None:
-            continue
+        chain = _load_review_split_chain(work_dir, path, _native_control_plan_fingerprint(manifest))
+        if chain is not None:
+            # A sealed failed-subset split is preserved review evidence, not a
+            # reason to discard every OK in its root. Use the normal merged
+            # reader so cumulative semantic ordinals remain exactly as collected.
+            descendants = [work_dir / relative for relative in chain["manifests"][1:]]
+            sealed = True
+            for child_path in descendants:
+                child = _load_task_manifest(work_dir, child_path)
+                if (child.get("route_binding") != manifest.get("route_binding")
+                        or child.get("execution_contract", {}).get("review_tier") != tier):
+                    raise ValueError("E_DIALOGUE_TONE_CHECKPOINT_EVIDENCE_REQUIRED")
+                child_waves = {task["wave"] for task in child["tasks"]}
+                if not all(_wave_receipt_path(work_dir, child,
+                        [task for task in child["tasks"] if task["wave"] == wave], wave).is_file()
+                           for wave in child_waves):
+                    sealed = False
+                    break
+                _imported_native_waves(work_dir, child_path, child)
+            if not sealed:
+                continue
+            pending.extend((child_path, None) for child_path in descendants)
         # The standard reader validates immutable task/shard/provenance bindings;
         # its only output goes to disposable scratch, never the checkpoint.
         with TemporaryDirectory() as directory:
@@ -478,8 +847,24 @@ def _dialogue_tone_history(work_dir, paths, routing, history=None):
     return history
 
 
-def _historical_dialogue_tone_input(row, history):
+def _proof_failure(diagnostics, reason):
+    if diagnostics is not None:
+        diagnostics.add(reason)
+
+
+def _proof_identity_failures(row, before, diagnostics):
+    for name in ("source", "text", "candidate_generation", "candidate_digest", "translator"):
+        if getattr(row, name) != getattr(before, name):
+            _proof_failure(diagnostics, "candidate_" + name + "_mismatch")
+    for name in ("content_provenance", "content_provenance_lineage", "delivery_context_fingerprint", "packaged_draft_review"):
+        if row.metadata.get(name) != before.metadata.get(name):
+            _proof_failure(diagnostics, "metadata_" + name + "_mismatch")
+
+
+def _historical_dialogue_tone_input(row, history, *, diagnostics=None):
     matches = []
+    if not history["approvals"].get(row.segment_id):
+        _proof_failure(diagnostics, "no_sealed_ok_review_for_target")
     for segment, binding, native in history["approvals"].get(row.segment_id, ()):
         before = _bound_result(segment)
         scope = _dialogue_tone_scope(before)
@@ -489,10 +874,24 @@ def _historical_dialogue_tone_input(row, history):
                 or row.reviewer != binding["provider"]
                 or any(row.metadata.get(k) != before.metadata.get(k)
                        for k in ("content_provenance", "content_provenance_lineage"))):
+            _proof_identity_failures(row, before, diagnostics)
+            if scope is None or _dialogue_tone_scope(row) != scope:
+                _proof_failure(diagnostics, "dialogue_scope_mismatch")
+                before_scope, after_scope = scope or {}, _dialogue_tone_scope(row) or {}
+                for field in ("kind", "provider", "model", "fallback_provider", "fallback_model", "generation",
+                              "archive_sha256", "max_calls", "model_replans", "previous_binding", "authorization"):
+                    if before_scope.get(field) != after_scope.get(field):
+                        _proof_failure(diagnostics, "dialogue_scope_" + field + "_mismatch")
+            if row.reviewer != binding["provider"]:
+                _proof_failure(diagnostics, "reviewer_route_mismatch")
+            if any(row.metadata.get(k) != before.metadata.get(k)
+                   for k in ("content_provenance", "content_provenance_lineage")):
+                _proof_failure(diagnostics, "content_provenance_mismatch")
             continue
         models = {scope["provider"]: scope["model"], scope["fallback_provider"]: scope["fallback_model"]}
         if (_dialogue_tone_route(before, scope, "review", models, None) != binding["provider"]
                 or models.get(binding["provider"]) != binding["model"]):
+            _proof_failure(diagnostics, "original_route_policy_mismatch")
             continue
         expected = AttemptRecord(
             "review", binding["provider"], "approved", model=binding["model"],
@@ -502,9 +901,209 @@ def _historical_dialogue_tone_input(row, history):
         )
         if row.attempts == [*before.attempts, expected]:
             matches.append(segment)
+        else:
+            _proof_failure(diagnostics, "attempt_history_mismatch")
     if len(matches) != 1:
+        if len(matches) > 1:
+            _proof_failure(diagnostics, "ambiguous_original_dialogue_evidence")
         raise ValueError("E_DIALOGUE_TONE_CHECKPOINT_EVIDENCE_REQUIRED")
     return matches[0]
+
+
+def _historical_review_approval_input(row, history, *, diagnostics=None):
+    if _dialogue_tone_scope(row) is not None:
+        return _historical_dialogue_tone_input(row, history, diagnostics=diagnostics)
+    matches = []
+    if not history["approvals"].get(row.segment_id):
+        _proof_failure(diagnostics, "no_sealed_ok_review_for_target")
+    for segment, binding, native in history["approvals"].get(row.segment_id, ()):
+        expected = _bound_result(segment)
+        if (expected.metadata.get(_SAME_MODEL_FALLBACK)
+                or not binding.get("model") or not binding.get("provider")):
+            _proof_failure(diagnostics, "advisory_or_missing_original_route")
+            continue
+        packaged = expected.metadata.get(_PACKAGED_DRAFT_REVIEW)
+        if packaged:
+            if packaged.get("kind") == "primary-fallback":
+                models = {packaged["provider"]: packaged["model"], packaged["rewrite_provider"]: packaged["model"],
+                          packaged["fallback_provider"]: packaged["fallback_model"]}
+                if (_primary_fallback_route(expected, packaged, "review", models, None) != binding["provider"]
+                        or models.get(binding["provider"]) != binding["model"]):
+                    _proof_failure(diagnostics, "original_route_policy_mismatch")
+                    continue
+            elif packaged.get("kind") or (packaged.get("provider"), packaged.get("model")) != (binding["provider"], binding["model"]):
+                _proof_failure(diagnostics, "unsupported_packaged_scope" if packaged.get("kind")
+                               else "packaged_route_binding_mismatch")
+                continue
+        verdict = _compact_verdict(native["text"])
+        expected.attempts.append(AttemptRecord(
+            "review", binding["provider"], "approved", issues=list(verdict.issues), model=binding["model"],
+            candidate_generation=expected.candidate_generation,
+            ordinal=judge_calls(expected.attempts, binding["provider"], model=binding["model"], stage_prefix="review")
+                    + int(native.get("native_review_attempts", native.get("semantic_attempts", 1))),
+        ))
+        expected.metadata["review_category"] = review_category(segment)
+        if packaged:
+            _approve_packaged_draft(expected, binding["provider"], binding["model"])
+        else:
+            expected.status, expected.reviewer = "reviewed", binding["provider"]
+            expected.review_outcome, expected.acceptance_authority = "approved", "reviewer"
+            expected.metadata["review_tier"] = "strong"
+        if expected.to_dict() == row.to_dict():
+            matches.append(segment)
+        else:
+            _proof_identity_failures(row, expected, diagnostics)
+            for name in ("status", "reviewer", "review_outcome", "acceptance_authority", "attempts", "errors", "metadata"):
+                if getattr(row, name) != getattr(expected, name):
+                    _proof_failure(diagnostics, "result_" + name + "_mismatch")
+    if not matches or any(_approval_context(segment) != _approval_context(matches[0]) for segment in matches[1:]):
+        if matches:
+            _proof_failure(diagnostics, "incomparable_original_contexts")
+        raise ValueError("E_NATIVE_REVIEW_ORIGINAL_CONTEXT_UNPROVEN")
+    return matches[0]
+
+
+def _historical_review_approval_current_input(row, history, current, *, current_source_verified=False,
+                                             diagnostics=None):
+    """Retain only authority proven against the immutable original strong scope."""
+    original = _historical_review_approval_input(row, history, diagnostics=diagnostics)
+    return original, _current_context_applicable(
+        original, current, sealed_source_scope=True, current_source_verified=current_source_verified,
+    )
+
+
+def audit_review_approval_provenance(work_dir, rows, current_segments, *, lineage_manifests=(), routing,
+                                    current_source=None):
+    """Read explicit original evidence; never rewrite a legacy receipt or approve anew."""
+    history = _dialogue_tone_history(work_dir, lineage_manifests, routing, audit_all_review_routes=True)
+    current = {segment.id: segment for segment in current_segments}
+    current_construction = {}
+    if current_source is not None:
+        if current_source.resolve() != current_source or not current_source.is_relative_to(work_dir.resolve()):
+            raise ValueError("E_NATIVE_REVIEW_CURRENT_CONTEXT_INPUT_INVALID")
+        bound_current = read_segments(current_source, context_provenance=current_construction)
+        if (len(bound_current) != len(current)
+                or any(s.id not in current or _approval_context(s) != _approval_context(current[s.id])
+                       for s in bound_current)):
+            raise ValueError("E_NATIVE_REVIEW_CURRENT_CONTEXT_INPUT_INVALID")
+    counts, changed_fields = Counter(), Counter()
+    proof_failures = Counter()
+    metadata_changes, construction_counts, construction_pairs, identity_counts = Counter(), Counter(), Counter(), Counter()
+    candidate_histories, approved_targets, reconstructed_targets, hold_reasons = {}, set(), set(), {}
+
+    def held(target, reasons):
+        if target in current:
+            hold_reasons.setdefault(target, set()).update(reasons)
+    original_targets = {target for segments in history["manifests"].values() for target in segments}
+    for row in rows:
+        segment = current.get(row.segment_id)
+        if (segment is not None and segment.source == row.source
+                and type(row.candidate_generation) is int and row.candidate_generation > 0
+                and row.candidate_digest == stable_hash(row.text)):
+            candidate_histories.setdefault(row.segment_id, set()).add(stable_hash(row.to_dict()))
+        if row.status != "reviewed" or row.acceptance_authority != "reviewer":
+            counts["not_reviewer_approved"] += 1
+            held(row.segment_id, {"not_reviewer_approved"})
+            continue
+        state, receipt = _review_approval_state(work_dir, row, segment=segment)
+        if segment is None or segment.source != row.source:
+            counts["held_missing_or_changed_target"] += 1
+            held(row.segment_id, {"held_missing_or_changed_target"})
+            continue
+        if state in {"legacy_context_held", "context_mismatch_held"}:
+            diagnostics = set()
+            try:
+                original, applicable = _historical_review_approval_current_input(
+                    row, history, segment, current_source_verified=current_source is not None, diagnostics=diagnostics,
+                )
+                if state == "context_mismatch_held" and receipt["context"] != _approval_context(original):
+                    _proof_failure(diagnostics, "original_receipt_context_mismatch")
+                    raise ValueError("E_NATIVE_REVIEW_ORIGINAL_CONTEXT_UNPROVEN")
+            except ValueError:
+                counts["held_unprovable_original_context"] += 1
+                # Non-strong policy gaps may overlap a different strong lineage's
+                # scope/history mismatch. Count only the same bound candidate,
+                # never another target's equal wording or an inferred policy.
+                for candidate in history.get("unproven_policy_candidates", {}).get(row.segment_id, ()):
+                    mismatches = set()
+                    _proof_identity_failures(row, _bound_result(candidate), mismatches)
+                    if not mismatches:
+                        diagnostics.discard("no_sealed_ok_review_for_target")
+                        diagnostics.add("original_non_strong_acceptance_policy_unbound")
+                        break
+                if "no_sealed_ok_review_for_target" in diagnostics:
+                    diagnostics.add("target_present_without_sealed_ok" if row.segment_id in original_targets
+                                    else "target_absent_from_original_manifests")
+                diagnostics = diagnostics or {"original_proof_validation_error"}
+                proof_failures.update(diagnostics)
+                held(row.segment_id, diagnostics)
+                continue
+            original_context = _approval_context(original)
+            reconstructed_targets.add(row.segment_id)
+            current_context = _approval_context(segment)
+            original_build = history.get("context_construction", {}).get(id(original), {})
+            current_build = current_construction.get(segment.id, {})
+            for side, construction in (("original", original_build), ("current", current_build)):
+                for field in ("scope", "previous", "next"):
+                    construction_counts[side + "." + field + "." + construction.get(field, "unverified_caller_input")] += 1
+            for field in ("previous", "next"):
+                if original_context[field] != current_context[field]:
+                    construction_pairs[field + "." + original_build.get(field, "unknown") + ".to."
+                                       + current_build.get(field, "unverified_caller_input")] += 1
+            missing = object()
+            for field in ("id", "source", "source_location", "file", "storage_role", "display_binding_id", "display_projection_of"):
+                before = getattr(original, field) if field in {"id", "source"} else original.metadata.get(field, missing)
+                after = getattr(segment, field) if field in {"id", "source"} else segment.metadata.get(field, missing)
+                state = ("absent_both" if before is missing and after is missing else
+                         "missing_one_side" if before is missing or after is missing else
+                         "equal" if before == after else "changed")
+                identity_counts[field + "." + state] += 1
+            if not applicable:
+                counts["held_original_context_mismatch"] += 1
+                changed_fields.update(key for key in original_context if original_context[key] != current_context.get(key))
+                metadata_changes.update(_context_metadata_changes(original, segment))
+                held(row.segment_id, {"held_original_context_mismatch"})
+            else:
+                counts["original_review_context_proven"] += 1
+                approved_targets.add(row.segment_id)
+        else:
+            counts[state] += 1
+            if state == "valid":
+                approved_targets.add(row.segment_id)
+            else:
+                held(row.segment_id, {state})
+    # These are occurrence/target partitions, not source-string work estimates.
+    # A held history is positive candidate evidence, not proof of untranslated text.
+    pending = current.keys() - approved_targets
+    held_targets = pending & candidate_histories.keys()
+    remaining_reasons, reason_combinations = Counter(), Counter()
+    for target in pending:
+        reasons = hold_reasons.get(target, {"no_bound_candidate_history"})
+        remaining_reasons.update(reasons)
+        reason_combinations["|".join(sorted(reasons))] += 1
+    return {"counts": dict(counts), "changed_context_fields": dict(changed_fields),
+            "original_proof_failure_counts": dict(proof_failures),
+            "remaining_hold_reason_counts": dict(remaining_reasons),
+            "remaining_hold_reason_combinations": dict(reason_combinations),
+            "target_partition": {"current_targets": len(current), "approved_targets": len(approved_targets),
+                                 "held_candidate_targets": len(held_targets),
+                                 "missing_bound_candidate_history_targets": len(pending) - len(held_targets)},
+            "pending_semantic_obligations": {
+                "unresolved_targets": len(pending),
+                "existing_candidate_history_targets": len(held_targets),
+                "candidate_identity_validated_history_records": sum(len(candidate_histories[target]) for target in held_targets),
+                "reconstructed_original_review_targets": len(pending & reconstructed_targets),
+                "new_semantic_call_requirement": "not_established_by_provenance_audit",
+                "untranslated_target_count": None,
+            },
+            "changed_context_metadata_fields": dict(metadata_changes),
+            "context_construction_counts": dict(construction_counts),
+            "changed_adjacency_construction_pairs": dict(construction_pairs),
+            "physical_source_identity_field_counts": dict(identity_counts),
+            "current_context_input": "source_reader_verified" if current_source is not None else "unverified_caller_input",
+            "original_review_route_counts": dict(history["route_counts"]),
+            "original_manifests_validated": len(history["paths"]), "receipts_rewritten": 0,
+            "model_calls": 0, "dispatch_ready": False}
 
 
 def _dialogue_tone_approval_scope(work_dir, segment, row, receipts, history):
@@ -595,7 +1194,7 @@ def _expand_dialogue_tone_approvals(work_dir, binding, archive_sha256, source, a
     for path in accept_paths:
         for row in read_translation_results(path):
             segment = reps.get(row.segment_id)
-            if segment is None or row.source != segment.source or not _approved_package_row(work_dir, row, {}):
+            if segment is None or row.source != segment.source:
                 raise ValueError("E_DIALOGUE_TONE_REVIEW_SCOPE")
             if "dialogue_tone_queue_receipt" not in row.metadata and row.metadata.get("dialogue_tone_manifest"):
                 try:
@@ -603,6 +1202,10 @@ def _expand_dialogue_tone_approvals(work_dir, binding, archive_sha256, source, a
                                            config["routing"], history)
                 except (OSError, KeyError, TypeError, ValueError) as exc:
                     raise ValueError("E_DIALOGUE_TONE_CHECKPOINT_EVIDENCE_REQUIRED") from exc
+            if _review_approval_state(work_dir, row)[0] == "legacy_context_held":
+                _historical_dialogue_tone_input(row, history)
+            elif not _approved_package_row(work_dir, row, {}):
+                raise ValueError("E_DIALOGUE_TONE_REVIEW_SCOPE")
             if not _dialogue_tone_approval_scope(work_dir, segment, row, receipts, history):
                 raise ValueError("E_DIALOGUE_TONE_REVIEW_SCOPE")
             prior = approved.get(row.segment_id)
@@ -615,6 +1218,7 @@ def _expand_dialogue_tone_approvals(work_dir, binding, archive_sha256, source, a
     base = {row.segment_id: row for row in read_translation_results(work_dir / binding["result"])
             if row.segment_id in aliases}
     copied = []
+    approval_contexts = []
     for segment in read_segments(work_dir / binding["inventory"]):
         if segment.id not in aliases:
             continue
@@ -633,11 +1237,13 @@ def _expand_dialogue_tone_approvals(work_dir, binding, archive_sha256, source, a
             metadata={**reviewed.metadata, "review_independence": "exact_context_group",
                       "reviewed_representative": ref.id, "representative_generation": reviewed.candidate_generation},
         ))
+        approval_contexts.append(segment)
     if len(copied) != len(aliases):
         raise ValueError("E_DIALOGUE_TONE_REVIEW_SCOPE")
     output.mkdir(parents=True)
     write_results(output / "accepted.json", copied)
-    _lock_review_approvals(work_dir, copied)
+    _lock_review_approvals(work_dir, copied, contexts=approval_contexts,
+                           provenance={"kind": "exact_context_group", "archive_sha256": archive_sha256})
     return {"approved_groups": len(approved), "added_positions": len(copied),
             "awaiting_groups": len(reps) - len(approved)}
 
@@ -682,17 +1288,45 @@ def _round_limited_rewrite(
     return spent < min(limits)
 
 
-def _lock_review_approvals(work_dir: Path, results: list[TranslationResult]) -> None:
-    for result in results:
-        path = _review_approval_path(
-            work_dir, result.segment_id, result.source, result.candidate_generation, result.candidate_digest,
-        )
-        if not path.exists():
-            _atomic_json(path, {
-                "schema": "parr0t.native-review-approval.v1",
-                **({"dialogue_tone_binding": stable_hash(result.to_dict())}
-                   if _dialogue_tone_scope(result) else {}),
-            })
+def _lock_review_approvals(work_dir: Path, results: list[TranslationResult], *, contexts,
+                           provenance: dict[str, Any], collector_decisions=None) -> None:
+    from .store import exclusive_file_lock
+
+    if not results:
+        return
+    contexts = {segment.id: segment for segment in contexts}
+    with exclusive_file_lock(work_dir / _REVIEW_APPROVALS / ".issuance.lock",
+                             issue_code="E_NATIVE_REVIEW_APPROVAL_BUSY", blocking=True):
+        for result in results:
+            segment = contexts.get(result.segment_id)
+            if (segment is None or segment.source != result.source or result.status != "reviewed"
+                    or result.acceptance_authority != "reviewer" or result.candidate_digest != stable_hash(result.text)
+                    or not provenance.get("kind")):
+                raise ValueError("E_NATIVE_REVIEW_APPROVAL_CONTEXT_REQUIRED")
+            context = _approval_context(segment)
+            result_digest = stable_hash(result.to_dict())
+            receipt = {"schema": "parr0t.native-review-approval.v2",
+                "candidate": {"target_id": result.segment_id,
+                    "source_sha256": hashlib.sha256(result.source.encode("utf-8")).hexdigest(),
+                    "generation": result.candidate_generation, "digest": result.candidate_digest},
+                "context": context, "provenance": provenance, "result_sha256": result_digest,
+                **({"dialogue_tone_binding": result_digest} if _dialogue_tone_scope(result) else {})}
+            decision = (collector_decisions or {}).get(result.segment_id)
+            if decision is not None:
+                receipt["collector_decision"] = {**decision, "result_sha256": result_digest, "context": context}
+            if provenance.get("review_tier") == "triage" and not _triage_decision_valid(receipt):
+                raise ValueError("E_NATIVE_TRIAGE_DECISION_REQUIRED")
+            receipt["receipt_sha256"] = stable_hash(receipt)
+            path = _review_approval_path(work_dir, result.segment_id, result.source,
+                                         result.candidate_generation, result.candidate_digest)
+            if path.exists():
+                state, existing = _review_approval_state(work_dir, result, segment=segment)
+                if state == "legacy_context_held":
+                    raise ValueError("E_NATIVE_REVIEW_APPROVAL_CONTEXT_HELD")
+                if state != "valid" or existing != receipt:
+                    raise ValueError("E_NATIVE_REVIEW_APPROVAL_RECEIPT_IMMUTABLE")
+            else:
+                _atomic_json(path, receipt)
 
 
 def collect_reviewed_candidates(
@@ -775,6 +1409,7 @@ def _delivery_context_key(segment: Segment):
     return (
         segment.source, role, mode, context, meta.get("text_type"), meta.get("ui_slot_role"),
         authority, stable_hash(source_authority) if source_authority else "",
+        stable_hash(meta.get("parr0t_focused_context")) if meta.get("parr0t_focused_context") else "",
     )
 
 
@@ -785,7 +1420,8 @@ def _reuse_exact_delivery_context(segments, selected, excluded, *, engine_contro
             continue
         segment = segments[target]
         key = _delivery_context_key(segment)
-        if key is None or not _reviewed_display_operand(segment) or not row.text.strip() or row.text == row.source:
+        if (key is None or row.metadata.get("delivery_context_fingerprint") != stable_hash(key)
+                or not _reviewed_display_operand(segment) or not row.text.strip() or row.text == row.source):
             continue
         if key not in seeds:
             seeds[key] = row
@@ -793,6 +1429,7 @@ def _reuse_exact_delivery_context(segments, selected, excluded, *, engine_contro
             seeds[key] = None
 
     reused = {}
+    origin_fingerprints = {}
     for target, segment in segments.items():
         if target in selected or target in excluded:
             continue
@@ -803,16 +1440,50 @@ def _reuse_exact_delivery_context(segments, selected, excluded, *, engine_contro
                 or target_language_review_reasons(seed.text, target_language, segment.metadata)
                 or validate_integrity(segment, seed.text, **integrity)):
             continue
+        if seed.segment_id not in origin_fingerprints:
+            origin_fingerprints[seed.segment_id] = stable_hash(seed.to_dict())
         reused[target] = TranslationResult(
             segment_id=target, source=segment.source, text=seed.text, translator=seed.translator,
             status="accepted_unreviewed", candidate_generation=1, candidate_digest=stable_hash(seed.text),
             acceptance_authority="user_policy", review_outcome="unresolved",
             metadata={"delivery_review_status": "not_approved", "delivery_inclusion_authority": "user",
                       "exact_context_reuse_from": seed.segment_id,
+                      "exact_context_reuse_generation": seed.candidate_generation,
+                      "exact_context_reuse_result_fingerprint": origin_fingerprints[seed.segment_id],
+                      "delivery_context_fingerprint": seed.metadata["delivery_context_fingerprint"],
                       **{k: seed.metadata[k] for k in ("content_provenance", "content_provenance_lineage")
                          if k in seed.metadata}},
         )
     return reused
+
+
+def _retain_delivery_frontier(frontiers, row, origin, ancestors=frozenset()):
+    """Order only proven descendants; unrelated roots remain incomparable."""
+    current = frontiers.setdefault(row.segment_id, [])
+    if any(origin != old_origin and origin in old_ancestors for _, old_origin, old_ancestors in current):
+        return
+    current[:] = [entry for entry in current if entry[1] == origin or entry[1] not in ancestors]
+    if not any(old_origin == origin and old == row for old, old_origin, _ in current):
+        current.append((row, origin, ancestors))
+
+
+def _delivery_frontier_selection(frontiers, retained=None, *, require_single_lineage=False):
+    selected, incomparable = dict(retained or {}), set()
+    def identity(row):
+        candidate = (row.source, row.text, row.candidate_digest)
+        return (*candidate, row.status, row.acceptance_authority)
+    for target, entries in frontiers.items():
+        if target in selected:
+            # An explicitly selected immutable baseline is not a claim that
+            # its candidate is newer than an unrelated historical branch.
+            continue
+        first = entries[0][0]
+        key = identity(first)
+        if (not require_single_lineage or len(entries) == 1) and all(identity(row) == key for row, _, _ in entries):
+            selected[target] = first
+        else:
+            incomparable.add(target)
+    return selected, incomparable
 
 
 def collect_locked_reviewed_text(
@@ -830,16 +1501,39 @@ def collect_locked_reviewed_text(
     if not skip:
         raise ConfigurationError("E_REVIEWED_TEXT_DISPLAY_SKIP_REQUIRED")
     segments = {segment.id: segment for segment in read_segments(source)}
-    approved = {}
-    conflicts = set()
-    mixed: dict[str, TranslationResult] = {}
-    kana_generations: dict[str, int] = {}
-    mixed_conflicts = set()
+    approved_frontiers = {}
+    kana_targets: set[str] = set()
+    mixed_frontiers = {}
     rejected = 0
     engine_controls = integrity.pop("engine_controls", None)
     reuse_exact_context = integrity.pop("reuse_exact_context", False)
     prior_packages = integrity.pop("prior_packages", ())
     pending_output = integrity.pop("pending_output", None)
+    retained_results = integrity.pop("retained_results", ())
+    retained_approved = {}
+    if retained_results:
+        from .data_plane_task import _reviewed_package_binding
+
+        for result_path in retained_results:
+            if result_path.resolve() != result_path or not result_path.is_relative_to(work_dir):
+                raise ConfigurationError("E_REVIEWED_TEXT_PACKAGE_INPUT")
+            binding = _reviewed_package_binding(work_dir, result_path.with_suffix(".binding.json"))
+            if (work_dir / binding["result"] != result_path or work_dir / binding["inventory"] != source
+                    or binding.get("user_accepted")):
+                raise ConfigurationError("E_REVIEWED_TEXT_PACKAGE_INPUT")
+            baseline = read_translation_results(result_path)
+            if len(baseline) != binding["reviewed"]:
+                raise ConfigurationError("E_REVIEWED_TEXT_PACKAGE_INPUT")
+            for row in baseline:
+                segment = segments.get(row.segment_id)
+                if (segment is None or row.segment_id in retained_approved or row.source != segment.source
+                        or row.status != "reviewed" or not _approved_package_row(work_dir, row, {})
+                        or target_language_review_reasons(row.text, target_language, segment.metadata)
+                        or (engine_controls is not None
+                            and engine_controls.findall(row.source) != engine_controls.findall(row.text))
+                        or validate_integrity(segment, row.text, **integrity)):
+                    raise ConfigurationError("E_REVIEWED_TEXT_PACKAGE_INPUT")
+                retained_approved[row.segment_id] = row
     control_rejections = set()
     batches = work_dir / "batches"
     for path in sorted(batches.rglob("accepted.json")):
@@ -853,8 +1547,7 @@ def collect_locked_reviewed_text(
                     or not _approved_package_row(work_dir, row, {})):
                 continue
             if reopen_japanese_mixed and _has_rendered_japanese_kana(row.text):
-                kana_generations[row.segment_id] = max(row.candidate_generation,
-                                                       kana_generations.get(row.segment_id, 0))
+                kana_targets.add(row.segment_id)
             reasons = target_language_review_reasons(row.text, target_language, segment.metadata)
             control_changed = (engine_controls is not None
                                and engine_controls.findall(row.source) != engine_controls.findall(row.text))
@@ -866,27 +1559,12 @@ def collect_locked_reviewed_text(
                     row.metadata["rewrite_issues"] = rewrite_issue_codes(
                         ["formatting"] if control_changed else [], problems, language_risk=True,
                     )
-                    previous = mixed.get(row.segment_id)
-                    if previous is None or row.candidate_generation > previous.candidate_generation:
-                        mixed[row.segment_id] = row
-                        mixed_conflicts.discard(row.segment_id)
-                    elif row.candidate_generation == previous.candidate_generation and (
-                        row.candidate_digest != previous.candidate_digest or row.attempts != previous.attempts
-                    ):
-                        if (row.candidate_digest == previous.candidate_digest
-                                and row.attempts[:len(previous.attempts)] == previous.attempts):
-                            mixed[row.segment_id] = row
-                        elif not (row.candidate_digest == previous.candidate_digest
-                                  and previous.attempts[:len(row.attempts)] == row.attempts):
-                            mixed_conflicts.add(row.segment_id)
+                    _retain_delivery_frontier(mixed_frontiers, row, "approval:" + stable_hash(row.to_dict()))
                 rejected += not control_changed
                 continue
-            prior = approved.get(row.segment_id)
-            if prior is None or row.candidate_generation > prior.candidate_generation:
-                approved[row.segment_id] = row
-                conflicts.discard(row.segment_id)
-            elif row.candidate_generation == prior.candidate_generation and prior.text != row.text:
-                conflicts.add(row.segment_id)
+            _retain_delivery_frontier(approved_frontiers, row, "approval:" + stable_hash(row.to_dict()))
+    approved, conflicts = _delivery_frontier_selection(approved_frontiers, retained_approved)
+    mixed, mixed_conflicts = _delivery_frontier_selection(mixed_frontiers)
     binding_path = destination.with_suffix(".binding.json")
     acceptance_path = destination.with_suffix(".acceptance.json")
     if destination.exists() or binding_path.exists() or destination == binding_path or destination.name == "accepted.json" or (
@@ -905,34 +1583,45 @@ def collect_locked_reviewed_text(
     draft_conflicts: set[str] = set()
     draft_issues: Counter[str] = Counter()
     existing_candidates = set()
+    draft_frontiers = {}
     if include_current_safe_drafts:
         if engine_controls is None:
             raise ConfigurationError("E_DELIVERY_SNAPSHOT_ENGINE_CONTROLS_REQUIRED")
-        for row in _delivery_snapshot_candidates(work_dir, segments, approved.keys() | conflicts, draft_issues):
+        for row, origin, ancestors in _delivery_snapshot_candidates(work_dir, segments, approved.keys() | conflicts, draft_issues):
             if pending_output is not None:
                 existing_candidates.add(row.segment_id)
-            segment = segments[row.segment_id]
-            meta = segment.metadata
+            _retain_delivery_frontier(draft_frontiers, row, origin, ancestors)
+        prior_targets = set()
+        for row in _prior_package_candidates(work_dir, prior_packages):
+            segment = segments.get(row.segment_id)
+            if (segment is None or row.source != segment.source or not _reviewed_display_operand(segment)
+                    or row.text == row.source or not row.text.strip()
+                    or engine_controls.findall(row.source) != engine_controls.findall(row.text)
+                    or target_language_review_reasons(row.text, target_language, segment.metadata)
+                    or validate_integrity(segment, row.text, **integrity)):
+                continue
+            prior_targets.add(row.segment_id)
+            frontier = approved_frontiers if row.status == "reviewed" else draft_frontiers
+            _retain_delivery_frontier(frontier, row, "approval:" + stable_hash(row.to_dict()))
+        approved, conflicts = _delivery_frontier_selection(approved_frontiers, retained_approved)
+        drafts, draft_conflicts = _delivery_frontier_selection(draft_frontiers)
+        rejected_targets = set()
+        for target, row in drafts.items():
+            segment = segments[target]
+            if target in approved or target in conflicts:
+                rejected_targets.add(target)
+                continue
             if not _reviewed_display_operand(segment):
                 draft_issues["unbound_display_operand"] += 1
-                continue
-            if (row.text == row.source or not row.text.strip()
+                rejected_targets.add(target)
+            elif (row.text == row.source or not row.text.strip()
                     or engine_controls.findall(row.source) != engine_controls.findall(row.text)
-                    or target_language_review_reasons(row.text, target_language, meta)
+                    or target_language_review_reasons(row.text, target_language, segment.metadata)
                     or validate_integrity(segment, row.text, **integrity)):
                 draft_issues["unsafe_or_unchanged_draft"] += 1
-                continue
-            previous = drafts.get(segment.id)
-            if previous is None or row.candidate_generation > previous.candidate_generation:
-                drafts[segment.id] = row
-                draft_conflicts.discard(segment.id)
-            elif row.candidate_generation == previous.candidate_generation:
-                if row.candidate_digest != previous.candidate_digest:
-                    draft_conflicts.add(segment.id)
-                elif len(row.attempts) > len(previous.attempts):
-                    drafts[segment.id] = row
-        for key in draft_conflicts:
-            del drafts[key]
+                rejected_targets.add(target)
+        for target in rejected_targets:
+            del drafts[target]
         drafts = {
             key: replace(row, status="accepted_unreviewed", acceptance_authority="user_policy",
                          review_outcome="unresolved", metadata={**row.metadata, "delivery_review_status": "not_approved",
@@ -940,28 +1629,7 @@ def collect_locked_reviewed_text(
             for key, row in drafts.items()
         }
         reuse_conflicts = conflicts | draft_conflicts
-        retained = 0
-        for row in _prior_package_candidates(work_dir, prior_packages):
-            target = row.segment_id
-            segment = segments.get(target)
-            if (segment is None or row.source != segment.source or not _reviewed_display_operand(segment)
-                    or row.text == row.source or not row.text.strip()
-                    or engine_controls.findall(row.source) != engine_controls.findall(row.text)
-                    or target_language_review_reasons(row.text, target_language, segment.metadata)
-                    or validate_integrity(segment, row.text, **integrity)):
-                continue
-            if target in approved and target not in conflicts:
-                continue
-            if row.status == "accepted_unreviewed" and target in drafts:
-                continue
-            conflicts.discard(target)
-            if row.status == "reviewed":
-                drafts.pop(target, None)
-                approved[target] = row
-            else:
-                approved.pop(target, None)
-                drafts[target] = row
-            retained += 1
+        retained = len(prior_targets & (approved.keys() | drafts.keys()))
         if reuse_exact_context:
             draft_issues["sdk_context_policy_required"] += sum(
                 "delivery_context" not in segment.metadata and _reviewed_display_operand(segment)
@@ -1029,8 +1697,7 @@ def collect_locked_reviewed_text(
     if reopen_japanese_mixed:
         for target, segment in segments.items():
             row = mixed.get(target)
-            if (row is None or target in mixed_conflicts or target in conflicts
-                    or (target in approved and approved[target].candidate_generation >= row.candidate_generation)):
+            if row is None or target in mixed_conflicts or target in conflicts or target in approved:
                 continue
             row.metadata.update({
                 _JAPANESE_REOPEN: True, "review_tier": "strong_pending",
@@ -1049,6 +1716,10 @@ def collect_locked_reviewed_text(
             _atomic_jsonl(mixed_output, (asdict(row) for row in reopened))
     return {"reviewed": binding["reviewed"], "omitted_active": len(segments) - len(rows), "conflicts": len(conflicts),
             "integrity_rejections": rejected, "engine_control_rejections": len(control_rejections - approved.keys()),
+            **({"retained_approved": len(retained_approved), "retained_alternative_targets": sum(
+                any(row.candidate_digest != retained_approved[target].candidate_digest for row, _, _ in entries)
+                for target, entries in approved_frontiers.items() if target in retained_approved)}
+               if retained_results else {}),
             **({"accepted_unreviewed": len(drafts), "draft_conflicts": len(draft_conflicts),
                 "draft_issue_counts": dict(draft_issues)} if include_current_safe_drafts else {}),
             **({"retained_previous_package_positions": retained} if include_current_safe_drafts and prior_packages else {}),
@@ -1057,10 +1728,7 @@ def collect_locked_reviewed_text(
                 "missing_positions_with_existing_candidates": missing_with_candidates}
                if pending_output is not None else {}),
             **({"exact_context_reused": len(reused)} if include_current_safe_drafts and reuse_exact_context else {}),
-            **({"approved_japanese_kana": sum(
-                    target not in approved or approved[target].candidate_generation <= generation
-                    for target, generation in kana_generations.items()
-                ),
+            **({"approved_japanese_kana": len(kana_targets - approved.keys()),
                 "japanese_mixed_reopened": len(reopened), "japanese_mixed_conflicts": len(mixed_conflicts),
                 "review_queue": mixed_output.relative_to(work_dir).as_posix() if reopened else None}
                if reopen_japanese_mixed else {}),
@@ -1073,66 +1741,789 @@ def _prior_package_candidates(work_dir: Path, packages):
     from .data_plane_task import _check_reviewed_text_archive, _package_user_approval_rows
     from .release_checkpoint import CHECKPOINT_NAME
 
-    seen = set()
     for archive, binding in packages:
         _check_reviewed_text_archive(work_dir, archive, binding)
         user_rows = _package_user_approval_rows(work_dir, binding)
         with ZipFile(archive) as package:
             ids = {entry["id"] for entry in json.loads(package.read(CHECKPOINT_NAME))["entries"]}
         for row in read_translation_results(work_dir / binding["result"]):
-            if row.segment_id in ids and row.segment_id not in seen and _approved_package_row(work_dir, row, user_rows):
-                seen.add(row.segment_id)
+            if row.segment_id in ids and _approved_package_row(work_dir, row, user_rows):
                 yield row
 
 
-def _delivery_snapshot_candidates(
-    work_dir: Path, source: dict[str, Segment], excluded: set[str], issues: Counter[str],
-) -> Iterable[TranslationResult]:
-    from .native_followup import _bound_translation_segments, _candidate_segment, _merged_native_translation_successes
+def _bound_delivery_snapshots(work_dir, issues, *, diagnostics=None, on_held_approval=None, approval_contexts=None,
+                              origin_paths=None, historical_packages=None):
+    """Traverse the existing locked approval and hash-bound package evidence."""
+    from hashlib import file_digest
+    from .data_plane_task import DATA_PLANE_TASK_SCHEMA, _package_user_approval_rows
+
+    for path in sorted((work_dir / "batches").rglob("accepted.json")):
+        try:
+            if path.resolve() != path:
+                raise ValueError("E_NATIVE_REVIEW_OUTPUT_INVALID")
+            origin = {"kind": "approval_artifact", "path": path.relative_to(work_dir).as_posix()}
+            for row in read_translation_results(path):
+                if row.status != "reviewed" or row.acceptance_authority != "reviewer":
+                    continue
+                if origin_paths is not None:
+                    origin_paths.setdefault("approval:" + stable_hash(row.to_dict()), origin)
+                state, _ = _review_approval_state(work_dir, row,
+                    segment=approval_contexts.get(row.segment_id) if approval_contexts is not None else None)
+                if state == "valid":
+                    yield row, True, origin
+                elif on_held_approval is not None:
+                    on_held_approval(row, state)
+        except (OSError, KeyError, TypeError, ValueError, ConfigurationError):
+            issues["unverified_approval_artifact"] += 1
+    seen_packages = set()
+    for path in sorted((work_dir / ".game-l10n/data-plane").rglob("task.json")):
+        try:
+            if path.resolve() != path:
+                raise ValueError("E_REVIEWED_TEXT_PACKAGE_BINDING")
+            task = json.loads(path.read_bytes())
+            if not isinstance(task, dict):
+                raise ValueError("E_REVIEWED_TEXT_PACKAGE_BINDING")
+            binding = task.get("verified_partial_package")
+            if not isinstance(binding, dict):
+                continue
+            identity = {key: value for key, value in task.items() if key != "task_id"}
+            if (task.get("schema") != DATA_PLANE_TASK_SCHEMA
+                    or task.get("task_id") != stable_hash(identity)
+                    or binding.get("schema") != "parr0t.reviewed-text-package-input.v1"):
+                raise ValueError("E_REVIEWED_TEXT_PACKAGE_BINDING")
+            result = work_dir / binding["result"]
+            if result.resolve() != result or not result.is_relative_to(work_dir):
+                raise ValueError("E_REVIEWED_TEXT_PACKAGE_BINDING")
+            key = (str(result), stable_hash(binding))
+            if key in seen_packages:
+                continue
+            with result.open("rb") as handle:
+                if file_digest(handle, "sha256").hexdigest() != binding["result_sha256"]:
+                    raise ValueError("E_REVIEWED_TEXT_PACKAGE_BINDING")
+            origin = {"kind": "package_input", "path": path.relative_to(work_dir).as_posix(),
+                      "binding_field": "verified_partial_package", "result": result.relative_to(work_dir).as_posix()}
+            mismatch_keys = []
+            if historical_packages and origin["path"] in historical_packages:
+                binding = {**binding, "current_snapshot": True}
+            acceptance_valid = True
+            try:
+                user_rows = _package_user_approval_rows(work_dir, binding,
+                    diagnostics=mismatch_keys if diagnostics is not None else None)
+            except (OSError, ValueError, TypeError, KeyError, AttributeError, ConfigurationError):
+                issues["unverified_package_user_acceptance"] += 1
+                user_rows, acceptance_valid = {}, False
+                if diagnostics is not None:
+                    def locator(reference):
+                        name = reference.get("path") if isinstance(reference, dict) else None
+                        if not isinstance(name, str) or not name:
+                            return None
+                        try:
+                            return _delivery_catalog_path(work_dir, name).relative_to(work_dir).as_posix()
+                        except (OSError, ValueError, ConfigurationError):
+                            return None
+                    diagnostics.append({**origin,
+                        "issue": "unverified_package_user_acceptance",
+                        "category": "package_user_acceptance",
+                        "receipt": locator(binding.get("acceptance_receipt")),
+                        "base_package": locator(binding.get("base_package")),
+                        "mismatch_keys": mismatch_keys or ["acceptance_receipt.validation"]})
+            for row in read_translation_results(result):
+                if row.status == "reviewed" and row.acceptance_authority == "reviewer":
+                    if origin_paths is not None:
+                        origin_paths.setdefault("approval:" + stable_hash(row.to_dict()), origin)
+                    state, _ = _review_approval_state(work_dir, row,
+                        segment=approval_contexts.get(row.segment_id) if approval_contexts is not None else None)
+                    if state == "valid":
+                        yield row, True, origin
+                    elif on_held_approval is not None:
+                        on_held_approval(row, state)
+                elif _approved_package_row(work_dir, row, user_rows):
+                    yield row, False, origin
+            if acceptance_valid:
+                seen_packages.add(key)
+        except (OSError, KeyError, TypeError, ValueError, ConfigurationError):
+            issues["unverified_package_input"] += 1
+    issues["validated_package_inputs"] += len(seen_packages)
+
+
+_DELIVERY_CATALOG_SCHEMA = "parr0t.delivery-candidate-catalog-binding.v1"
+_DELIVERY_CATALOG_ROOTS = ("batches", ".game-l10n/native", ".game-l10n/data-plane",
+                           ".game-l10n/catalog-reconciliations")
+
+
+def _delivery_catalog_path(work_dir, value):
+    path = work_dir / value
+    if path.resolve() != path or not path.is_relative_to(work_dir):
+        raise ConfigurationError("E_DELIVERY_CATALOG_PATH_INVALID")
+    return path
+
+
+def _delivery_candidate_catalog(work_dir, source):
+    """Pin discovery membership plus exact external dependencies, not source strings.
+
+    The roots deliberately include malformed/unrecognized evidence: omitting an
+    unreadable artifact would turn an incomplete scan into a claim of absence.
+    Only metadata links are followed here; candidate admission remains in the
+    existing snapshot traversals.
+    """
+    import os
+
+    artifacts, members = {}, {}
+
+    def pin(path):
+        relative = path.relative_to(work_dir).as_posix()
+        if relative in artifacts:
+            return
+        try:
+            if path.resolve() != path:
+                value = {"state": "unsafe"}
+            elif not path.exists():
+                value = {"state": "absent"}
+            elif path.is_file():
+                with path.open("rb") as handle:
+                    value = {"state": "file", "sha256": hashlib.file_digest(handle, "sha256").hexdigest()}
+            else:
+                value = {"state": "not_file"}
+        except OSError:
+            value = {"state": "unreadable"}
+        artifacts[relative] = value
+
+    def tree(relative):
+        root = _delivery_catalog_path(work_dir, relative)
+        listing = []
+        errors = []
+        if root.exists():
+            for directory, dirs, files in os.walk(root, followlinks=False, onerror=errors.append):
+                base = Path(directory)
+                for name in list(dirs):
+                    child = base / name
+                    if child.is_symlink() or getattr(child, "is_junction", lambda: False)():
+                        dirs.remove(name)
+                        listing.append(child.relative_to(work_dir).as_posix())
+                        pin(child)
+                for name in files:
+                    child = base / name
+                    listing.append(child.relative_to(work_dir).as_posix())
+                    pin(child)
+        members[relative] = {"state": "unreadable" if errors else "directory" if root.is_dir()
+                             else "not_directory" if root.exists() else "absent", "members": sorted(listing)}
+
+    for root in _DELIVERY_CATALOG_ROOTS:
+        if root == ".game-l10n/catalog-reconciliations" and not (work_dir / root).exists():
+            continue
+        tree(root)
+    for path in (source, work_dir / "game-l10n.json"):
+        pin(path)
+
+    # These are path links only. Their validation/selection is performed by
+    # native_resume_status and _bound_delivery_snapshots, never by this catalog.
+    pending = [name for name in artifacts if name.endswith(("/task.json", "/chain.json", "/manifest.json"))
+               or (name.startswith((".game-l10n/native/relay/", ".game-l10n/catalog-reconciliations/"))
+                   and name.endswith(".json"))]
+    visited = set()
+    while pending:
+        name = pending.pop()
+        if name in visited:
+            continue
+        visited.add(name)
+        if artifacts[name]["state"] != "file":
+            continue
+        try:
+            payload = json.loads((work_dir / name).read_bytes())
+            if not isinstance(payload, dict):
+                continue
+            links = []
+            if name.startswith(".game-l10n/catalog-reconciliations/"):
+                reference = payload.get("catalog_binding")
+                if isinstance(reference, dict):
+                    links.append(reference.get("path"))
+            if name.endswith("/task.json"):
+                binding = payload.get("verified_partial_package")
+                if isinstance(binding, dict):
+                    links.append(binding.get("inventory"))
+                    links.append(binding.get("result"))
+                    for field in ("acceptance_receipt", "base_package"):
+                        reference = binding.get(field)
+                        if isinstance(reference, dict):
+                            links.append(reference.get("path"))
+            elif name.endswith("/manifest.json"):
+                links.append(payload.get("source_artifact"))
+                for task in payload.get("tasks", []):
+                    links.append((Path(name).parent / task["file"]).as_posix())
+            else:
+                links.extend([payload.get("manifest"), *payload.get("manifests", [])])
+                links.extend([payload.get("root_manifest"), payload.get("current_manifest")])
+                for item in payload.get("task_bindings", []):
+                    links.append(item.get("result"))
+            for link in links:
+                if not isinstance(link, str) or not link:
+                    continue
+                path = _delivery_catalog_path(work_dir, link)
+                pin(path)
+                if path.name == "manifest.json":
+                    pending.append(path.relative_to(work_dir).as_posix())
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, ConfigurationError):
+            # Invalid metadata is still pinned and will make the actual scan
+            # incomplete. Do not hide independently admissible artifacts.
+            continue
+    return {"roots": members, "artifacts": dict(sorted(artifacts.items()))}
+
+
+def prepare_delivery_candidate_catalog(work_dir: Path, source: Path, destination: Path) -> dict[str, Any]:
+    """Bind the complete existing candidate discovery catalog before any scan.
+
+    Store the binding outside the discovery roots. Keep its returned SHA-256 in
+    the controller request; a self-declared digest is not an immutable binding.
+    No translation, approval, queue or source-containing report is produced.
+    """
+    if work_dir.resolve() != work_dir:
+        raise ConfigurationError("E_DELIVERY_CATALOG_PATH_INVALID")
+    for path in (source, destination):
+        _delivery_catalog_path(work_dir, path.relative_to(work_dir))
+    if destination.exists() or any(destination.is_relative_to(work_dir / root) for root in _DELIVERY_CATALOG_ROOTS):
+        raise ConfigurationError("E_DELIVERY_CATALOG_OUTPUT_INVALID")
+    catalog = _delivery_candidate_catalog(work_dir, source)
+    binding = {"schema": _DELIVERY_CATALOG_SCHEMA, "source": source.relative_to(work_dir).as_posix(),
+               "catalog": catalog, "catalog_sha256": stable_hash(catalog)}
+    if catalog != _delivery_candidate_catalog(work_dir, source):
+        raise ConfigurationError("E_DELIVERY_CATALOG_CHANGED")
+    _atomic_json(destination, binding)
+    return {"binding": destination.relative_to(work_dir).as_posix(),
+            "binding_sha256": hashlib.sha256(destination.read_bytes()).hexdigest(),
+            "catalog_sha256": binding["catalog_sha256"], "artifact_count": len(catalog["artifacts"]),
+            "candidate_scan_performed": False}
+
+
+def _read_delivery_candidate_binding(work_dir, path, expected_sha256):
+    _delivery_catalog_path(work_dir, path.relative_to(work_dir))
+    body = path.read_bytes()
+    if hashlib.sha256(body).hexdigest() != expected_sha256:
+        raise ConfigurationError("E_DELIVERY_CATALOG_BINDING_CHANGED")
+    binding = json.loads(body)
+    if (binding.get("schema") != _DELIVERY_CATALOG_SCHEMA
+            or binding.get("catalog_sha256") != stable_hash(binding.get("catalog"))):
+        raise ConfigurationError("E_DELIVERY_CATALOG_BINDING_INVALID")
+    _validate_delivery_candidate_catalog(work_dir, binding)
+    return binding
+
+
+def _validate_delivery_candidate_catalog(work_dir, binding):
+    source = _delivery_catalog_path(work_dir, binding["source"])
+    if binding["catalog"] != _delivery_candidate_catalog(work_dir, source):
+        raise ConfigurationError("E_DELIVERY_CATALOG_CHANGED")
+
+
+def _review_queue_diagnostic_counts(diagnostics):
+    return {
+        "gates": dict(Counter(row["gate"] for row in diagnostics)),
+        "categories": dict(Counter(row["category"] for row in diagnostics)),
+        "queue_routes": dict(Counter(row["queue_route"] for row in diagnostics if "queue_route" in row)),
+        "checkpoint_routes": dict(Counter(row["checkpoint_route"] for row in diagnostics if "checkpoint_route" in row)),
+        "ancestry_edges": dict(Counter(
+            row["ancestry_child_route"] + "<-" + row["ancestry_parent_route"]
+            for row in diagnostics if "ancestry_parent_route" in row)),
+    }
+
+
+def _scan_delivery_candidate_catalog(work_dir, current, retained=()):
+    """The single full evidence traversal, shared by binding and continuation."""
+    retained = set(retained)
+    observed, frontiers, authored, origins, issues = set(), {}, {}, {}, Counter()
+    held_approvals, held_states, diagnostics, queue_diagnostics = set(), {}, [], []
+    from .historical_catalog import load_reconciliations
+    historical_packages, superseded_queue_rows = load_reconciliations(work_dir, issues)
+
+    def hold(row, state):
+        if state == "invalid_receipt":
+            issues["unverified_approval_receipt"] += 1
+        segment = current.get(row.segment_id)
+        if segment is not None and segment.source == row.source:
+            observed.add(row.segment_id)
+            held_approvals.add(row.segment_id)
+            held_states.setdefault(row.segment_id, set()).add(state)
+            issues["approval_" + state] += 1
+            origin = "approval:" + stable_hash(row.to_dict())
+            _retain_delivery_frontier(frontiers, row, origin)
+
+    def retain(row, origin, ancestors=frozenset(), approved=False):
+        segment = current.get(row.segment_id)
+        if segment is None or segment.source != row.source:
+            return
+        observed.add(row.segment_id)
+        if row.candidate_digest != stable_hash(row.text):
+            issues["candidate_digest_mismatch"] += 1
+            return
+        if approved:
+            retained.add(row.segment_id)
+        _retain_delivery_frontier(frontiers, row, origin, ancestors)
+
+    for row, approved, descriptor in _bound_delivery_snapshots(
+            work_dir, issues, diagnostics=diagnostics, on_held_approval=hold, approval_contexts=current,
+            origin_paths=origins, historical_packages=historical_packages):
+        origin = "approval:" + stable_hash(row.to_dict())
+        origins.setdefault(origin, descriptor)
+        retain(row, origin, approved=approved)
+    for row, origin, ancestors in _delivery_snapshot_candidates(
+            work_dir, current, set(), issues, authored_segments=authored, origin_paths=origins,
+            diagnostics=queue_diagnostics, superseded_queue_rows=superseded_queue_rows):
+        retain(row, origin, ancestors)
+    return {"observed": observed, "retained": retained, "frontiers": frontiers, "authored": authored,
+            "origins": origins, "issues": issues, "held_approvals": held_approvals,
+            "held_states": held_states, "diagnostics": diagnostics, "queue_diagnostics": queue_diagnostics}
+
+
+def _delivery_catalog_scan_complete(scan, binding=None):
+    if any(key.startswith("unverified_") for key in scan["issues"]):
+        return False
+    if binding is None:
+        return True
+    return (all(value["state"] not in {"unsafe", "unreadable", "not_file"}
+                for value in binding["catalog"]["artifacts"].values())
+            and all(root["state"] in {"directory", "absent"} for root in binding["catalog"]["roots"].values()))
+
+
+def _delivery_authored_context(segment):
+    return replace(segment, metadata={key: value for key, value in segment.metadata.items()
+                                     if key not in {CANDIDATE_METADATA_KEY, REVIEW_STATE_KEY}})
+
+
+def _delivery_catalog_identity_states(current, scan, complete):
+    selected, incomparable = _delivery_frontier_selection(scan["frontiers"], require_single_lineage=True)
+    identities = []
+    for target, segment in current.items():
+        context_state = "absent"
+        original_context = None
+        for row, origin, _ in scan["frontiers"].get(target, ()):
+            authored = scan["authored"].get((target, origin, stable_hash(row.to_dict())))
+            if authored is None:
+                continue
+            context_state = "changed"
+            if original_context is None:
+                original_context = _delivery_authored_context(segment)
+            if _delivery_authored_context(authored) == original_context:
+                context_state = "matching"
+                break
+        if target in scan["retained"]:
+            state = "review_approved"
+        elif target in scan["held_approvals"]:
+            state = "held_review_approval"
+        elif target in incomparable:
+            state = "incomparable_candidates"
+        elif target in selected:
+            state = "existing_candidate"
+        elif target in scan["observed"]:
+            state = "held_existing_candidate"
+        else:
+            state = "absent" if complete else "unknown"
+        identities.append({"identity_sha256": stable_hash(target), "segment_sha256": stable_hash(asdict(segment)),
+                           "source_sha256": hashlib.sha256(segment.source.encode("utf-8")).hexdigest(),
+                           "state": state, "frontier_count": len(scan["frontiers"].get(target, ())),
+                           "frontier_comparable": target in selected,
+                           "authored_context_state": context_state,
+                           "held_approval_states": sorted(scan["held_states"].get(target, ()))})
+    return identities
+
+
+def run_delivery_candidate_catalog(
+    work_dir: Path, binding_path: Path, *, binding_sha256: str, private_output: Path,
+) -> dict[str, Any]:
+    """Read only pinned existing evidence; emit source-free identity accounting.
+
+    Original Segment objects and authored candidate contexts go solely to the
+    private output. That artifact must not be returned to a parent/controller as
+    text; the returned report contains only paths, hashes, states and counts.
+    """
+    binding = _read_delivery_candidate_binding(work_dir, binding_path, binding_sha256)
+    _delivery_catalog_path(work_dir, private_output.relative_to(work_dir))
+    if (private_output.exists() or private_output == binding_path
+            or any(private_output.is_relative_to(work_dir / root) for root in _DELIVERY_CATALOG_ROOTS)):
+        raise ConfigurationError("E_DELIVERY_CATALOG_OUTPUT_INVALID")
+    segments = read_segments(work_dir / binding["source"])
+    current = {segment.id: segment for segment in segments}
+    if len(current) != len(segments):
+        raise ConfigurationError("E_DELIVERY_CATALOG_DUPLICATE_IDENTITY")
+    scan = _scan_delivery_candidate_catalog(work_dir, current)
+    complete = _delivery_catalog_scan_complete(scan, binding)
+    identities = _delivery_catalog_identity_states(current, scan, complete)
+    private = {"schema": "parr0t.delivery-candidate-catalog-private.v1",
+               "catalog_sha256": binding["catalog_sha256"], "segments": [asdict(row) for row in segments],
+               "candidates": [{"identity_sha256": stable_hash(target), "result": row.to_dict(),
+                               "origin": origin, "ancestors": sorted(ancestors),
+                               "artifact": scan["origins"].get(origin),
+                               "authored_segment": asdict(authored) if (authored := scan["authored"].get(
+                                   (target, origin, stable_hash(row.to_dict())))) is not None else None}
+                              for target, entries in scan["frontiers"].items() for row, origin, ancestors in entries]}
+    _validate_delivery_candidate_catalog(work_dir, binding)
+    _atomic_json(private_output, private)
+    with private_output.open("rb") as handle:
+        private_digest = hashlib.file_digest(handle, "sha256").hexdigest()
+    return {"schema": "parr0t.delivery-candidate-catalog-state.v1", "catalog_sha256": binding["catalog_sha256"],
+            "binding": binding_path.relative_to(work_dir).as_posix(), "binding_sha256": binding_sha256,
+            "private_artifact": private_output.relative_to(work_dir).as_posix(),
+            "private_artifact_sha256": private_digest,
+            "bound_evidence_scan_complete": complete, "identities": identities,
+            "state_counts": dict(Counter(row["state"] for row in identities)), "issue_counts": dict(scan["issues"]),
+            "evidence_diagnostics": {"package_user_acceptance": scan["diagnostics"],
+                                     "review_queue": scan["queue_diagnostics"],
+                                     "review_queue_counts": _review_queue_diagnostic_counts(scan["queue_diagnostics"])},
+            "branch_order_rule": "validated_queue_ancestry_or_manifest_bound_recovery_only",
+            "source_only_reuse_performed": False, "acceptance_or_approval_created": False}
+
+
+def measure_delivery_candidate_coverage(
+    work_dir: Path, source: Path, *, target_language: str, engine_controls, **integrity: Any,
+) -> dict[str, Any]:
+    """Count bound historical evidence without accepting, reusing or emitting candidates."""
+    from .coverage import _inventory_document, inventory_fingerprint
+
+    if source.resolve() != source or not source.is_relative_to(work_dir):
+        raise ConfigurationError("E_NATIVE_REVIEW_OUTPUT_INVALID")
+    document = _inventory_document(source)
+    state = json.loads((work_dir / ".game-l10n/inventory-attestation.json").read_bytes())
+    if (state.get("primary_path") != str(source)
+            or state.get("primary_fingerprint") != inventory_fingerprint(document.payload)):
+        raise ConfigurationError("E_DELIVERY_COVERAGE_INVENTORY_CHANGED")
+    del document
+    segments = {row.id: row for row in read_segments(source)}
+    issues: Counter[str] = Counter()
+    latest: dict[str, TranslationResult] = {}
+    conflicts: set[str] = set()
+    approved_targets: set[str] = set()
+    branch_frontiers = {}
+
+    def retain(row: TranslationResult, *, approved: bool = False, origin=None, ancestors=frozenset()) -> None:
+        segment = segments.get(row.segment_id)
+        if segment is None or segment.source != row.source:
+            return
+        if row.candidate_digest != stable_hash(row.text):
+            issues["candidate_digest_mismatch"] += 1
+            return
+        _retain_delivery_frontier(branch_frontiers, row,
+                                  origin or "approval:" + stable_hash(row.to_dict()), ancestors)
+        if approved:
+            approved_targets.add(row.segment_id)
+        previous = latest.get(row.segment_id)
+        if previous is None or row.candidate_generation > previous.candidate_generation:
+            latest[row.segment_id] = row
+            conflicts.discard(row.segment_id)
+        elif row.candidate_generation == previous.candidate_generation and row.candidate_digest != previous.candidate_digest:
+            conflicts.add(row.segment_id)
+
+    held_targets, held_states = set(), Counter()
+
+    def retain_held(row, state):
+        segment = segments.get(row.segment_id)
+        if segment is not None and segment.source == row.source:
+            held_targets.add(row.segment_id)
+            held_states[state] += 1
+            retain(row)
+
+    for row, approved, _ in _bound_delivery_snapshots(work_dir, issues, on_held_approval=retain_held,
+                                                     approval_contexts=segments):
+        retain(row, approved=approved)
+    for row, origin, ancestors in _delivery_snapshot_candidates(work_dir, segments, set(), issues):
+        retain(row, origin=origin, ancestors=ancestors)
+
+    safe = set()
+    for target, row in latest.items():
+        segment = segments[target]
+        if target in conflicts:
+            continue
+        if (not _reviewed_display_operand(segment) or row.text == row.source or not row.text.strip()
+                or engine_controls.findall(row.source) != engine_controls.findall(row.text)
+                or target_language_review_reasons(row.text, target_language, segment.metadata)
+                or validate_integrity(segment, row.text, **integrity)):
+            issues["latest_candidate_not_delivery_safe"] += 1
+        else:
+            safe.add(target)
+    branch_selected, branch_incomparable = _delivery_frontier_selection(branch_frontiers)
+    all_sources = {row.source for row in segments.values()}
+    covered_sources = {segments[target].source for target in latest}
+    safe_sources = {segments[target].source for target in safe}
+    context_keys = {target: _delivery_context_key(row) for target, row in segments.items()}
+    return {
+        "schema": "parr0t.delivery-candidate-coverage.v1",
+        "inventory_fingerprint": state["primary_fingerprint"],
+        "active_positions": len(segments), "unique_sources": len(all_sources),
+        "exact_target_source_evidence_positions": len(latest),
+        "immutable_review_approval_positions": len(approved_targets),
+        "held_review_approval_positions": len(held_targets - approved_targets),
+        "held_review_approval_states": dict(held_states),
+        "maximum_observed_generation_safe_positions": len(safe),
+        "maximum_observed_generation_conflicting_positions": len(conflicts),
+        "generation_comparison_scope": "numeric_only_cross_branch_order_not_established",
+        "branch_comparable_candidate_positions": len(branch_selected),
+        "incomparable_candidate_positions": len(branch_incomparable),
+        "branch_order_rule": "validated_queue_ancestry_or_manifest_bound_recovery_only",
+        "positions_without_bound_evidence": len(segments) - len(latest),
+        "unique_sources_with_bound_evidence": len(covered_sources),
+        "unique_sources_without_bound_evidence": len(all_sources - covered_sources),
+        "unique_sources_with_safe_maximum_generation_candidate": len(safe_sources),
+        "context_qualification_layer": "current_inventory",
+        "context_qualified_positions": sum(key is not None for key in context_keys.values()),
+        "context_qualified_units": len({key for key in context_keys.values() if key is not None}),
+        "positions_missing_context_policy": sum(key is None for key in context_keys.values()),
+        "validated_package_inputs": issues.pop("validated_package_inputs", 0),
+        "issue_counts": dict(sorted(issues.items())),
+        "bound_evidence_scan_complete": not any(key.startswith("unverified_") for key in issues),
+        "semantic_deficit_established": False,
+        "semantic_workset_authorized": False, "source_only_reuse_performed": False,
+        "acceptance_or_approval_created": False,
+    }
+
+
+def _delivery_native_checkpoints(work_dir, issues):
     from .native_resume import native_resume_status
+    from .native_pass import _manifest_shard_path
+
+    checkpoint = native_resume_status(work_dir)
+    candidates = checkpoint.get("candidates", [])
+    # Controller discovery intentionally covers only relays and split chains.
+    # Directly imported native tasks have neither; retain their manifests too,
+    # without using this path to bypass a controller that failed validation.
+    controlled = set()
+    paths = [*(work_dir / ".game-l10n/native/relay").glob("*-wave-*.json"),
+             *(work_dir / ".game-l10n/native/review-splits").glob("*/chain.json")]
+    for path in paths:
+        if path.name.endswith(("-receipt.json", "-launch.json")):
+            continue
+        try:
+            if path.resolve() != path:
+                continue
+            payload = json.loads(path.read_bytes())
+            names = [payload.get("manifest"), payload.get("root_manifest"), payload.get("current_manifest"),
+                     *payload.get("manifests", [])]
+            for name in names:
+                if isinstance(name, str):
+                    controlled.add(_delivery_catalog_path(work_dir, name))
+        except (OSError, ValueError, TypeError, AttributeError, ConfigurationError):
+            continue
+    if checkpoint["status"] == "invalid":
+        issues["unverified_native_checkpoint_catalog"] += 1
+        candidates = []
+        for path in sorted(controlled):
+            scoped = native_resume_status(work_dir, manifest_path=path)
+            if scoped["status"] != "invalid":
+                candidates.extend(scoped.get("candidates", []))
+    seen = set()
+    pending = list(candidates)
+    while pending:
+        item = pending.pop()
+        if item["manifest"] in seen:
+            continue
+        seen.add(item["manifest"])
+        if item.get("current_child"):
+            pending.append(item["current_child"])
+        yield item
+    for root in (work_dir / "batches", work_dir / ".game-l10n/native"):
+        for path in sorted(root.rglob("manifest.json")):
+            if path in controlled or path.relative_to(work_dir).as_posix() in seen:
+                continue
+            try:
+                if path.resolve() != path:
+                    raise ValueError("E_NATIVE_REVIEW_EVIDENCE_INVALID")
+                payload = json.loads(path.read_bytes())
+                if not isinstance(payload, dict) or not {
+                        "version", "source_artifact", "source_fingerprint", "tasks"}.issubset(payload):
+                    continue
+                manifest = _load_task_manifest(work_dir, path)
+                imported = sum(_manifest_shard_path(work_dir, manifest, task).is_file()
+                               for task in manifest["tasks"])
+                if imported:
+                    # The caller validates task digests, the complete ordered
+                    # source fingerprint, and each imported result binding.
+                    yield {"manifest": path.relative_to(work_dir).as_posix(),
+                           "pass_kind": manifest.get("pass_kind", "translation"),
+                           "counts": {"imported_tasks": imported}}
+            except (OSError, KeyError, TypeError, ValueError, ConfigurationError):
+                issues["unverified_native_checkpoint_catalog"] += 1
+
+
+def _delivery_snapshot_candidates(
+    work_dir: Path, source: dict[str, Segment], excluded: set[str], issues: Counter[str], *,
+    authored_segments: dict | None = None,
+    origin_paths: dict | None = None,
+    diagnostics: list[dict[str, Any]] | None = None,
+    superseded_queue_rows: set | None = None,
+) -> Iterable[tuple[TranslationResult, str, frozenset[str]]]:
+    from .native_followup import _bound_translation_segments, _candidate_segment, _retranslated_candidate
+    from .native_pass import _read_native_pass
+
+    def emit(segment, origin, ancestors, artifact):
+        result = _bound_result(segment)
+        if authored_segments is not None:
+            authored_segments[(segment.id, origin, stable_hash(result.to_dict()))] = segment
+        if origin_paths is not None and origin not in origin_paths:
+            origin_paths[origin] = {"kind": "native_manifest" if origin.startswith("native:") else "review_queue",
+                                    "path": artifact.relative_to(work_dir).as_posix()}
+            receipt = segment.metadata.get(REVIEW_STATE_KEY, {}).get("queue_receipt")
+            if receipt is not None:
+                origin_paths[origin]["receipt"] = _review_receipt_path(work_dir, receipt).relative_to(work_dir).as_posix()
+        return result, origin, ancestors
 
     def eligible(segment: Segment) -> bool:
         original = source.get(segment.id)
         return original is not None and segment.id not in excluded and original.source == segment.source
 
-    config_path = work_dir / "game-l10n.json"
-    routing = json.loads(config_path.read_bytes()).get("routing", {}) if config_path.is_file() else {}
-    queue_stages = {
-        "strong-input.jsonl": "review", "confirmation-input.jsonl": "review", "fallback-input.jsonl": "review",
-        "rewrite-input.jsonl": "review-rewrite", "unresolved-input.jsonl": "review-rewrite",
-    }
-    if routing.get("review_triagers"):
-        for directory in (work_dir / "batches", work_dir / ".game-l10n/native"):
-            for path in sorted(directory.rglob("*-input.jsonl")):
-                if path.name not in queue_stages or path.resolve() != path:
-                    continue
-                try:
-                    # Queue receipts sign the serialized adjacency, including
-                    # intentional blank neighbors at collection boundaries.
-                    candidates = [row for row in map(lambda obj: Segment(**obj), _read_jsonl(path)) if eligible(row)]
-                    _review_admission(work_dir, candidates, routing, stage=queue_stages[path.name])
-                    yield from map(_bound_result, candidates)
-                except (OSError, TypeError, ValueError, ConfigurationError):
-                    issues["unverified_review_queue"] += 1
+    def admit_native(segments, path, stage, ancestry, checkpoint_route):
+        failures = [] if diagnostics is not None else None
+        try:
+            _review_admission(work_dir, segments, {**routing, "review_triagers": True}, stage=stage,
+                              queue_ancestry=ancestry, diagnostics=failures)
+        except (OSError, KeyError, TypeError, ValueError, AttributeError, ConfigurationError):
+            if diagnostics is not None:
+                diagnostics.extend({"issue": "unverified_translation_checkpoint" if checkpoint_route == "translation_recovery"
+                                    else "unverified_review_checkpoint", "kind": "native_manifest",
+                                    "path": path.relative_to(work_dir).as_posix(),
+                                    "checkpoint_route": checkpoint_route, **failure}
+                                   for failure in failures or [{"gate": "queue.row", "category": "invalid_row"}])
+            raise
 
-    checkpoint = native_resume_status(work_dir)
-    if checkpoint["status"] == "invalid":
-        raise ConfigurationError("E_DELIVERY_SNAPSHOT_NATIVE_CHECKPOINT_INVALID")
-    for item in checkpoint.get("candidates", []):
-        if item["pass_kind"] != "translation" or not item["counts"]["imported_tasks"]:
+    config_path = work_dir / "game-l10n.json"
+    try:
+        routing = json.loads(config_path.read_bytes()).get("routing", {}) if config_path.is_file() else {}
+        if not isinstance(routing, dict):
+            raise ValueError("E_NATIVE_REVIEW_EVIDENCE_INVALID")
+    except (OSError, ValueError, AttributeError):
+        issues["unverified_candidate_routing"] += 1
+        routing = {}
+    queue_stages = {
+        name + suffix: stage
+        for names, stage in (
+            (("strong-input", "confirmation-input", "fallback-input", "judge"), "review"),
+            (("rewrite-input", "unresolved-input", "rewrite", "rewrite_retry", "review-rewrite"), "review-rewrite"),
+        )
+        for name in names for suffix in (".json", ".jsonl")
+    }
+    for directory in (work_dir / "batches", work_dir / ".game-l10n/native"):
+        for path in sorted(directory.rglob("*.json*")):
+            if path.name not in queue_stages:
+                continue
+            queue_invalid = False
+            gate, category = "queue.path", "queue_path"
+
+            def report(gate, category, *, row_index=None, receipt=None, **details):
+                if diagnostics is not None:
+                    try:
+                        locator = _delivery_catalog_path(work_dir, path).relative_to(work_dir).as_posix()
+                    except (OSError, ValueError, ConfigurationError):
+                        locator = None
+                    diagnostics.append({"issue": "unverified_review_queue", "kind": "review_queue",
+                        "path": locator, "gate": gate, "category": category, "receipt": receipt,
+                        **({"row_index": row_index} if row_index is not None else {}), **details})
+
+            try:
+                if path.resolve() != path:
+                    raise ValueError("E_NATIVE_REVIEW_EVIDENCE_INVALID")
+                # Queue receipts sign serialized adjacency, including intentional
+                # blank neighbors. Disabled current routing does not erase them.
+                gate, category = "queue.content", "queue_format"
+                if path.suffix == ".json":
+                    payload = json.loads(path.read_bytes())
+                    gate = "queue.schema"
+                    if (not isinstance(payload, dict)
+                            or payload.get("schema") != "parr0t.native-review-queue.v1"
+                            or payload.get("adjacency") != "bound"):
+                        raise ValueError("E_NATIVE_REVIEW_EVIDENCE_INVALID")
+                    gate = "queue.rows"
+                    if not isinstance(payload["segments"], list):
+                        raise ValueError("E_NATIVE_REVIEW_EVIDENCE_INVALID")
+                    serialized = payload["segments"]
+                else:
+                    serialized = path.read_text(encoding="utf-8-sig").splitlines()
+                candidates, row_indices = [], []
+                for index, obj in enumerate(serialized):
+                    try:
+                        if path.suffix == ".jsonl":
+                            if not obj.strip():
+                                continue
+                            obj = json.loads(obj)
+                        row = Segment(**obj)
+                        if superseded_queue_rows and (path.relative_to(work_dir).as_posix(), index,
+                                                     stable_hash(asdict(row))) in superseded_queue_rows:
+                            issues["reconciled_superseded_queue_rows"] += 1
+                            continue
+                        if eligible(row):
+                            candidates.append(row)
+                            row_indices.append(index)
+                    except (KeyError, TypeError, ValueError, AttributeError):
+                        queue_invalid = True
+                        report("queue.row", "invalid_row", row_index=index)
+                ancestry = {}
+                try:
+                    _review_admission(work_dir, candidates, routing, stage=queue_stages[path.name],
+                                      queue_ancestry=ancestry, require_receipts=True)
+                except (OSError, KeyError, TypeError, ValueError, AttributeError, ConfigurationError):
+                    queue_invalid = True
+                    valid = []
+                    for index, row in zip(row_indices, candidates):
+                        failures = [] if diagnostics is not None else None
+                        try:
+                            _review_admission(work_dir, [row], routing, stage=queue_stages[path.name],
+                                              queue_ancestry=ancestry, require_receipts=True,
+                                              diagnostics=failures)
+                            valid.append(row)
+                        except (OSError, KeyError, TypeError, ValueError, AttributeError, ConfigurationError):
+                            for failure in failures or [{"gate": "queue.row", "category": "invalid_row"}]:
+                                report(**failure, row_index=index)
+                    candidates = valid
+                if queue_invalid:
+                    issues["unverified_review_queue"] += 1
+                gate, category = "queue.row", "invalid_row"
+                for row in candidates:
+                    yield emit(row, row.metadata[REVIEW_STATE_KEY]['queue_receipt'], ancestry[row.id], path)
+            except (OSError, KeyError, TypeError, ValueError, AttributeError, ConfigurationError):
+                if not queue_invalid:
+                    issues["unverified_review_queue"] += 1
+                report(gate, category)
+
+    for item in _delivery_native_checkpoints(work_dir, issues):
+        if item["pass_kind"] not in {"translation", "review", "rewrite"}:
+            continue
+        if item["pass_kind"] == "translation" and not item["counts"]["imported_tasks"]:
             continue
         path = work_dir / item["manifest"]
         try:
             manifest = _load_task_manifest(work_dir, path)
             segments = _bound_translation_segments(work_dir, path, manifest)
             current = [row for row in segments if eligible(row)]
-            if current:
-                successes, _ = _merged_native_translation_successes(work_dir, segments, path, manifest)
+            if item["pass_kind"] != "translation":
+                # Registered reviews can retain signed queues at other filenames.
+                # Their inputs are evidence, never newly inferred verdicts.
+                current = [row for row in current if REVIEW_STATE_KEY in row.metadata]
+                ancestry = {}
+                admit_native(current, path,
+                             "review-rewrite" if item["pass_kind"] == "rewrite" else "review",
+                             ancestry, item["pass_kind"])
                 for row in current:
-                    if row.id in successes:
-                        yield _bound_result(_candidate_segment(row, successes[row.id]))
-        except (OSError, ValueError, ConfigurationError):
-            issues["unverified_translation_checkpoint"] += 1
+                    yield emit(row, row.metadata[REVIEW_STATE_KEY]['queue_receipt'], ancestry[row.id], path)
+                continue
+            if current:
+                rows, _ = _read_native_pass(work_dir, segments, manifest_path=path)
+                successes = {row["target_id"]: row for row in rows if row["status"] == "success"}
+                native_origin = "native:" + stable_hash(manifest)
+                recovery = [row for row in current if row.id in successes and CANDIDATE_METADATA_KEY in row.metadata]
+                if recovery:
+                    from .model_policy import NATIVE_ROLE_ROUTES
+
+                    if (manifest.get("route_binding", {}).get("provider") != NATIVE_ROLE_ROUTES["translation-fallback"]
+                            or any(not _language_retranslation_candidate(_bound_result(row)) for row in recovery)):
+                        issues["unverified_recovery_confirmation_checkpoint"] += 1
+                        recovery = []
+                    else:
+                        ancestry = {}
+                        admit_native(recovery, path, "review-rewrite", ancestry, "translation_recovery")
+                    for row in recovery:
+                        base = replace(row, metadata={key: value for key, value in row.metadata.items()
+                                                      if key not in {CANDIDATE_METADATA_KEY, REVIEW_STATE_KEY}})
+                        candidate = _retranslated_candidate(row, _candidate_segment(base, successes[row.id]))
+                        yield emit(candidate, native_origin, ancestry[row.id], path)
+                for row in current:
+                    if row.id in successes and CANDIDATE_METADATA_KEY not in row.metadata:
+                        yield emit(_candidate_segment(row, successes[row.id]), native_origin, frozenset(), path)
+        except (OSError, KeyError, TypeError, ValueError, ConfigurationError):
+            issues["unverified_translation_checkpoint" if item["pass_kind"] == "translation"
+                   else "unverified_review_checkpoint"] += 1
 
 
 def _language_retranslation_candidate(result: TranslationResult) -> bool:
@@ -1147,10 +2538,14 @@ def _resume_review_queues(
     work_dir: Path, source: Path, approved: Path, queues: list[Path], output: Path,
     *, account_model: str | None = None, language_retranslation: tuple[str, str] | None = None,
     repair_provider: str | None = None,
+    replan_primary: bool = False,
+    refresh_private_findings: bool = False,
 ) -> dict[str, Any]:
     """Recover unambiguous evidence and coalesce ready targets on their next exact route."""
     require_control_plane_ready(work_dir)
     work_dir = work_dir.resolve()
+    if (replan_primary or refresh_private_findings) and output.exists():
+        raise ValueError("E_NATIVE_REVIEW_OUTPUT_ALREADY_EXISTS")
     output = output.resolve()
     for path in (source, approved, output, *queues):
         path.resolve().relative_to(work_dir)
@@ -1179,6 +2574,8 @@ def _resume_review_queues(
         raise ValueError("E_NATIVE_TRANSLATION_RECOVERY_SCOPE_INVALID")
     if repair_provider is not None and not audited:
         raise ValueError("E_NATIVE_LANGUAGE_REPAIR_SCOPE_INVALID")
+    if (replan_primary or refresh_private_findings) and not audited:
+        raise ValueError("E_NATIVE_REVIEW_EVIDENCE_INVALID")
     receipt_kinds = {"escalation": "strong", "judge_fallback": "fallback",
                      "confirmation": "confirmation", "advisory_confirmation": "confirmation",
                      "rewrite": "rewrite", "rewrite_retry": "rewrite_retry"}
@@ -1187,14 +2584,10 @@ def _resume_review_queues(
     def operation_for(kind: str) -> str:
         return "rewrite" if kind in rewrite_kinds else "judge"
 
-    def supersedes(a: TranslationResult, b: TranslationResult) -> bool:
-        return (len(a.attempts) > len(b.attempts)
-                and a.attempts[:len(b.attempts)] == b.attempts
-                and a.candidate_generation >= b.candidate_generation
-                and (a.candidate_generation != b.candidate_generation
-                     or a.candidate_digest == b.candidate_digest))
+    def supersedes(a, b) -> bool:
+        return b[3] is not None and a[3] != b[3] and b[3] in a[4]
 
-    latest: dict[str, list[tuple[str, Segment, TranslationResult]]] = {}
+    latest: dict[str, list[tuple[str, Segment, TranslationResult, str | None, frozenset[str]]]] = {}
     for path in queues:
         name = path.with_suffix(".jsonl").name if path.suffix == ".json" else path.name
         kind = queue_kinds.get(name)
@@ -1205,13 +2598,18 @@ def _resume_review_queues(
             raise ValueError("E_NATIVE_REVIEW_QUEUE_INVALID")
         queued = [segment for segment in read_segments(path) if segment.id in remaining]
         queue_routes: dict[str, str] | None = {} if mixed_stage else None
+        ancestry = {}
         if audited and kind != "awaiting":
             stage = mixed_stage or ("review-rewrite" if kind in {"rewrite", "rewrite_retry"} else "review")
             receipt_counts = _review_admission(
-                work_dir, queued, routing, stage=stage, queue_routes=queue_routes,
+                work_dir, queued, routing, stage=stage, queue_routes=queue_routes, queue_ancestry=ancestry,
             )["routes"]
             if mixed_stage is None and any(receipt_kinds[route] != kind for route in receipt_counts):
                 raise ValueError("E_NATIVE_REVIEW_QUEUE_INVALID")
+        elif audited:
+            signed = [segment for segment in queued if REVIEW_STATE_KEY in segment.metadata]
+            if signed:
+                _review_admission(work_dir, signed, routing, stage=None, queue_ancestry=ancestry)
         for segment in queued:
             row_kind = receipt_kinds[queue_routes[segment.id]] if queue_routes is not None else kind
             if (segment.source != remaining[segment.id]
@@ -1223,27 +2621,28 @@ def _resume_review_queues(
                             or _review_queue_superseded(work_dir, segment)):
                 continue
             result = _bound_result(segment)
+            origin = segment.metadata[REVIEW_STATE_KEY]["queue_receipt"] if segment.id in ancestry else None
+            candidate = (row_kind, segment, result, origin, ancestry.get(segment.id, frozenset()))
             states = latest.setdefault(segment.id, [])
 
-            if any(supersedes(previous, result) for _, _, previous in states):
+            if any(supersedes(previous, candidate) for previous in states):
                 continue
-            states[:] = [(stage, item, previous) for stage, item, previous in states
-                         if not supersedes(result, previous)]
+            states[:] = [previous for previous in states if not supersedes(candidate, previous)]
             if audited:
-                if not any(stage == row_kind and item == segment for stage, item, _ in states):
-                    states.append((row_kind, segment, result))
+                if not any(stage == row_kind and item == segment for stage, item, *_ in states):
+                    states.append(candidate)
             else:
                 operation = operation_for(kind)
                 if kind in combined:
                     if any(item == segment and stage != "awaiting" and operation_for(stage) == operation
-                           for stage, item, _ in states):
+                           for stage, item, *_ in states):
                         continue
                 elif kind != "awaiting":
-                    states[:] = [(stage, item, previous) for stage, item, previous in states
-                                 if not (stage in combined and item == segment
-                                         and operation_for(stage) == operation)]
-                if not any(stage == kind and item == segment for stage, item, _ in states):
-                    states.append((kind, segment, result))
+                    states[:] = [entry for entry in states
+                                 if not (entry[0] in combined and entry[1] == segment
+                                         and operation_for(entry[0]) == operation)]
+                if not any(stage == kind and item == segment for stage, item, *_ in states):
+                    states.append(candidate)
 
     selected: list[tuple[str, Segment, TranslationResult]] = []
     conflicting, missing = 0, 0
@@ -1253,9 +2652,9 @@ def _resume_review_queues(
             missing += 1
             continue
         ready = [entry for entry in states if entry[0] != "awaiting"]
-        if (len(ready) == 1 and all(s == ready[0][1] for _, s, _ in states)
+        if (len(ready) == 1 and all(entry[1] == ready[0][1] for entry in states)
                 or len(states) == 1):
-            kind, segment, result = (ready or states)[0]
+            kind, segment, result, *_ = (ready or states)[0]
             # An exact copy in an awaiting artifact is already attached to a
             # pending pass. A newer receipt can still supersede that evidence.
             selected.append(("awaiting" if len(ready) != len(states) else kind, segment, result))
@@ -1269,7 +2668,7 @@ def _resume_review_queues(
                     if isinstance(item.get("model"), str) and item["model"]}
     max_rewrites = max(0, routing.get("review_max_rounds", 2) - 1)
     if audited:
-        from .model_policy import native_role_bindings
+        from .model_policy import NATIVE_ROLE_ROUTES, native_role_bindings
         from .native_runtime import native_runtime
 
         native_models = (native_runtime(work_dir) or {}).get("models", {})
@@ -1293,6 +2692,18 @@ def _resume_review_queues(
         ):
             raise ValueError("E_NATIVE_LANGUAGE_REPAIR_SCOPE_INVALID")
         repair_parents: dict[str, str] = {}
+        if replan_primary:
+            primary = NATIVE_ROLE_ROUTES["strong-review"]
+            rewriter = NATIVE_ROLE_ROUTES["rewrite"]
+            fallback = NATIVE_ROLE_ROUTES["review-fallback"]
+            if (primary not in routing.get("reviewers", [])
+                    or rewriter not in routing.get("rewriters", [])
+                    or fallback not in routing.get("reviewers", [])
+                    or fallback not in routing.get("rewriters", [])
+                    or any(not native_models.get(route) or requested_models.get(route) != native_models[route]
+                           for route in (primary, rewriter, fallback))
+                    or native_models[primary] != native_models[rewriter]):
+                raise ValueError("E_NATIVE_REVIEW_PRIMARY_REPLAN_BINDING_REQUIRED")
 
         def cohort(kind: str, result: TranslationResult) -> tuple[str, Path, dict[str, Any]]:
             if kind == "awaiting":
@@ -1322,6 +2733,21 @@ def _resume_review_queues(
                             and (recovery_limit is None or _review_model_call_counts(
                                 result, recovery_model, route_models,
                             )[0] < recovery_limit)):
+                        if any(
+                            attempt.stage == "review-rewrite"
+                            and (attempt.provider, attempt.model) == (recovery_provider, recovery_model)
+                            and attempt.candidate_generation == result.candidate_generation
+                            and attempt.operational is not True
+                            and attempt.status in {"error", "refused"}
+                            for attempt in result.attempts
+                        ):
+                            return (
+                                "repair_required:language_retranslation",
+                                Path("repair-required/language-retranslation.jsonl"),
+                                {"operation": "translation", "status": "repair_required",
+                                 "reason": "unchanged_failed_language_recovery",
+                                 "provider": recovery_provider, "model": recovery_model},
+                            )
                         return (
                             "language_integrity_retranslation",
                             Path("language-integrity-retranslation/unresolved-input.jsonl"),
@@ -1350,6 +2776,19 @@ def _resume_review_queues(
             return f"{status}:{kind}", Path(status) / (kind + ".jsonl"), {**details, "status": status}
 
         for kind, segment, result in selected:
+            if (refresh_private_findings and kind in {"rewrite", "rewrite_retry"}
+                    and not result.metadata.get("rewrite_findings")):
+                parents = _review_queue_parents([segment])
+                segment = _pending_segment(segment, result)
+                sealed = [segment]
+                _issue_review_queue(work_dir, sealed, "confirmation", "private_findings_contract_upgrade", parents)
+                segment = sealed[0]
+                kind = "confirmation"
+            if replan_primary and kind != "awaiting":
+                segment = _replan_packaged_primary(
+                    work_dir, segment, result, primary=primary, rewriter=rewriter,
+                    fallback=fallback, models=native_models,
+                )
             if (repair_model and kind == "rewrite_retry" and _language_retranslation_candidate(result)
                     and not _dialogue_tone_scope(result) and _LANGUAGE_REPAIR not in result.metadata
                     and _next_native_review_route(
@@ -1366,6 +2805,18 @@ def _resume_review_queues(
                     }
                     segment = _pending_segment(segment, result)
             key, path, details = cohort(kind, result)
+            if details.get("operation") == "translation" and "delivery_integrity_recovery" not in segment.metadata:
+                from .language_policy import DEFAULT_TARGET_LANGUAGE
+
+                parents = _review_queue_parents([segment])
+                segment = _pending_segment(segment, result)
+                segment = replace(segment, metadata={**segment.metadata, "delivery_integrity_recovery": {
+                    "target_language": config.get("project", {}).get("target_language", DEFAULT_TARGET_LANGUAGE),
+                    "instruction": "Translate original visible wording into the locked language; preserve protected identifiers. Do not copy the source as a successful translation.",
+                }})
+                sealed = [segment]
+                _issue_review_queue(work_dir, sealed, "rewrite_retry", "language_integrity_retranslation", parents)
+                segment = sealed[0]
             if account_model is not None:
                 conservative_calls, exact_calls, exact_judge_calls = _review_model_call_counts(
                     result, account_model, route_models,
@@ -1700,7 +3151,7 @@ def materialize_delivery_candidates(
 def _compact_verdict(text: str) -> Any:
     stripped = text.strip()
     raw = json.loads(stripped) if stripped.startswith("{") else _parse_plain_review_verdict(text)
-    if not isinstance(raw, dict) or set(raw) - {"verdict", "issues"}:
+    if not isinstance(raw, dict) or set(raw) - {"verdict", "issues", "findings"}:
         raise ValueError("E_NATIVE_REVIEW_VERDICT_INVALID")
     return LocalizationOrchestrator._review_verdict_envelope(raw)
 
@@ -1735,7 +3186,7 @@ def _prepare_packaged_draft_review(
              if row.segment_id in shipped}
     if set(prior) != shipped:
         raise ValueError("E_PACKAGED_DRAFT_REVIEW_SCOPE")
-    picked, accepted = [], []
+    picked = []
     counts: Counter[str] = Counter()
     for segment in read_segments(work_dir / binding["inventory"]):
         row = prior.pop(segment.id, None)
@@ -1760,8 +3211,7 @@ def _prepare_packaged_draft_review(
         if (prior_ok and not target_language_review_reasons(row.text, target_language, segment.metadata)
                 and engine_controls.findall(row.source) == engine_controls.findall(row.text)
                 and not validate_integrity(segment, row.text, **integrity)):
-            _approve_packaged_draft(row, provider, model)
-            accepted.append(row)
+            counts["unproven_original_review_context"] += 1
         elif _review_model_call_counts(row, model, models)[0] >= max_calls:
             counts["model_limit"] += 1
         else:
@@ -1769,14 +3219,14 @@ def _prepare_packaged_draft_review(
     if prior:
         raise ValueError("E_PACKAGED_DRAFT_REVIEW_SCOPE")
     output.mkdir(parents=True)
-    write_results(output / "accepted.json", accepted)
-    _lock_review_approvals(work_dir, accepted)
+    write_results(output / "accepted.json", [])
+    # A prior verdict without its original context is held, not reapproved or replayed.
     input_path = output / "strong-input.json"
     if picked:
         _issue_review_queue(work_dir, picked, "escalation", archive_sha256, {})
         _atomic_json(input_path, {"schema": "parr0t.native-review-queue.v1", "adjacency": "bound",
                                   "segments": [asdict(row) for row in picked]})
-    return {"records": expected_records, "queued": len(picked), "prior_approved": len(accepted), **counts,
+    return {"records": expected_records, "queued": len(picked), "prior_approved": 0, **counts,
             "model": model, "max_calls": max_calls,
             "input": input_path.relative_to(work_dir).as_posix() if picked else None}
 
@@ -1815,6 +3265,11 @@ def _bound_result(segment: Segment) -> TranslationResult:
         for key, value in segment.metadata.items()
         if key not in {CANDIDATE_METADATA_KEY, REVIEW_STATE_KEY, _SAME_MODEL_FALLBACK}
     }
+    context_key = _delivery_context_key(segment)
+    if context_key is None:
+        metadata.pop("delivery_context_fingerprint", None)
+    else:
+        metadata["delivery_context_fingerprint"] = stable_hash(context_key)
     if "content_provenance" in candidate:
         provenance = candidate["content_provenance"]
         if not isinstance(provenance, dict):
@@ -1864,11 +3319,16 @@ def _pending_segment(segment: Segment, result: TranslationResult) -> Segment:
         "attempts": [asdict(item) for item in result.attempts],
         "errors": result.errors,
         "metadata": {key: result.metadata[key] for key in (
-            "review_tier", "review_category", "strong_review_reasons", "rewrite_issues",
+            "review_tier", "review_category", "strong_review_reasons", "rewrite_issues", "rewrite_findings",
             "target_language_risk", _SAME_MODEL_FALLBACK, _JAPANESE_REOPEN, _PACKAGED_DRAFT_REVIEW,
-            _LANGUAGE_REPAIR,
+            _LANGUAGE_REPAIR, _HELD_APPROVAL_CONFIRMATION,
         ) if key in result.metadata},
     }
+    finding = state["metadata"].get("rewrite_findings")
+    if finding and (finding["candidate_generation"], finding["candidate_digest"]) != (
+        result.candidate_generation, result.candidate_digest,
+    ):
+        state["metadata"].pop("rewrite_findings")
     return replace(segment, metadata={**segment.metadata, REVIEW_STATE_KEY: state})
 
 
@@ -1925,6 +3385,10 @@ def _next_native_review_route(
     candidate_model_routes: dict[str, str] | None,
     model_limits: dict[str, int] | None = None,
 ) -> str | None:
+    scope = result.metadata.get(_PACKAGED_DRAFT_REVIEW)
+    if scope and scope.get("kind") == "primary-fallback":
+        route = _primary_fallback_route(result, scope, stage, route_models, model_limits)
+        return route if not route or route in routes else None
     if scope := _dialogue_tone_scope(result):
         return _dialogue_tone_route(result, scope, stage, route_models, model_limits)
     if stage == "review-rewrite":
@@ -1978,6 +3442,15 @@ def _next_native_review_route(
     ]
     for route in routes:
         model = route_models.get(route, "")
+        if any(
+            item.provider == route and model and item.model == model
+            and item.candidate_generation < result.candidate_generation
+            and item.operational is not True and item.status in {"error", "refused"}
+            and (item.stage in JUDGE_STAGES if stage == "review"
+                 else item.stage == stage or item.stage.startswith(stage + "-"))
+            for item in result.attempts
+        ):
+            continue
         if model_limits and model in model_limits and (
             _review_model_call_counts(result, model, route_models)[0] >= model_limits[model]
         ):
@@ -2113,6 +3586,14 @@ def collect_native_review(
     summary = merge_native_pass(work_dir, segments, merged, manifest_path=manifest_path)
     rows = _read_jsonl(merged)
     accepted: list[TranslationResult] = []
+    collector_decisions = {}
+    triage_policy = ({key: stable_hash(value) for key, value in {
+        "sample_percent": sample_percent, "high_risk_categories": high_risk_categories,
+        "routing": routing, "target_language": target_language,
+        "glossary": [asdict(item) for item in glossary or []], "extra_patterns": extra_patterns,
+        "max_length_ratio": max_length_ratio, "reference_cues": reference_cues,
+        "dialogue_contexts": dialogue_contexts, "primary_translator": primary_translator,
+    }.items()} if tier == "triage" else None)
     strong: list[Segment] = []
     rewrite: list[Segment] = []
     fallback: list[Segment] = []
@@ -2152,6 +3633,10 @@ def collect_native_review(
         )
         model = (manifest.get("route_binding") or {}).get("model") or route_models.get(provider, "")
         packaged = result.metadata.get(_PACKAGED_DRAFT_REVIEW)
+        if packaged and packaged.get("kind") == "primary-fallback":
+            if _primary_fallback_route(result, packaged, "review", route_models,
+                                       routing.get("review_model_call_limits")) != provider:
+                raise ValueError("E_PACKAGED_DRAFT_REVIEW_SCOPE")
         if packaged and packaged.get("kind") == "dialogue-tone":
             if _dialogue_tone_route(result, packaged, "review", route_models,
                                     routing.get("review_model_call_limits")) != provider:
@@ -2159,7 +3644,7 @@ def collect_native_review(
             if row.get("provider") == "native-control" and row.get("issues") == ["worker_interrupted"]:
                 awaiting.append(segment)
                 continue
-        elif packaged and (packaged["provider"], packaged["model"]) != (provider, model):
+        elif packaged and packaged.get("kind") != "primary-fallback" and (packaged["provider"], packaged["model"]) != (provider, model):
             raise ValueError("E_PACKAGED_DRAFT_REVIEW_SCOPE")
         control_changed = bool(packaged and controls.findall(segment.source) != controls.findall(result.text))
         stage = "review-triage" if tier == "triage" else "review"
@@ -2167,9 +3652,25 @@ def collect_native_review(
         if row["status"] == "success":
             try:
                 verdict = _compact_verdict(row["text"])
+                if (manifest.get("execution_contract", {}).get("private_review_findings") == "candidate-bound-v1"
+                        and verdict.verdict is ReviewVerdict.REWRITE):
+                    findings = verdict.raw.get("findings")
+                    if (not isinstance(findings, list) or len(findings) != len(verdict.issues)
+                            or any(not isinstance(item, dict) or set(item) != {"issue", "candidate_span", "instruction"}
+                                   or any(not isinstance(value, str) or not value.strip() or len(value) > 4000
+                                          for value in item.values())
+                                   or item["candidate_span"] not in result.text for item in findings)
+                            or {item["issue"] for item in findings} != set(verdict.issues)):
+                        raise ValueError("E_PRIVATE_REVIEW_FINDINGS_REQUIRED")
+                    result.metadata["rewrite_findings"] = {
+                        "candidate_generation": result.candidate_generation,
+                        "candidate_digest": result.candidate_digest, "items": findings,
+                    }
             except (ValueError, TypeError):
+                verdict = None
                 invalid_verdicts += 1
             except Exception:
+                verdict = None
                 # Protocol errors remain private and pending, never approvals.
                 invalid_verdicts += 1
         status = ("approved" if verdict and verdict.verdict is ReviewVerdict.OK
@@ -2292,6 +3793,13 @@ def collect_native_review(
             result.review_outcome = "approved"
             result.acceptance_authority = "reviewer"
             result.metadata["review_tier"] = tier
+        if tier == "triage":
+            collector_decisions[result.segment_id] = {
+                "schema": "parr0t.triage-acceptance-decision.v1", "policy": triage_policy,
+                "manifest_fingerprint": stable_hash(manifest), "route": {"provider": provider, "model": model},
+                "verdict": "ok", "escalation_reasons": list(reasons),
+                "integrity_passed": not integrity, "language_passed": not language_reasons,
+            }
         accepted.append(result)
     if user_requested_model_replan:
         predecessor = stable_hash(manifest)
@@ -2302,7 +3810,10 @@ def collect_native_review(
     if same_model_results:
         write_results(output / "same-model-review.json", same_model_results)
     if routing.get("review_triagers"):
-        _lock_review_approvals(work_dir, accepted)
+        _lock_review_approvals(work_dir, accepted, contexts=segments,
+                               provenance={"kind": "native_review", "manifest": manifest_path.relative_to(work_dir).as_posix(),
+                                           "manifest_fingerprint": stable_hash(manifest), "review_tier": tier},
+                               collector_decisions=collector_decisions)
         predecessor = stable_hash(manifest)
         parents = {} if tier == "triage" else _review_queue_parents(segments)
         locator = {"predecessor_manifest": manifest_path.relative_to(work_dir).as_posix()} if user_requested_model_replan else {}
@@ -2363,7 +3874,7 @@ def _prepare_failed_triage_same_model(
     if not imported or imported[-1] != wave:
         raise ValueError("E_NATIVE_TRIAGE_FALLBACK_BINDING")
     launch = native_launch_summary(work_dir, dispatch_path)
-    if launch["issue_codes"] or launch["started_workers"] != launch["expected_workers"]:
+    if launch["issue_codes"]:
         raise ValueError("E_NATIVE_TRIAGE_FALLBACK_BINDING")
     receipt = _validated_native_wave_relay_receipt(work_dir, plan, wave, manifest=child, launch_evidence=launch)
     require_native_workers_ended(work_dir, dispatch_path, require_terminal_evidence=True)
@@ -2438,8 +3949,7 @@ def _approved_package_row(work_dir: Path, row: TranslationResult, user_rows: dic
             and user_rows.get(row.segment_id) == stable_hash(row.to_dict())
         )
     return (row.status == "reviewed" and row.acceptance_authority == "reviewer"
-            and _review_approval_path(work_dir, row.segment_id, row.source,
-                                      row.candidate_generation, row.candidate_digest).is_file())
+            and _review_approval_state(work_dir, row)[0] == "valid")
 
 
 def _prepare_host_denied_triage_fallback(
@@ -2959,6 +4469,8 @@ def process_native_review_followup(
     stage = "review" if operation == "judge" else "review-rewrite"
     routing = config.get("routing", {})
     audited = bool(routing.get("review_triagers"))
+    approval_provenance = ({"kind": "api_review",
+        "input_fingerprint": stable_hash_sequence(asdict(segment) for segment in segments)} if audited else None)
     review_selection = _review_admission(work_dir, segments, routing, stage=stage)
     if audited:
         routes = routing.get("reviewers" if operation == "judge" else "rewriters", [])
@@ -3172,7 +4684,8 @@ def process_native_review_followup(
         payload = {"results": [cached[s.id].to_dict() for s in segments if s.id in cached]}
         _atomic_json(cache_path, payload)
         if audited:
-            _lock_review_approvals(work_dir, [item for item in completed if item.status == "reviewed"])
+            _lock_review_approvals(work_dir, [item for item in completed if item.status == "reviewed"],
+                                   contexts=(item[0] for item in chunk), provenance=approval_provenance)
             _atomic_json(results_path, payload)
         if progress_callback is not None:
             try:
@@ -3265,8 +4778,9 @@ def process_native_review_followup(
             unresolved.append(_pending_segment(segment, result))
     write_results(output / "accepted.json", accepted)
     if audited:
-        _lock_review_approvals(work_dir, accepted)
-        predecessor = stable_hash_sequence(asdict(segment) for segment in segments)
+        _lock_review_approvals(work_dir, accepted, contexts=segments,
+                               provenance=approval_provenance)
+        predecessor = approval_provenance["input_fingerprint"]
         parents = _review_queue_parents(segments)
         _issue_review_queue(work_dir, rewrite, "rewrite", predecessor, parents)
         _issue_review_queue(work_dir, confirmation, "confirmation", predecessor, parents)

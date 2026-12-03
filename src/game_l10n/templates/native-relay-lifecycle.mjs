@@ -297,6 +297,7 @@ export default function createNativeRelayLifecycle({ workspace, relayPath, execu
     try {
       bound = load(ctx);
       if (!bound) throw new Error("launch binding disappeared");
+      await flushContextEnds(bound, ctx);
       if (["parr0t_process", "parr0t_exec"].includes(event.toolName)) {
         const argv = event.input.argv;
         if (Array.isArray(argv) && argv.some(value => ["seal-data-plane-task", "seal-native-wave-relay"].includes(value))) {

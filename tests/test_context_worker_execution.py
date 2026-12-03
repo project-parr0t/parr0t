@@ -430,6 +430,38 @@ class ContextWorkerExecutionTests(unittest.TestCase):
         self.assertTrue(sealed["execution"]["finalizer_skipped"])
         self.assertTrue(sealed["execution"]["complete"])
 
+    def test_context_seal_recovers_only_host_observed_ending_events(self) -> None:
+        bind_omp_isolation(self, self.work)
+        configure_native_runtime(self.work, "omp", {"native-sol": "fixture/sol"}, omp_isolation="guarded")
+        self.prepare_snapshot("terminal callback recovery")
+        relay = self.output / "relay.json"
+        bind_data_plane_launch(self.work, relay)
+        contract = json.loads(relay.read_text(encoding="utf-8"))["launch_contract"]
+        name = contract["tasks"][0]
+        record_native_launch(self.work, relay, event="capability-available")
+        record_native_launch(self.work, relay, event="worker-started", task=name,
+                             worker_id="synthetic-ended-child", model=contract["model"])
+        record_data_plane_relay_event(self.work, relay, event="worker-started", slot=1)
+        fingerprint = hashlib.sha256(relay.read_bytes()).hexdigest()
+        key = hashlib.sha256(f"{fingerprint}\0{name}".encode()).hexdigest()
+        admission = self.work / ".game-l10n/native/omp-launch-admissions" / f"{key}.json"
+        admission.parent.mkdir(parents=True, exist_ok=True)
+        record = {"schema": "parr0t.omp-native-admission.v1", "relay_sha256": fingerprint,
+                  "task": name, "state": "started", "worker_id": "synthetic-ended-child"}
+        admission.write_text(json.dumps(record), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "WORKER_ACTIVE"):
+            seal_data_plane_task(self.work, relay, worker_ended=True)
+        admission.write_text(json.dumps({**record, "state": "ending", "worker_id": "wrong-child"}), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "terminal worker identity changed"):
+            seal_data_plane_task(self.work, relay, worker_ended=True)
+        admission.write_text(json.dumps({**record, "state": "ending"}), encoding="utf-8")
+        sealed = seal_data_plane_task(self.work, relay, worker_ended=True)
+        self.assertEqual(sealed["issue_codes"], ["relay_execution_incomplete"])
+        self.assertEqual(sealed["execution"]["started_workers"], 1)
+        self.assertEqual(sealed["execution"]["terminal_workers"], 1)
+        self.assertFalse(sealed["execution"]["finalizer_started"])
+        self.assertEqual(json.loads(admission.read_text(encoding="utf-8"))["state"], "ended")
+
     def test_denied_before_any_worker_start_seals_without_fabricated_children(self) -> None:
         configure_native_runtime(self.work, "codex", {"native-sol": "gpt-6.1-sol"})
         self.prepare_snapshot("denied admission")

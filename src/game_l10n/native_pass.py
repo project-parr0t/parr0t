@@ -37,7 +37,7 @@ from .native_runtime import (
     _unstarted_launch_ledger,
     _WAVE_WORKER_DISPATCH_REVISION,
     launch_contract,
-    native_launch_summary,
+    native_launch_evidence,
     native_runtime,
     require_native_workers_ended,
 )
@@ -1042,7 +1042,7 @@ def _compact_worker_material(rows: Iterable[dict[str, Any]]) -> dict[str, Any]:
             history = metadata.get("_parr0t_review_state", {})
             state = history.get("metadata", {})
             roles[CANDIDATE_METADATA_KEY] = intern({"text": metadata[CANDIDATE_METADATA_KEY]["text"]})
-            feedback = {name: state[name] for name in ("rewrite_issues", "target_language_risk")
+            feedback = {name: state[name] for name in ("rewrite_issues", "rewrite_findings", "target_language_risk")
                         if state.get(name)}
             attempts = history.get("attempts", [])
             if (attempts and attempts[-1].get("stage") == "review-rewrite"
@@ -1061,6 +1061,59 @@ def _compact_worker_material(rows: Iterable[dict[str, Any]]) -> dict[str, Any]:
 
 def _encoded_worker_view(rows: Iterable[dict[str, Any]]) -> bytes:
     return json.dumps(_compact_worker_material(rows), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+def _pack_native_batches(
+    segments: list[Segment], *, pass_kind: str, task_max_records: int,
+    task_min_records: int, task_max_material_tokens: int, view_token_cap: int | None = None,
+) -> list[list[tuple[int, Segment, int]]]:
+    batches: list[list[tuple[int, Segment, int]]] = []
+    current: list[tuple[int, Segment, int]] = []
+    current_tokens = 0
+    for ordinal, segment in enumerate(segments):
+        estimated_tokens = _estimated_material_tokens(segment)
+        if estimated_tokens > task_max_material_tokens:
+            raise ValueError(
+                "E_NATIVE_INPUT_CAPACITY_EXCEEDED: compact the bound target context "
+                "or configure a larger max_material_tokens within the selected model's capacity"
+            )
+        # A mostly full translation batch ends at a scene change so a scene is translated
+        # by one worker with one shared context; hard caps are unchanged.
+        scene_break = (
+            pass_kind == "translation"
+            and bool(current)
+            and bool(segment.scene)
+            and bool(current[-1][1].scene)
+            and segment.scene != current[-1][1].scene
+            and (
+                len(current) * 4 >= task_max_records * 3
+                or current_tokens * 4 >= task_max_material_tokens * 3
+            )
+        )
+        if current and (
+            scene_break
+            or len(current) >= task_max_records
+            or current_tokens + estimated_tokens > task_max_material_tokens
+        ):
+            batches.append(current)
+            current = []
+            current_tokens = 0
+        current.append((ordinal, segment, estimated_tokens))
+        current_tokens += estimated_tokens
+    if current:
+        batches.append(current)
+    _rebalance_small_tail(
+        batches,
+        min_records=task_min_records,
+        max_records=task_max_records,
+        max_material_tokens=task_max_material_tokens,
+    )
+    if view_token_cap is not None and task_max_material_tokens > view_token_cap:
+        batches = _fit_review_worker_batches(
+            batches, max_records=task_max_records, min_records=task_min_records,
+            max_material_tokens=task_max_material_tokens, view_token_cap=view_token_cap,
+        )
+    return batches
 
 
 def _fit_review_worker_batches(
@@ -1308,23 +1361,24 @@ def prepare_native_tasks(
         and source_policy["authorization"] != "default_deny"
     ):
         raise ValueError("E_CONTENT_SOURCE_POLICY_IMMUTABLE")
+    review_workload = pass_kind in {"review", "rewrite"}
     if max_records is None:
         max_records = (
             DEFAULT_REVIEW_MAX_RECORDS
-            if pass_kind == "review"
+            if review_workload
             else DEFAULT_MAX_RECORDS
         )
     if max_material_tokens is None:
         max_material_tokens = (
             DEFAULT_REVIEW_MAX_MATERIAL_TOKENS
-            if pass_kind == "review"
+            if review_workload
             else DEFAULT_MAX_MATERIAL_TOKENS
         )
     if not isinstance(max_records, int) or isinstance(max_records, bool) or max_records < 1:
         raise ValueError("max_records must be a positive integer")
     if min_records is None:
         min_records = min(
-            DEFAULT_REVIEW_MIN_RECORDS if pass_kind == "review" else DEFAULT_MIN_RECORDS,
+            DEFAULT_REVIEW_MIN_RECORDS if review_workload else DEFAULT_MIN_RECORDS,
             max_records,
         )
     if not isinstance(min_records, int) or isinstance(min_records, bool) or not 1 <= min_records <= max_records:
@@ -1476,7 +1530,7 @@ def prepare_native_tasks(
         from .native_review import (
             _bound_result, _capped_confirmation_ids, _review_admission, _review_candidate_locked, _review_failed_route,
             _native_rewrite_round_limit_reached, _PACKAGED_DRAFT_REVIEW, _packaged_review_limit, _review_model_call_counts,
-            _language_repair_route,
+            _language_repair_route, _HELD_APPROVAL_CONFIRMATION,
             _review_queue_superseded, _rewrite_failed_route, _round_limited_rewrite, partition_native_review_routes,
         )
 
@@ -1484,6 +1538,14 @@ def prepare_native_tasks(
                  else "review-triage" if review_tier == "triage" else "review")
         queue_routes: dict[str, str] = {}
         review_selection = _review_admission(work_dir, segments, routing, stage=stage, queue_routes=queue_routes)
+        for segment in segments:
+            confirmation = _bound_result(segment).metadata.get(_HELD_APPROVAL_CONFIRMATION)
+            if confirmation and stage == "review" and queue_routes.get(segment.id) == "escalation":
+                if ((confirmation.get("initial_provider"), confirmation.get("initial_model"))
+                        != (provider, (route_binding or {}).get("model"))
+                        or (not (review_split or {}).get("depth", 0)
+                            and confirmation.get("initial_manifest") != manifest_path.relative_to(work_dir).as_posix())):
+                    raise ValueError("E_HELD_APPROVAL_CONFIRMATION_ALREADY_BOUND")
         if routing.get("review_triagers"):
             if not manifest_path.is_file():
                 if any(_review_candidate_locked(work_dir, s) for s in segments):
@@ -1508,7 +1570,7 @@ def prepare_native_tasks(
             for segment in segments:
                 result = _bound_result(segment)
                 scope = result.metadata.get(_PACKAGED_DRAFT_REVIEW)
-                if scope and scope.get("kind") == "dialogue-tone":
+                if scope and scope.get("kind") in {"dialogue-tone", "primary-fallback"}:
                     continue  # The signed scope's route and limit are checked by the partition.
                 scoped_repair = (pass_kind == "rewrite" and _language_repair_route(result, route_models, limits) == provider)
                 if scope and scope["model"] != expected_model and not scoped_repair:
@@ -1681,52 +1743,12 @@ def prepare_native_tasks(
                 view_token_cap = limits.get(model)
     expected: set[str] = set()
     tasks: list[dict[str, Any]] = []
-    batches: list[list[tuple[int, Segment, int]]] = []
-    current: list[tuple[int, Segment, int]] = []
-    current_tokens = 0
-    for ordinal, segment in enumerate(segments):
-        estimated_tokens = _estimated_material_tokens(segment)
-        if estimated_tokens > task_max_material_tokens:
-            raise ValueError(
-                "E_NATIVE_INPUT_CAPACITY_EXCEEDED: compact the bound target context "
-                "or configure a larger max_material_tokens within the selected model's capacity"
-            )
-        # A mostly full translation batch ends at a scene change so a scene is translated
-        # by one worker with one shared context; hard caps are unchanged.
-        scene_break = (
-            pass_kind == "translation"
-            and bool(current)
-            and bool(segment.scene)
-            and bool(current[-1][1].scene)
-            and segment.scene != current[-1][1].scene
-            and (
-                len(current) * 4 >= task_max_records * 3
-                or current_tokens * 4 >= task_max_material_tokens * 3
-            )
-        )
-        if current and (
-            scene_break
-            or len(current) >= task_max_records
-            or current_tokens + estimated_tokens > task_max_material_tokens
-        ):
-            batches.append(current)
-            current = []
-            current_tokens = 0
-        current.append((ordinal, segment, estimated_tokens))
-        current_tokens += estimated_tokens
-    if current:
-        batches.append(current)
-    _rebalance_small_tail(
-        batches,
-        min_records=task_min_records,
-        max_records=task_max_records,
-        max_material_tokens=task_max_material_tokens,
+
+    batches = _pack_native_batches(
+        segments, pass_kind=pass_kind, task_max_records=task_max_records,
+        task_min_records=task_min_records, task_max_material_tokens=task_max_material_tokens,
+        view_token_cap=view_token_cap,
     )
-    if view_token_cap is not None and task_max_material_tokens > view_token_cap:
-        batches = _fit_review_worker_batches(
-            batches, max_records=task_max_records, min_records=task_min_records,
-            max_material_tokens=task_max_material_tokens, view_token_cap=view_token_cap,
-        )
 
     output_dir.mkdir(parents=True, exist_ok=True)
     compact_threshold = min(DEFAULT_REVIEW_MAX_MATERIAL_TOKENS, view_token_cap or DEFAULT_REVIEW_MAX_MATERIAL_TOKENS)
@@ -1793,6 +1815,8 @@ def prepare_native_tasks(
         review_tier=review_tier,
         review_split_max_record_amplification=review_split_max_record_amplification,
     )
+    if pass_kind == "review" and semantic_task_kind == "strong_review":
+        execution_contract["private_review_findings"] = "candidate-bound-v1"
     budget_gate = execution_contract["bulk_budget_gate"]
     for task in tasks:
         task["dispatch_authorized"] = (
@@ -2137,6 +2161,14 @@ def import_native_shard(work_dir: Path, source: Path, shard_name: str, *, model:
     }
 
 
+def _native_wave_launch_summary(work_dir: Path, dispatch: Path) -> dict[str, Any]:
+    summary = native_launch_evidence(work_dir, dispatch)
+    if not summary["launch_observed"] and summary["issue_codes"] == ["E_NATIVE_RELAY_PREFLIGHT_REQUIRED"]:
+        # No launch telemetry is unknown, not an observed dispatch failure.
+        summary["issue_codes"] = []
+    return summary
+
+
 def import_native_wave(
     work_dir: Path,
     manifest_path: Path,
@@ -2162,16 +2194,19 @@ def import_native_wave(
     guarded_host = runtime.get("host") == "omp" and runtime.get("transport", "collaboration") == "collaboration"
     blocked_started_slots = None
     if dispatch.is_file() and (guarded_host or "launch_contract" in json.loads(dispatch.read_text(encoding="utf-8"))):
-        isolation_summary = native_launch_summary(work_dir, dispatch)
+        isolation_summary = _native_wave_launch_summary(work_dir, dispatch)
         if ISOLATION_ISSUE in isolation_summary["issue_codes"]:
             raise ValueError(ISOLATION_ISSUE)
         receipt = _validated_native_wave_relay_receipt(work_dir, plan_fingerprint, wave, manifest=manifest)
+        require_native_workers_ended(
+            work_dir, dispatch, require_terminal_evidence=True,
+            operator_confirmed_stop=(receipt.get("recovery") == INTERRUPTED_REWRITE_RECOVERY),
+        )
         if receipt["issue_codes"]:
             if (receipt["issue_codes"] != ["E_NATIVE_WORKER_MODEL_UNAVAILABLE"]
                     or isolation_summary.get("model_failure_code") not in MODEL_FAILURE_CODES
                     or not receipt["counts"]["ready_tasks"] or not isolation_summary["started_workers"]):
-                raise ValueError("E_NATIVE_WORKER_NOT_STARTED: runtime repair must precede import")
-            require_native_workers_ended(work_dir, dispatch, require_terminal_evidence=True)
+                raise ValueError(f"{receipt['issue_codes'][0]}: runtime repair must precede import")
             payload = json.loads(dispatch.read_bytes())
             not_started = set(isolation_summary["unstarted_tasks"])
             blocked_started_slots = {
@@ -2389,15 +2424,26 @@ def _write_wave_relay_dispatch(
         },
     }
     if manifest["pass_kind"] == "review":
+        findings_required = manifest.get("execution_contract", {}).get("private_review_findings") == "candidate-bound-v1"
+        verdict_format = (
+            "For a completed judgment use row status 'success' and JSON in row text: "
+            "{{\"verdict\":\"ok\",\"issues\":[],\"findings\":[]}} or "
+            "{{\"verdict\":\"rewrite\",\"issues\":[...],\"findings\":[...]}}. "
+            "For every issue supply exactly one private finding with fields issue, candidate_span, instruction. "
+            "candidate_span must quote the exact affected current wording; instruction must state the concrete "
+            "correction grounded in source or bound context, not a style preference or a repeated issue label. "
+            "Do not invent a defect to fill this structure. Each string must be nonempty and at most 4000 characters. "
+            if findings_required else
+            "For a completed judgment use row status 'success' and put only one compact verdict in "
+            "row text: 'OK' or 'REWRITE <comma-separated issue codes>'. "
+        )
         unsigned["relay_contract"]["worker_message_template"] += (
             f"\nJudge the existing candidate in segment.metadata.{CANDIDATE_METADATA_KEY}.text "
             "against the source and the bound context. Do not translate, rewrite, or echo the candidate. "
             "Judge the current wording on its own: accept grounded equivalent phrasing, not just your preferred wording. "
             "Flag terminology only for an incorrect referent, a binding authority conflict, or a material inconsistency "
             "shown by the bound evidence; do not treat a historical finding as proof it persists. "
-            "For a completed judgment use row status 'success' and put only one compact verdict in "
-            "row text: 'OK' or 'REWRITE <comma-separated issue codes>'. Allowed issue codes: "
-            "meaning, omission, addition, voice, register, terminology, consistency, formatting, "
+            + verdict_format + "Allowed issue codes: meaning, omission, addition, voice, register, terminology, consistency, formatting, "
             "fluency, literalism, reference_loss, tone_rhythm, function, condition, unit, "
             "knowledge_order, length_risk, slot_composition. Use at most four codes. "
             "For a refusal or operational error use the corresponding row status and empty text."
@@ -2406,6 +2452,8 @@ def _write_wave_relay_dispatch(
         unsigned["relay_contract"]["worker_message_template"] += (
             f"\nCorrect the current candidate in segment.metadata.{CANDIDATE_METADATA_KEY}.text, not an earlier draft. "
             "Use segment.metadata._parr0t_review_state.metadata.rewrite_issues to focus the correction. "
+            "Read candidate-bound rewrite_findings from that same metadata when present and address its "
+            "quoted spans and concrete instructions. Findings for another generation/digest are history, not current defects. "
             "The same metadata may include last_rewrite_issues: reasons the previous correction was rejected, "
             "not proof that the current candidate has those defects. Resolve those failures in the new correction. "
             "For meaning, rederive the affected clause from the original before writing the target wording; "
@@ -2431,6 +2479,8 @@ def _write_wave_relay_dispatch(
             "visible wording. Copy those protected pieces verbatim in their original order; do not add "
             "or remove line breaks. Before writing the result, verify both the locked writing system and "
             "the exact protected pieces against the bound source. Never invent text for an identifier/control."
+            " If the visible wording cannot be translated under these constraints, report a non-success row "
+            "with empty text and fallback_required; never label an unchanged source copy as successful recovery."
         )
     path = _wave_relay_dispatch_path(work_dir, plan_fingerprint, wave)
     previous = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
@@ -2466,7 +2516,7 @@ def _write_wave_relay_dispatch(
     )
     model = (manifest.get("route_binding") or {}).get("model")
     if launch is not None and model is not None and launch.get("model") != model:
-        raise ValueError("E_NATIVE_MODEL_REPLAN_REQUIRED: prepare pending targets with the new exact model")
+        raise ValueError("E_NATIVE_LAUNCH_INVALID: new dispatch must use a fresh current-model manifest")
     _preserve_legacy_launch_fields(launch, previous_launch)
     if launch is not None:
         if "message_isolation" in launch:
@@ -2521,6 +2571,10 @@ def _restore_unobserved_omp_dispatch(
 ) -> bool:
     """Recompile an ended unreadable dispatch only when no execution evidence exists."""
     issue = "E_NATIVE_RELAY_DISPATCH_UNREADABLE"
+    root = work_dir.resolve()
+    # Canonicalize the workspace spelling (including Windows short names), but
+    # still reject links that redirect any dispatch component beneath that root.
+    path = root / path.relative_to(work_dir)
     runtime = native_runtime(work_dir, required=True)
     if (runtime["host"] != "omp" or runtime.get("transport", "collaboration") != "collaboration"
             or path.resolve() != path or not manifest.get("execution_namespace")
@@ -2528,7 +2582,6 @@ def _restore_unobserved_omp_dispatch(
             or any(path.parent.glob(f"{path.stem}-receipt.json*"))):
         raise ValueError(issue)
     runtime_isolation(work_dir, runtime)
-    root = work_dir.resolve()
     slots = set()
     for task in tasks:
         _validate_manifest_task_file(manifest_path, manifest, task)
@@ -2668,20 +2721,9 @@ def _repair_ended_wave_relay(
         return _validate_manifest_rows(work_dir, manifest, rows, bound_segments=bound_segments)
 
     legacy_results = []
-    previously_preserved = {row["task"] for row in (old_launch or {}).get("legacy_results", [])}
     for task, binding in zip(tasks, bindings):
         result = work_dir / binding["result"]
         if result.is_file():
-            if (old_launch is not None and binding["task"] not in previously_preserved
-                    or old_launch is None and runtime["host"] == "omp"
-                    and runtime.get("transport", "collaboration") == "collaboration"):
-                # A result written without a recorded launch cannot be silently
-                # relabeled as the newly selected model's output.
-                archive = result.with_name(result.name + ".unstarted-original-" + _file_sha256(result))
-                if archive.exists() and archive.read_bytes() != result.read_bytes():
-                    raise ValueError("E_NATIVE_RELAY_RECEIPT_INVALID")
-                result.replace(archive)
-                continue
             _complete_ended_task_result(
                 work_dir / binding["task"], result, expected_records=task["records"],
                 validate_rows=validate_rows,
@@ -2767,7 +2809,12 @@ def _interrupted_rewrite_slots(
         require_native_workers_ended(work_dir, relay_path, require_terminal_evidence=True)
     elif set(launch["issue_codes"]) - {"E_NATIVE_WORKER_NOT_STARTED", "E_NATIVE_RELAY_PREFLIGHT_REQUIRED"}:
         raise ValueError("E_NATIVE_INTERRUPTED_REWRITE_INVALID: require an interrupted OMP rewrite binding")
-    return {Path(task).name for task in launch["unstarted_tasks"]}
+    unstarted = set(launch["unstarted_tasks"])
+    return {
+        Path(binding["task"]).name
+        for binding in payload["task_bindings"]
+        if binding["task"] in unstarted
+    }
 
 
 def _complete_ended_task_result(
@@ -2879,7 +2926,6 @@ def seal_native_wave_relay(
     ended_tasks: tuple[str, ...] = (),
     relay_ended: bool = False,
     confirm_rewrite_workers_stopped: bool = False,
-    require_omp_preflight: bool = False,
 ) -> dict[str, Any]:
     """Seal one relay and deterministically queue workers that ended without output."""
 
@@ -3063,12 +3109,7 @@ def seal_native_wave_relay(
     effective_ended_tasks = ended_tasks
     runtime = native_runtime(work_dir) or {}
     guarded_host = runtime.get("host") == "omp" and runtime.get("transport", "collaboration") == "collaboration"
-    launch = native_launch_summary(work_dir, resolved) if "launch_contract" in payload or guarded_host else None
-    if require_omp_preflight and guarded_host and launch and launch["issue_codes"] == ["E_NATIVE_RELAY_PREFLIGHT_REQUIRED"]:
-        raise ValueError(
-            "E_NATIVE_RELAY_PREFLIGHT_REQUIRED: invoke the bound task before sealing, "
-            "or record the actual host dispatch failure"
-        )
+    launch = _native_wave_launch_summary(work_dir, resolved) if "launch_contract" in payload or guarded_host else None
     unstarted = (
         _interrupted_rewrite_slots(work_dir, resolved, payload, launch)
         if confirm_rewrite_workers_stopped else set()
@@ -3092,7 +3133,7 @@ def seal_native_wave_relay(
             if _read_structurally_bound_result(task, result, validate_rows=validate_rows) is None
         )
     elif launch_blocked and ended_tasks:
-        raise ValueError("E_NATIVE_WORKER_NOT_STARTED: restore the relay before sealing worker errors")
+        raise ValueError(f"{launch['issue_codes'][0]}: restore the relay before sealing worker errors")
 
     unknown_ended = [
         name for name in effective_ended_tasks if name not in bindings_by_name
@@ -3223,15 +3264,23 @@ def _validated_native_wave_relay_receipt(
     omp_host = runtime.get("host") == "omp" and runtime.get("transport", "collaboration") == "collaboration"
     launch = launch_evidence
     if launch is None and ("launch_contract" in dispatch or omp_host):
-        launch = native_launch_summary(work_dir, dispatch_path)
+        launch = _native_wave_launch_summary(work_dir, dispatch_path)
     unstarted = (
         _interrupted_rewrite_slots(work_dir, dispatch_path, dispatch, launch)
         if recovered_rewrite else set()
+    )
+    obsolete_missing_start = (
+        isinstance(receipt.get("issue_codes"), list)
+        and bool(receipt["issue_codes"])
+        and set(receipt["issue_codes"]) <= {
+            "E_NATIVE_WORKER_NOT_STARTED", "E_NATIVE_RELAY_PREFLIGHT_REQUIRED",
+        }
     )
     # A blocked receipt is an immutable observation. Capability may have been
     # restored since it was sealed; resume may reopen only this bound blocker.
     if (
         allow_runtime_repair and "launch_contract" in dispatch
+        and not obsolete_missing_start
         and isinstance(receipt.get("issue_codes"), list) and receipt["issue_codes"]
         and set(receipt["issue_codes"]) <= RUNTIME_ISSUES
         and receipt.get("schema") == NATIVE_WAVE_RELAY_RECEIPT_SCHEMA
@@ -3240,7 +3289,7 @@ def _validated_native_wave_relay_receipt(
         and receipt.get("wave") == wave
         and receipt.get("receipt_fingerprint") == stable_hash(unsigned)
     ):
-        native_launch_summary(work_dir, dispatch_path)
+        _native_wave_launch_summary(work_dir, dispatch_path)
         return receipt
     bound_segments: dict[str, Segment] = {}
 
@@ -3299,11 +3348,13 @@ def _validated_native_wave_relay_receipt(
         or receipt.get("dispatch_fingerprint") != dispatch.get("dispatch_fingerprint")
         or receipt.get("wave") != wave
         or receipt.get("counts") != expected_counts
-        or receipt.get("issue_codes") != expected_issues
+        or (not obsolete_missing_start and receipt.get("issue_codes") != expected_issues)
         or receipt.get("receipt_fingerprint") != stable_hash(unsigned)
     ):
         raise ValueError("E_NATIVE_RELAY_RECEIPT_INVALID")
-    return receipt
+    # Historical absence-only receipts retain their bytes and unobserved launch
+    # provenance. Their missing telemetry is not a current operational failure.
+    return {**receipt, "issue_codes": expected_issues} if obsolete_missing_start else receipt
 
 
 def _native_control_state_path(
@@ -3799,7 +3850,7 @@ def _native_review_call_budget(work_dir: Path, manifest_path: Path, manifest: di
             remaining = 1 if remaining is None else min(remaining, 1)
             continue
         packaged = saved.get("metadata", {}).get(_PACKAGED_DRAFT_REVIEW)
-        if packaged and packaged.get("kind") == "dialogue-tone":
+        if packaged and packaged.get("kind") in {"dialogue-tone", "primary-fallback"}:
             remaining = 1 if remaining is None else min(remaining, 1)
             continue
         if packaged:
@@ -4081,6 +4132,12 @@ def _native_control_step_single(
         raise ValueError("Native result directory must stay inside the private workspace") from exc
     results_dir.mkdir(parents=True, exist_ok=True)
     manifest = _load_task_manifest(work_dir, manifest_path)
+    route = manifest.get("route_binding") or {}
+    model_changed = (
+        route.get("model") is not None
+        and (native_runtime(work_dir) or {}).get("models", {}).get(route.get("provider"), route["model"])
+        != route["model"]
+    )
     if manifest.get("version") not in {
         LEGACY_WORKER_SPLIT_MANIFEST_VERSION,
         TASK_MANIFEST_VERSION,
@@ -4150,7 +4207,6 @@ def _native_control_step_single(
             raise ValueError("E_NATIVE_CONTROL_STATE_INVALID: imported task count is invalid")
     import_summary: dict[str, Any] | None = None
     rebound_relay = False
-    resumed_tasks: list[dict[str, Any]] | None = None
     next_wave = (
         waves[state["imported_wave_count"]]
         if state["imported_wave_count"] < len(waves)
@@ -4159,11 +4215,6 @@ def _native_control_step_single(
 
     if next_wave is not None:
         _require_native_wave_open(work_dir, plan_fingerprint, next_wave)
-        route = manifest.get("route_binding") or {}
-        if require_runtime and route.get("model") is not None and (
-            native_runtime(work_dir, required=True)["models"].get(route["provider"]) != route["model"]
-        ):
-            raise ValueError("E_NATIVE_MODEL_REPLAN_REQUIRED: prepare pending targets with the new exact model")
         tasks = wave_tasks[next_wave]
         ready_paths = [
             results_dir / task["file"]
@@ -4199,7 +4250,7 @@ def _native_control_step_single(
                 )
                 ready_results = sealed["counts"]["ready_tasks"]
         rebound_relay = (
-            resume_relay and not confirm_rewrite_workers_stopped and require_runtime and _repair_ended_wave_relay(
+            resume_relay and not model_changed and not confirm_rewrite_workers_stopped and require_runtime and _repair_ended_wave_relay(
                 work_dir, manifest_path, manifest, results_dir, next_wave, tasks, plan_fingerprint,
             )
         )
@@ -4250,13 +4301,16 @@ def _native_control_step_single(
             runtime = native_runtime(work_dir) or {}
             guarded_host = runtime.get("host") == "omp" and runtime.get("transport", "collaboration") == "collaboration"
             if "launch_contract" in existing_dispatch or guarded_host:
-                observed = native_launch_summary(work_dir, relay_dispatch_path)
+                observed = _native_wave_launch_summary(work_dir, relay_dispatch_path)
                 unobserved_relay = (
                     observed.get("launch_observed") is False
                     and not relay_receipt_path.is_file()
+                    and not ready_results
                 )
-                if unobserved_relay:
-                    ready_results = 0
+                if ready_results == len(tasks) and not relay_receipt_path.is_file():
+                    # Reuse sealing's bound-result validation, without asserting
+                    # that an unobserved relay or any unfinished worker ended.
+                    seal_native_wave_relay(work_dir, relay_dispatch_path)
                 if ISOLATION_ISSUE in observed["issue_codes"]:
                     relay_issue = ISOLATION_ISSUE
         budget_issue = _native_budget_issue(execution_contract, state, next_wave)
@@ -4297,56 +4351,21 @@ def _native_control_step_single(
                         "E_NATIVE_WAVE_INCOMPLETE",
                     )
                 if (
-                    resume_relay and not confirm_rewrite_workers_stopped
-                    and relay_issue == "E_NATIVE_WORKER_NOT_STARTED"
-                    and observed["issue_codes"] == ["E_NATIVE_WORKER_NOT_STARTED"]
-                    and existing_dispatch.get("launch_contract", {}).get("worker_dispatches")
-                    and guarded_host and not budget_issue and not control_limit_hit
+                    not confirm_rewrite_workers_stopped
+                    and relay_issue == "E_NATIVE_WAVE_INCOMPLETE"
+                    and set(json.loads(relay_receipt_path.read_bytes()).get("issue_codes", [])) <= {
+                        "E_NATIVE_WORKER_NOT_STARTED", "E_NATIVE_RELAY_PREFLIGHT_REQUIRED",
+                    }
+                    and not observed["issue_codes"]
                 ):
-                    # Use the original dispatch: its ledger and OMP admissions
-                    # exclude all started slots from the next relay's preflight.
+                    # The old receipt already closed this relay. Preserve its
+                    # evidence and finish ordinary terminal result accounting,
+                    # rather than replaying completed or admitted work.
                     require_native_workers_ended(work_dir, relay_dispatch_path)
-                    unstarted = set(observed["unstarted_tasks"])
-                    jobs = [
-                        (task, (work_dir / binding["result"]).resolve())
-                        for task, binding in zip(tasks, existing_dispatch["task_bindings"], strict=True)
-                        if binding["task"] in unstarted
-                    ]
-                    if len(jobs) != len(unstarted) or not jobs or any(
-                        result != (results_dir / task["file"]).resolve() for task, result in jobs
-                    ):
-                        raise ValueError("E_NATIVE_RELAY_RECEIPT_INVALID: retry slot binding changed")
-                    resumed_tasks = [task for task, _ in jobs]
-                    for task in resumed_tasks:
-                        if not _native_task_dispatch_allowed(manifest, task):
-                            raise ValueError("E_NATIVE_DISPATCH_NOT_AUTHORIZED")
-                        _validate_manifest_task_file(manifest_path, manifest, task)
-                    for path, kind in (
-                        *((result, "unstarted-original") for _, result in jobs if result.exists()),
-                        (relay_receipt_path, "legacy"),
-                    ):
-                        original = path.read_bytes()
-                        archive = path.with_name(f"{path.name}.{kind}-{hashlib.sha256(original).hexdigest()}")
-                        if archive.exists() and archive.read_bytes() != original:
-                            raise ValueError("E_NATIVE_RELAY_RECEIPT_INVALID: retry archive changed")
-                        path.replace(archive)
-                    rebound_relay = True
-                elif (
-                    resume_relay and not confirm_rewrite_workers_stopped
-                    and relay_issue == "E_NATIVE_RELAY_PREFLIGHT_REQUIRED"
-                    and not observed["launch_observed"] and not observed["started_workers"]
-                    and existing_dispatch.get("launch_contract", {}).get("worker_dispatches")
-                    and guarded_host and not budget_issue and not control_limit_hit
-                ):
-                    require_native_workers_ended(work_dir, relay_dispatch_path)
-                    original = relay_receipt_path.read_bytes()
-                    archive = relay_receipt_path.with_name(
-                        f"{relay_receipt_path.name}.legacy-{hashlib.sha256(original).hexdigest()}"
-                    )
-                    if archive.exists() and archive.read_bytes() != original:
-                        raise ValueError("E_NATIVE_RELAY_RECEIPT_INVALID: retry archive changed")
-                    relay_receipt_path.replace(archive)
-                    rebound_relay = True
+                    _archive_ended_result(relay_receipt_path, relay_receipt_path.read_bytes())
+                    sealed = seal_native_wave_relay(work_dir, relay_dispatch_path, relay_ended=True)
+                    ready_results = sealed["counts"]["ready_tasks"]
+                    relay_issue = next(iter(sealed["issue_codes"]), "")
                 elif (
                     resume_relay and not confirm_rewrite_workers_stopped
                     and relay_issue in RUNTIME_ISSUES
@@ -4478,12 +4497,19 @@ def _native_control_step_single(
         state["active_wave"] = 0
         state["control_steps_in_wave"] = 0
 
+    # Historical outputs keep their immutable model binding. Only a prospective
+    # dispatch needs the current selection; let the ordinary collector export
+    # unfinished bound sources for a fresh continuation instead of replaying it.
+    if action == "dispatch_isolated_wave_relay" and model_changed:
+        action = "aggregate_completed_pass"
+        issue_codes = []
+
     state["last_action"] = (
         "publish_isolated_wave_relay" if action == "dispatch_isolated_wave_relay" else action
     )
     _atomic_json(state_path, state)
     selected_tasks = (
-        (resumed_tasks or wave_tasks[next_wave])
+        wave_tasks[next_wave]
         if action == "dispatch_isolated_wave_relay" and next_wave is not None
         else []
     )
@@ -4532,7 +4558,7 @@ def _native_control_step_single(
         selected_tasks = wave_tasks[next_wave]
     model_repair = None
     if action == "repair_native_runtime" and "E_NATIVE_WORKER_MODEL_UNAVAILABLE" in issue_codes:
-        launch = native_launch_summary(work_dir, relay_dispatch_path)
+        launch = _native_wave_launch_summary(work_dir, relay_dispatch_path)
         model_repair = {
             "scope": "host", "model": launch["model"],
             "failure_code": launch.get("model_failure_code"),
@@ -4593,6 +4619,7 @@ def _native_control_step_single(
         },
         "issue_codes": issue_codes,
         "route_binding": manifest.get("route_binding"),
+        "continuation_required": model_changed and imported_tasks < len(manifest["tasks"]),
         "resume_relay_command": (
             "game-l10n native-pass-step --workspace <workspace> --manifest <manifest> "
             "--results-dir <results-dir> --resume-relay"
@@ -4855,6 +4882,15 @@ def merge_native_pass(
     manifest_path: Path | None = None,
 ) -> dict[str, Any]:
     require_control_plane_ready(work_dir)
+    merged, summary = _read_native_pass(work_dir, segments, manifest_path=manifest_path)
+    _atomic_jsonl(destination, merged)
+    return {**summary, "artifact": str(destination)}
+
+
+def _read_native_pass(
+    work_dir: Path, segments: list[Segment], *, manifest_path: Path | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Validate and join existing shards without publishing or advancing work."""
     order = {segment.id: index for index, segment in enumerate(segments)}
     if len(order) != len(segments):
         raise ValueError("Ordered source contains duplicate target IDs")
@@ -4976,9 +5012,8 @@ def merge_native_pass(
                 row["native_review_attempts"] = previous_calls + int(row.get("semantic_attempts", 1))
             collected[target_id] = row
     merged = [collected[target_id] for target_id in order if target_id in collected]
-    _atomic_jsonl(destination, merged)
     missing = len(segments) - len(merged)
-    return {
+    return merged, {
         "records": len(merged),
         "success": sum(row["status"] == "success" for row in merged),
         "failed": sum(row["status"] != "success" for row in merged),
@@ -4988,5 +5023,4 @@ def merge_native_pass(
         "manifest_bound": manifest_bound,
         "expected_shards": expected_shards,
         "imported_shards": imported_shards,
-        "artifact": str(destination),
     }

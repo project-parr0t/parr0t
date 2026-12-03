@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections.abc import Iterable
 from typing import Any
 
@@ -201,7 +202,7 @@ def target_language_review_reasons(
     text = str(candidate).strip()
     if expected is None or not text:
         return []
-    if _SHORT_IMMUTABLE_TOKEN.fullmatch(text):
+    if _SHORT_IMMUTABLE_TOKEN.fullmatch(unicodedata.normalize("NFKC", text)):
         return []
     metadata = metadata or {}
     exception = metadata.get("target_language_exception")

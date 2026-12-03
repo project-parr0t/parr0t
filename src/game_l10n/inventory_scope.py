@@ -71,6 +71,8 @@ def _inventory_source_fingerprint(payload: dict[str, Any]) -> str:
     identity = {key: payload[key] for key in (
         "schema", "method", "implementation_fingerprint", "coverage", "segments"
     )}
+    if "adjacency" in payload:
+        identity["adjacency"] = payload["adjacency"]
     coverage = identity["coverage"]
     if "extraction_evidence" in coverage:
         identity["coverage"] = {key: value for key, value in coverage.items() if key != "extraction_evidence"}

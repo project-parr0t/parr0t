@@ -307,10 +307,13 @@ class ImageLocalizationTests(unittest.TestCase):
     def test_visual_inspection_does_not_authorize_translation(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             work, game, manifest = self._fixture(Path(directory))
-            record_image_localization_policy(
-                work, requested=True, user_requested=True,
-                inspection_only=True, requested_scope="font_visual_inspection",
-            )
+            from game_l10n.cli import build_parser
+
+            args = build_parser().parse_args([
+                "image-localization-policy", "--workspace", str(work), "--mode", "inspect",
+                "--scope", "font_visual_inspection", "--user-requested",
+            ])
+            self.assertEqual(args.func(args), 0)
             self.assertEqual(require_image_inspection_requested(work)["status"], "inspection_requested")
             self.assertFalse(public_image_localization_state(work)["translation_authorized"])
             font = game / "fixture-font.ttf"

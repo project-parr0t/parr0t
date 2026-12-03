@@ -22,6 +22,13 @@ RUNTIME_PATH = ".game-l10n/native/runtime.json"
 RUNTIME_SCHEMA = "parr0t.native-runtime.v1"
 LAUNCH_SCHEMA = "parr0t.native-launch.v1"
 MODEL_FAILURE_CODES = ("host_dispatch_denied", "host_model_not_found", "host_model_unavailable")
+# Read historical records without reviving telemetry-only progress gates.
+RETIRED_PROGRESS_BLOCKERS = frozenset({
+    "E_NATIVE_WORKER_NOT_STARTED",
+    "E_NATIVE_WORKER_TERMINATION_UNVERIFIED",
+    "E_NATIVE_RELAY_PREFLIGHT_REQUIRED",
+    "E_NATIVE_MODEL_REPLAN_REQUIRED",
+})
 RUNTIME_ISSUES = {
     "E_NATIVE_RELAY_PREFLIGHT_REQUIRED", "E_NATIVE_DISPATCH_UNAVAILABLE",
     "E_NATIVE_WORKER_NOT_STARTED", "E_NATIVE_WORKER_MODEL_MISMATCH",
@@ -548,6 +555,12 @@ def _relay_worker_dispatches(work_dir: Path, relay_path: Path, relay: dict, cont
                     "values array (0 is null). For focused context, a section may itself be one reference. "
                     "Use the exact language and source policy once from the manifest, not once per record."
                 )
+        else:
+            prompt += (
+                "\nWhen your binding writes output_envelope, use the task's control_envelope_contract JSON Schema. "
+                "Keep output_artifact separate; do not invent an envelope schema, status, or field names. "
+                "Populate status and counts only from observed work; follow your slot's output ownership."
+            )
         dispatches[key] = {
             "model": contract["model"], "task_path": str(task), "task_sha256": digest,
             "slot": slot, "worker_prompt": prompt,
@@ -631,9 +644,9 @@ def _observed_omp_relay_end(work_dir: Path, fingerprint: str, owner: str) -> boo
 def _release_closed_omp_reservations(
     work_dir: Path, relay_path: Path, owner: str | None = None, results_dir: Path | None = None,
 ) -> None:
-    """Recover reservations of one observed-ended relay, never a started worker."""
+    """Recover observed-ended reservations under their immutable launch, never dispatch."""
     with exclusive_file_lock(work_dir / ".game-l10n/native/launch.lock", issue_code="E_NATIVE_LAUNCH_BUSY", blocking=True):
-        relay, contract, ledger = _load(work_dir, relay_path)
+        relay, contract, ledger = _load_launch_evidence(work_dir, relay_path)
         if (relay.get("schema") != "parr0t.native-wave-relay.v1" or contract["host"] != "omp"
                 or contract.get("transport", "collaboration") != "collaboration" or not contract.get("worker_dispatches")
                 or (results_dir is not None and any(
@@ -663,10 +676,8 @@ def _release_closed_omp_reservations(
                 releasable.append((path, archive, closed, record))
             elif state in {"reserved", "started", "ending"}:
                 raise ValueError("E_NATIVE_WORKER_ACTIVE: a different or already started slot remains active")
-            elif worker is not None and (state != "ended" or record.get("worker_id") != worker["worker_id"]):
-                raise ValueError("E_NATIVE_WORKER_TERMINATION_UNVERIFIED: recorded worker has no matching host end")
-            elif state == "ended" and worker is None:
-                raise ValueError("E_NATIVE_LAUNCH_INVALID: terminal worker has no matching start")
+            elif state == "ended" and worker is not None and record.get("worker_id") and record["worker_id"] != worker["worker_id"]:
+                raise ValueError("E_NATIVE_LAUNCH_INVALID: terminal worker identity changed")
         if not releasable and not previously_released:
             raise ValueError("E_NATIVE_CLOSED_OMP_RESERVATION_INVALID: no reservation belongs to the ended relay")
         for path, archive, closed, record in releasable:
@@ -694,41 +705,27 @@ def require_native_workers_ended(
     work_dir: Path, relay_path: Path, *, require_terminal_evidence: bool = False,
     operator_confirmed_stop: bool = False,
 ) -> None:
-    """Reject live admissions; require host proof of prior launches without a terminal receipt."""
+    """Reject observed live admissions, never infer activity from missing telemetry."""
     relay_bytes = relay_path.read_bytes()
     relay = json.loads(relay_bytes)
     contract = relay.get("launch_contract")
-    if contract is None:
-        return
-    ledger = _load_launch_evidence(work_dir, relay_path)[2] if require_terminal_evidence else None
-    unverified = dict(ledger["workers"]) if ledger is not None else {}
-    if "worker_dispatches" not in contract:
-        if ledger is not None and (unverified or ledger["capability"] == "available"):
-            raise ValueError("E_NATIVE_WORKER_TERMINATION_UNVERIFIED: require terminal evidence before replacement")
+    if contract is None or "worker_dispatches" not in contract:
         return
     fingerprint = sha256(relay_bytes).hexdigest()
+    ledger = None
     for task in contract["tasks"]:
         admission = _omp_admission_path(work_dir, fingerprint, task)
         if not os.path.lexists(admission):
             continue
-        if ledger is None:
-            ledger = _load_launch_evidence(work_dir, relay_path)[2]
         record = _read_omp_admission(admission, fingerprint, task)
-        if record["state"] in {"reserved", "started", "ending"} and (
-            not operator_confirmed_stop or require_terminal_evidence
-        ):
+        if record["state"] in {"reserved", "started", "ending"} and not operator_confirmed_stop:
             raise ValueError("E_NATIVE_WORKER_ACTIVE: wait for the admitted worker before sealing")
-        if require_terminal_evidence:
-            worker = unverified.get(task)
-            observed_id = record.get("worker_id")
-            if record["state"] == "ended" and isinstance(observed_id, str) and observed_id:
-                if worker is not None and worker["worker_id"] != observed_id:
-                    raise ValueError("E_NATIVE_LAUNCH_INVALID: terminal worker identity changed")
-                unverified.pop(task, None)
-            elif record["state"] != "failed" or observed_id is not None:
-                raise ValueError("E_NATIVE_LAUNCH_INVALID: host termination evidence changed")
-    if unverified:
-        raise ValueError("E_NATIVE_WORKER_TERMINATION_UNVERIFIED: require terminal evidence before replacement")
+        if require_terminal_evidence and record["state"] == "ended" and record.get("worker_id"):
+            if ledger is None:
+                ledger = _load_launch_evidence(work_dir, relay_path)[2]
+            worker = ledger["workers"].get(task)
+            if worker is not None and worker["worker_id"] != record["worker_id"]:
+                raise ValueError("E_NATIVE_LAUNCH_INVALID: terminal worker identity changed")
 
 
 def bind_data_plane_launch(work_dir: Path, relay_path: Path) -> None:
@@ -962,10 +959,10 @@ def _record_native_launch(
             "model-unavailable": "E_NATIVE_WORKER_MODEL_UNAVAILABLE",
         }[event]
     elif event == "worker-started":
-        if ledger["capability"] != "available" or task not in contract["tasks"] or not (
+        if task not in contract["tasks"] or not (
             isinstance(worker_id, str) and re.fullmatch(r"[A-Za-z0-9/][A-Za-z0-9._:/\-]{0,255}", worker_id)
         ):
-            raise ValueError("E_NATIVE_LAUNCH_INVALID: verify dispatch capability and task first")
+            raise ValueError("E_NATIVE_LAUNCH_INVALID: exact task and worker identity required")
         if contract["host"] == "omp" and contract.get("worker_dispatches"):
             _require_recovered_omp_slot_owner(work_dir, relay_path, task, worker_id)
         prior = ledger["workers"].get(task)
@@ -997,9 +994,8 @@ def _record_native_launch(
         raise ValueError("E_NATIVE_LAUNCH_INVALID: unsupported event")
     _write(_ledger_path(work_dir, relay_path), ledger)
     summary = native_launch_summary(work_dir, relay_path)
-    if event == "capability-available" and summary["issue_codes"] == ["E_NATIVE_WORKER_NOT_STARTED"]:
-        # Preflight succeeded. Missing starts at this phase are expected, not a failed dispatch.
-        summary = {**summary, "issue_codes": [], "launch_state": "awaiting_worker_start"}
+    if event == "capability-available" and not summary["issue_codes"] and summary["unstarted_tasks"]:
+        summary = {**summary, "launch_state": "awaiting_worker_start"}
         task_input = _omp_wave_task_input(relay, contract, summary["unstarted_tasks"])
         if task_input is not None:
             summary["omp_task_input"] = task_input
@@ -1105,10 +1101,8 @@ def _summarize_native_launch(
         and row.get("observed_model") in {None, contract["model"]}
     )]
     issue = ledger["issue_code"]
-    if not issue and contract["tasks"] and ledger["capability"] != "available":
-        issue = "E_NATIVE_RELAY_PREFLIGHT_REQUIRED"
-    if not issue and len(valid) != len(contract["tasks"]):
-        issue = "E_NATIVE_WORKER_NOT_STARTED"
+    if issue in RETIRED_PROGRESS_BLOCKERS:
+        issue = ""
     return {
         "expected_workers": len(contract["tasks"]), "started_workers": len(valid),
         "launch_observed": launch_observed,

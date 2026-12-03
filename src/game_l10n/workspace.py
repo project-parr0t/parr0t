@@ -1068,12 +1068,8 @@ def record_sdk_activation(
     return state
 
 
-def require_sdk_activation(
-    work_dir: Path,
-    config: dict[str, Any] | None = None,
-    *,
-    runtime_root: Path | None = None,
-) -> dict[str, Any]:
+def _sdk_activation_identity(work_dir: Path, config: dict[str, Any]) -> dict[str, Any]:
+    """Read selected historical identity without declaring its runtime executable."""
     work_dir = work_dir.resolve()
     config = config or load_config(work_dir)
     decision = require_sdk_selection(config)
@@ -1101,6 +1097,18 @@ def require_sdk_activation(
         or state.get("target") != decision.get("target")
     ):
         raise ConfigurationError("SDK activation is stale for the current selection")
+    return state
+
+
+def require_sdk_activation(
+    work_dir: Path,
+    config: dict[str, Any] | None = None,
+    *,
+    runtime_root: Path | None = None,
+) -> dict[str, Any]:
+    work_dir = work_dir.resolve()
+    config = config or load_config(work_dir)
+    state = _sdk_activation_identity(work_dir, config)
 
     expected_runtime = state.get("runtime")
     if not isinstance(expected_runtime, dict) or not expected_runtime.get("path"):

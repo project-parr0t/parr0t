@@ -83,6 +83,12 @@ class ReviewSelectionTests(unittest.TestCase):
             target_language_review_reasons("\ud55c\uae00 \ubb38\uc7a5", "ko"), []
         )
         self.assertEqual(target_language_review_reasons("HP", "ko"), [])
+        for token in ("Ｇ", "ＨＰ", "１２", "Ａ－１"):
+            with self.subTest(token=token):
+                self.assertEqual(target_language_review_reasons(token, "ko"), [])
+        for wording in ("Ｓａｖｅ", "Ｇ stage", "\u30ac", "Ｇ\u3092\u9078\u629e"):
+            with self.subTest(wording=wording):
+                self.assertEqual(target_language_review_reasons(wording, "ko"), ["target_script_absent"])
         self.assertEqual(
             target_language_review_reasons(
                 "Darwin",

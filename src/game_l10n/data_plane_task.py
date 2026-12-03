@@ -40,6 +40,7 @@ from .content_source_policy import (
 )
 from .control_plane import (
     ISSUE_CODES_BY_STAGE,
+    _control_envelope_contract,
     control_plane_state,
     safe_artifact_path,
     require_control_plane_entry,
@@ -1348,37 +1349,81 @@ def _reviewed_package_binding(work_dir: Path, input_path: Path) -> dict[str, Any
 
 def _package_user_approval_rows(
     work_dir: Path, binding: dict[str, Any], *, appended_only: bool = False,
+    diagnostics: list[str] | None = None,
 ) -> dict[str, str]:
+    def invalid(*keys):
+        if diagnostics is not None:
+            diagnostics.extend(keys)
+        raise ConfigurationError("E_REVIEWED_TEXT_PACKAGE_INPUT")
+
     if "user_accepted" not in binding:
         return {}
     count = binding["user_accepted"]
     if type(count) is not int or count < 1:
-        raise ConfigurationError("E_REVIEWED_TEXT_PACKAGE_INPUT")
+        invalid("binding.user_accepted")
     reference = binding.get("acceptance_receipt", {})
-    path = work_dir / reference.get("path", "")
-    if (path.resolve() != path or not is_within(path, work_dir)
-            or not path.is_file() or _digest(path) != reference.get("sha256")):
-        raise ConfigurationError("E_REVIEWED_TEXT_PACKAGE_INPUT")
-    proof = json.loads(path.read_bytes())
+    if not isinstance(reference, dict) or not isinstance(reference.get("path"), str):
+        invalid("acceptance_receipt.path")
+    path = work_dir / reference["path"]
+    if path.resolve() != path or not is_within(path, work_dir):
+        invalid("acceptance_receipt.path")
+    if not path.is_file():
+        invalid("acceptance_receipt.file")
+    try:
+        digest = _digest(path)
+    except OSError:
+        if diagnostics is not None:
+            diagnostics.append("acceptance_receipt.sha256")
+        raise
+    if digest != reference.get("sha256"):
+        invalid("acceptance_receipt.sha256")
+    try:
+        proof = json.loads(path.read_bytes())
+    except (OSError, ValueError):
+        if diagnostics is not None:
+            diagnostics.append("acceptance_receipt.content")
+        raise
+    if not isinstance(proof, dict):
+        invalid("acceptance_receipt.content")
     targets = proof.get("targets")
     if not isinstance(targets, dict) or len(targets) != count:
-        raise ConfigurationError("E_REVIEWED_TEXT_PACKAGE_INPUT")
+        invalid("acceptance.targets", "binding.user_accepted")
     if proof.get("schema") == "parr0t.integrity-snapshot-user-acceptance.v1":
+        for field in ("inventory_fingerprint", "result_sha256"):
+            if field not in binding:
+                invalid("binding." + field)
         if (binding.get("current_snapshot") is not True or binding.get("base_package")
                 or proof.get("inventory_fingerprint") != binding["inventory_fingerprint"]
                 or proof.get("result_sha256") != binding["result_sha256"]):
-            raise ConfigurationError("E_REVIEWED_TEXT_PACKAGE_INPUT")
+            invalid(*(key for key, failed in (
+                ("binding.current_snapshot", binding.get("current_snapshot") is not True),
+                ("binding.base_package", bool(binding.get("base_package"))),
+                ("acceptance.inventory_fingerprint", proof.get("inventory_fingerprint") != binding["inventory_fingerprint"]),
+                ("acceptance.result_sha256", proof.get("result_sha256") != binding["result_sha256"]),
+            ) if failed))
         return targets
     reference = binding.get("base_package", {})
-    path = work_dir / reference.get("path", "")
-    if (proof.get("schema") != "parr0t.same-model-user-acceptance.v1"
-            or path.resolve() != path or not is_within(path, work_dir)
-            or not path.is_file() or _digest(path) != reference.get("sha256")):
-        raise ConfigurationError("E_REVIEWED_TEXT_PACKAGE_INPUT")
+    if proof.get("schema") != "parr0t.same-model-user-acceptance.v1":
+        invalid("acceptance.schema")
+    if not isinstance(reference, dict) or not isinstance(reference.get("path"), str):
+        invalid("base_package.path")
+    path = work_dir / reference["path"]
+    if path.resolve() != path or not is_within(path, work_dir):
+        invalid("base_package.path")
+    if not path.is_file():
+        invalid("base_package.file")
+    try:
+        digest = _digest(path)
+    except OSError:
+        if diagnostics is not None:
+            diagnostics.append("base_package.sha256")
+        raise
+    if digest != reference.get("sha256"):
+        invalid("base_package.sha256")
     appended = proof.get("appended", list(targets))
     if (not isinstance(appended, list) or not appended or any(not isinstance(item, str) for item in appended)
             or len(set(appended)) != len(appended) or not set(appended).issubset(targets)):
-        raise ConfigurationError("E_REVIEWED_TEXT_PACKAGE_INPUT")
+        invalid("acceptance.appended")
     if appended_only:
         return {key: targets[key] for key in appended}
     return targets
@@ -3620,7 +3665,11 @@ def prepare_data_plane_task(
         and preparation_required(work_dir, config)
     ):
         from .workspace import require_sdk_activation
-        current_activation = require_sdk_activation(work_dir, config)
+        if config.get("_sdk_operation", {}).get("repair_admission"):
+            from .sdk_repair import require_repair_sdk_identity
+            current_activation = require_repair_sdk_identity(work_dir, config)
+        else:
+            current_activation = require_sdk_activation(work_dir, config)
         if sdk_activation != current_activation:
             raise ConfigurationError("E_DATA_PLANE_TASK_SDK_ACTIVATION: current activation is required")
     if prepare_display_application and (purpose != EXTRACTOR_PREPARATION_PURPOSE or prepare_locale_adapter):
@@ -4341,6 +4390,7 @@ def prepare_data_plane_task(
         "language_binding": language_binding(work_dir, config),
         "output_artifact": _relative(work_dir, artifact),
         "output_envelope": _relative(work_dir, envelope),
+        "control_envelope_contract": _control_envelope_contract(worker_role, profile["stage"]),
         "counterpart_inventory_forbidden": (
             _relative(work_dir, counterpart) if counterpart is not None else ""
         ),
@@ -4720,6 +4770,17 @@ def prepare_data_plane_task(
         private_payload["sdk_operation"] = options["binding"]
         private_payload["sdk_operation_request_sha256"] = stable_hash(options["binding"])
         private_payload["sdk_operation_standalone"] = options.get("standalone", False)
+        if grant := options.get("repair_admission"):
+            private_payload["sdk_repair"] = grant
+            private_payload["source_roots"] = []
+            private_payload["sdk_repair_access"] = {
+                "read": sorted({*grant["writable_paths"], *(item["path"] for item in grant["sdk_baseline"])}),
+                "read_source": "sdk_repair.source_evidence_only_no_raw_source",
+                "write": grant["writable_paths"],
+                "commands": grant["tests"],
+                "core_check": "check-extractor-preparation",
+                "other_reads_writes_commands_forbidden": True,
+            }
         private_payload["requirements"].extend(options.get("requirements", []))
     source_policy: dict[str, Any] | None = None
 
@@ -5475,6 +5536,8 @@ def prepare_data_plane_task(
             "do_not_edit_the_adapter_rebuild_or_self_approve_a_failed_build",
             "write_the_standard_envelope_with_only_the_verified_zip_as_artifact_no_other_payload_or_publication",
         ])
+    elif private_payload.get("sdk_repair"):
+        private_payload["requirements"].append("keep_source_acceptance_held_until_complete_source_boundaries_are_proven")
     elif purpose:
         private_payload["requirements"].extend(
             [
@@ -7210,6 +7273,30 @@ def seal_data_plane_task(
     if task.get("locale_task_runner") or task.get("local_reconciler"):
         raise ConfigurationError("E_LOCALE_INVENTORY_RUN_REQUIRED: run the bound local worker, not the native sealer")
     if "launch_contract" in relay:
+        if worker_ended and relay.get("worker_role") == "context_analyzer":
+            from .native_runtime import _load_launch_evidence, _omp_admission_path, _read_omp_admission
+
+            with exclusive_file_lock(work_dir / ".game-l10n/native/launch.lock", issue_code="E_NATIVE_LAUNCH_BUSY", blocking=True):
+                _, contract, ledger = _load_launch_evidence(work_dir, relay_path)
+                fingerprint = hashlib.sha256(relay_path.read_bytes()).hexdigest()
+                for name, dispatch in contract.get("worker_dispatches", {}).items():
+                    if name == "finalizer" or contract.get("host") != "omp":
+                        continue
+                    admission = _omp_admission_path(work_dir, fingerprint, name)
+                    if not os.path.lexists(admission):
+                        continue
+                    record = _read_omp_admission(admission, fingerprint, name)
+                    if record["state"] != "ending":
+                        continue
+                    worker = ledger["workers"].get(name)
+                    if (not worker or record.get("worker_id") != worker["worker_id"]
+                            or worker["model"] != contract["model"]
+                            or worker.get("observed_model") not in {None, contract["model"]}):
+                        raise ValueError("E_NATIVE_LAUNCH_INVALID: terminal worker identity changed")
+                    # Only the host's actual agent_end callback publishes ending.
+                    # Replay its idempotent Core event before acknowledging it.
+                    record_data_plane_relay_event(work_dir, relay_path, event="worker-ended", slot=dispatch["slot"])
+                    _atomic_json(admission, {**record, "state": "ended"})
         require_native_workers_ended(work_dir, relay_path)
     execution = _relay_execution_summary(work_dir, relay)
     operational_failure_path = _operational_failure_path(
