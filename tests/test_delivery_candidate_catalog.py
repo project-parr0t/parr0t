@@ -374,6 +374,64 @@ class DeliveryCandidateCatalogTests(unittest.TestCase):
             self.assertEqual(counters["ancestry_edges"], {"rewrite_retry<-escalation": 1})
             self.assertEqual(counters["checkpoint_routes"], {"translation_recovery": 1})
 
+    def test_native_recovery_exports_admitted_confirmation_with_preserved_history(self):
+        from game_l10n.models import AttemptRecord
+        from game_l10n.model_policy import NATIVE_ROLE_ROUTES
+        from game_l10n.native_pass import import_native_wave, prepare_native_tasks
+        from game_l10n.native_review import REVIEW_STATE_KEY, _review_admission, _review_receipt_path
+        from tests import write_semantic_result_rows
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            original = Segment("native", "Original", previous="Before", next="After")
+            current = self.source(root, [original])
+            candidate = replace(original, metadata={CANDIDATE_METADATA_KEY: {
+                "text": "draft", "provider": "fixture", "generation": 1, "digest": stable_hash("draft")}})
+            state = _bound_result(candidate)
+            state.attempts = [AttemptRecord("review-rewrite", "native-rewrite", "error", candidate_generation=1)]
+            state.metadata["target_language_risk"] = ["target_script_absent"]
+            candidate = _pending_segment(candidate, state)
+            _issue_review_queue(root, [candidate], "escalation", "original", {})
+            parent = candidate.metadata[REVIEW_STATE_KEY]["queue_receipt"]
+            candidate = _pending_segment(candidate, _bound_result(candidate))
+            _issue_review_queue(root, [candidate], "rewrite", "recovery", {candidate.id: parent})
+            parent = candidate.metadata[REVIEW_STATE_KEY]["queue_receipt"]
+            parent_path = _review_receipt_path(root, parent)
+            parent_bytes = parent_path.read_bytes()
+            source = root / "recovery.json"
+            source.write_text(json.dumps({"schema": "parr0t.native-review-queue.v1", "adjacency": "bound",
+                                          "segments": [asdict(candidate)]}), encoding="utf-8")
+            tasks, results = root / "batches/recovery/tasks", root / "results"
+            prepare_native_tasks(root, source, [candidate], tasks, min_records=1, max_records=1, max_workers=1,
+                                 route_binding={"provider": NATIVE_ROLE_ROUTES["translation-fallback"],
+                                                "model": "fixture/translation", "attempt": 1})
+            manifest_path = tasks / "manifest.json"
+            manifest = json.loads(manifest_path.read_bytes())
+            results.mkdir()
+            write_semantic_result_rows(results / "task-0001.jsonl", [
+                {"target_id": original.id, "status": "success", "text": "\ubc88\uc5ed", "issues": []}], manifest=manifest)
+            import_native_wave(root, manifest_path, results, 1)
+            receipts = set(parent_path.parent.glob("*.json"))
+            binding, prepared = self.prepare(root, current)
+            catalog = self.run_catalog(root, binding, prepared)
+            self.assertEqual(catalog["state_counts"], {"existing_candidate": 1})
+            self.assertEqual(set(parent_path.parent.glob("*.json")), receipts)
+            continued = run_bound_history_candidates(root, binding, root / "review.json", root / "pending.json",
+                binding_sha256=prepared["binding_sha256"],
+                integrity={"target_language": "ko", "engine_controls": re.compile(r"\\[n]"), "glossary": []})
+            queue = continued["existing_review_queues"]["judge"]
+            recovered = read_segments(root / queue["input"])
+            self.assertEqual(_review_admission(root, recovered, {}, stage="review", require_receipts=True)["routes"],
+                             {"confirmation": 1})
+            result = _bound_result(recovered[0])
+            self.assertEqual((result.text, result.candidate_generation), ("\ubc88\uc5ed", 2))
+            self.assertEqual(result.attempts, state.attempts)
+            receipt = json.loads(_review_receipt_path(root, recovered[0].metadata[REVIEW_STATE_KEY]["queue_receipt"]).read_bytes())
+            self.assertEqual(receipt["predecessor"], stable_hash(manifest))
+            self.assertEqual(receipt["entries"][original.id]["parent"], parent)
+            self.assertEqual(parent_path.read_bytes(), parent_bytes)
+            self.assertEqual(continued["pending_targets"], 0)
+
     def test_queue_diagnostics_distinguish_signature_receipt_hash_and_ancestry(self):
         from game_l10n.native_review import REVIEW_STATE_KEY, _review_receipt_path
 

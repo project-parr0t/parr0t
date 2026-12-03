@@ -2030,6 +2030,7 @@ def _scan_delivery_candidate_catalog(work_dir, current, retained=()):
     retained = set(retained)
     observed, frontiers, authored, origins, issues = set(), {}, {}, {}, Counter()
     held_approvals, held_states, diagnostics, queue_diagnostics = set(), {}, [], []
+    recovery_confirmations = {}
     from .historical_catalog import load_reconciliations
     historical_packages, superseded_queue_rows = load_reconciliations(work_dir, issues)
 
@@ -2065,11 +2066,13 @@ def _scan_delivery_candidate_catalog(work_dir, current, retained=()):
         retain(row, origin, approved=approved)
     for row, origin, ancestors in _delivery_snapshot_candidates(
             work_dir, current, set(), issues, authored_segments=authored, origin_paths=origins,
-            diagnostics=queue_diagnostics, superseded_queue_rows=superseded_queue_rows):
+            diagnostics=queue_diagnostics, superseded_queue_rows=superseded_queue_rows,
+            recovery_confirmations=recovery_confirmations):
         retain(row, origin, ancestors)
     return {"observed": observed, "retained": retained, "frontiers": frontiers, "authored": authored,
             "origins": origins, "issues": issues, "held_approvals": held_approvals,
-            "held_states": held_states, "diagnostics": diagnostics, "queue_diagnostics": queue_diagnostics}
+            "held_states": held_states, "diagnostics": diagnostics, "queue_diagnostics": queue_diagnostics,
+            "recovery_confirmations": recovery_confirmations}
 
 
 def _delivery_catalog_scan_complete(scan, binding=None):
@@ -2345,6 +2348,7 @@ def _delivery_snapshot_candidates(
     origin_paths: dict | None = None,
     diagnostics: list[dict[str, Any]] | None = None,
     superseded_queue_rows: set | None = None,
+    recovery_confirmations: dict | None = None,
 ) -> Iterable[tuple[TranslationResult, str, frozenset[str]]]:
     from .native_followup import _bound_translation_segments, _candidate_segment, _retranslated_candidate
     from .native_pass import _read_native_pass
@@ -2517,6 +2521,11 @@ def _delivery_snapshot_candidates(
                         base = replace(row, metadata={key: value for key, value in row.metadata.items()
                                                       if key not in {CANDIDATE_METADATA_KEY, REVIEW_STATE_KEY}})
                         candidate = _retranslated_candidate(row, _candidate_segment(base, successes[row.id]))
+                        if recovery_confirmations is not None:
+                            recovery_confirmations[(row.id, native_origin)] = {
+                                "predecessor": stable_hash(manifest),
+                                "parent": row.metadata[REVIEW_STATE_KEY]["queue_receipt"],
+                            }
                         yield emit(candidate, native_origin, ancestry[row.id], path)
                 for row in current:
                     if row.id in successes and CANDIDATE_METADATA_KEY not in row.metadata:

@@ -326,7 +326,7 @@ def _collect_bound_history_candidates(work_dir, source, output, pending_output, 
     from .formats import read_segments
     from .native_review import (
         REVIEW_STATE_KEY, _delivery_authored_context, _delivery_frontier_selection, _review_receipt_path,
-        _delivery_catalog_scan_complete, _review_queue_diagnostic_counts,
+        _delivery_catalog_scan_complete, _issue_review_queue, _review_queue_diagnostic_counts,
         _scan_delivery_candidate_catalog, _validate_delivery_candidate_catalog,
     )
     from .review_selection import target_language_review_reasons
@@ -362,6 +362,7 @@ def _collect_bound_history_candidates(work_dir, source, output, pending_output, 
     controls = options.pop("engine_controls")
     language = options.pop("target_language")
     review, continuations, exported = [], {kind: [] for kind in queue_paths}, set()
+    recovery_confirmations = {}
 
 
     context_counts, field_counts, origin_counts = Counter(), Counter(), Counter()
@@ -418,6 +419,14 @@ def _collect_bound_history_candidates(work_dir, source, output, pending_output, 
                 origin_counts[(reason, descriptor)] += 1
             continue
         if REVIEW_STATE_KEY in matching.metadata:
+            if "queue_receipt" not in matching.metadata[REVIEW_STATE_KEY]:
+                confirmation = scan["recovery_confirmations"][(segment.id, origin)]
+                rows, parents = recovery_confirmations.setdefault(confirmation["predecessor"], ([], {}))
+                rows.append(matching)
+                parents[segment.id] = confirmation["parent"]
+                continuations["judge"].append(matching)
+                exported.add(segment.id)
+                continue
             receipt = json.loads(_review_receipt_path(
                 work_dir, matching.metadata[REVIEW_STATE_KEY]["queue_receipt"]).read_bytes())
             kind = "review-rewrite" if receipt["route"] in {"rewrite", "rewrite_retry"} else "judge"
@@ -430,6 +439,10 @@ def _collect_bound_history_candidates(work_dir, source, output, pending_output, 
     pending = absent if complete else []
     if catalog_binding is not None:
         _validate_delivery_candidate_catalog(work_dir, catalog_binding)
+    # Discovery remains read-only. Only continuation issues the canonical new
+    # confirmation after the pinned checkpoint catalog has passed its final fence.
+    for predecessor, (rows, parents) in recovery_confirmations.items():
+        _issue_review_queue(work_dir, rows, "confirmation", predecessor, parents)
     _atomic_json(output, {"schema": "parr0t.native-review-queue.v1", "adjacency": "bound",
                           "segments": [asdict(row) for row in review]})
     _atomic_json(pending_output, {**document, "segments": [asdict(row) for row in pending]})
