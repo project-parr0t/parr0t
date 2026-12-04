@@ -1322,13 +1322,13 @@ class OpenCodexNativeHost:
         )
         try:
             while True:
-                if should_stop is not None and should_stop():
-                    break
                 with self._claim_lock:
+                    if should_stop is not None and should_stop():
+                        break
                     claimed = claim_context_chunk(self.work_dir, task_path, slot=slot)
-                if claimed.get("status") == "exhausted":
-                    if on_exhausted is not None:
+                    if claimed.get("status") == "exhausted" and on_exhausted is not None:
                         on_exhausted()
+                if claimed.get("status") == "exhausted":
                     break
                 if claimed.get("status") != "claimed":
                     had_failure = True
@@ -1411,8 +1411,7 @@ class OpenCodexNativeHost:
                     }
                     out_path.write_text(json.dumps(result_doc, ensure_ascii=False), encoding="utf-8")
                     try:
-                        with self._claim_lock:
-                            committed = commit_context_fragment(self.work_dir, task_path, claim_path, out_path)
+                        committed = commit_context_fragment(self.work_dir, task_path, claim_path, out_path)
                         if committed.get("status") == "committed":
                             committed_any = True
                             completed_units += 1
@@ -1438,8 +1437,7 @@ class OpenCodexNativeHost:
                 }
                 out_path.write_text(json.dumps(fail_doc, ensure_ascii=False), encoding="utf-8")
                 try:
-                    with self._claim_lock:
-                        commit_context_fragment(self.work_dir, task_path, claim_path, out_path)
+                    commit_context_fragment(self.work_dir, task_path, claim_path, out_path)
                     failed_units += 1
                     self._update_active_worker(
                         worker_id, completed_units=completed_units, failed_units=failed_units
@@ -1530,10 +1528,22 @@ class OpenCodexNativeHost:
         slot_tasks = {int(item["slot"]): item for item in tasks}
         original_keys = {item["task_key"] for item in tasks}
         template_task_rel = str(tasks[0]["task"])
+        pending_chunks = 0
+        try:
+            meta = json.loads((self.work_dir / template_task_rel).read_text(encoding="utf-8"))
+            if isinstance(meta, dict):
+                raw_pending = (meta.get("context_parallelism") or {}).get("pending_chunks")
+                if isinstance(raw_pending, int) and not isinstance(raw_pending, bool) and raw_pending > 0:
+                    pending_chunks = raw_pending
+        except (OSError, ValueError, TypeError):
+            pending_chunks = 0
         exhausted = threading.Event()
         target_limit_box = [self._effective_model_limit(model, default=len(tasks))]
+        effective_cap_box = [
+            min(target_limit_box[0], pending_chunks) if pending_chunks > 0 else target_limit_box[0]
+        ]
         with self._active_lock:
-            self._effective_host_max_workers = max(self.max_workers, target_limit_box[0])
+            self._effective_host_max_workers = max(self.max_workers, effective_cap_box[0])
             self._flush_active_workers_locked()
 
         active_futures: dict[Future[tuple[dict[str, Any], int, float]], tuple[int, str]] = {}
@@ -1563,7 +1573,7 @@ class OpenCodexNativeHost:
                 wire_model,
                 effort,
                 api_kind,
-                should_stop=lambda s=slot_num: exhausted.is_set() or s > target_limit_box[0],
+                should_stop=lambda s=slot_num: exhausted.is_set() or s > effective_cap_box[0],
                 on_exhausted=exhausted.set,
             )
             active_futures[fut] = (slot_num, str(item["task_key"]))
@@ -1572,19 +1582,21 @@ class OpenCodexNativeHost:
         with ThreadPoolExecutor(max_workers=USER_MODEL_LIMIT_MAX) as pool:
             while not exhausted.is_set() or active_futures:
                 new_limit = self._effective_model_limit(model, default=len(tasks))
-                if new_limit != target_limit_box[0]:
+                new_cap = min(new_limit, pending_chunks) if pending_chunks > 0 else new_limit
+                if new_limit != target_limit_box[0] or new_cap != effective_cap_box[0]:
                     target_limit_box[0] = new_limit
+                    effective_cap_box[0] = new_cap
                     with self._active_lock:
-                        self._effective_host_max_workers = max(self.max_workers, new_limit)
+                        self._effective_host_max_workers = max(self.max_workers, new_cap)
                         self._flush_active_workers_locked()
                     self._activity.record(
                         stage="context_analyzer",
                         event="worker_scaled",
                         status="info",
-                        counts={"target_workers": new_limit, "active_workers": len(active_slots)},
+                        counts={"target_workers": new_cap, "active_workers": len(active_slots)},
                     )
                 if not exhausted.is_set():
-                    for slot_num in range(1, target_limit_box[0] + 1):
+                    for slot_num in range(1, effective_cap_box[0] + 1):
                         if slot_num not in active_slots:
                             _submit_slot(pool, slot_num)
                 if not active_futures:
