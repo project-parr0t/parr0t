@@ -4,6 +4,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from game_l10n.context_analysis import (
     CONTEXT_DEDUP_WINDOW_DEFAULT,
@@ -17,6 +18,7 @@ from game_l10n.context_analysis import (
 from game_l10n.control_plane import establish_control_plane_entry
 from game_l10n.coverage import save_inventory_attestation
 from game_l10n.data_plane_task import (
+    _atomic_bytes,
     _context_claim_status,
     _load_context_manifest,
     claim_context_chunk,
@@ -287,6 +289,25 @@ class ContextDedupTests(unittest.TestCase):
         self.assertEqual(projected.character_guides["Hero"]["evidence_line_ids"], ["a1", "b1", "a2"])
         self.assertEqual(projected.dialogue_contexts["a1"]["evidence_line_ids"], ["a1", "b1"])
         self.assertEqual(projected.dialogue_contexts["a2"]["evidence_line_ids"], ["a2", "b1"])
+
+    def test_atomic_bytes_retries_transient_permission_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "relay-lifecycle.json"
+            orig_replace = Path.replace
+            attempts = {"n": 0}
+
+            def flaky_replace(self_path: Path, dst: Path) -> Path:
+                attempts["n"] += 1
+                if attempts["n"] <= 2:
+                    raise PermissionError(5, "Access is denied")
+                return orig_replace(self_path, dst)
+
+            with patch.object(Path, "replace", flaky_replace):
+                _atomic_bytes(target, b'{"ok":true}\n')
+
+            self.assertEqual(attempts["n"], 3)
+            self.assertEqual(target.read_bytes(), b'{"ok":true}\n')
+            self.assertEqual(list(Path(tmp).glob("*.tmp")), [])
 
 
 if __name__ == "__main__":

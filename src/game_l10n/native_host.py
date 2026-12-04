@@ -5,6 +5,8 @@ import json
 import http.client
 import os
 import re
+import secrets
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -173,9 +175,23 @@ def match_omp_model(
 
 def _write(path: Path, value: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary = path.with_name(f"{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
     temporary.write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
-    temporary.replace(path)
+    try:
+        for attempt in range(20):
+            try:
+                temporary.replace(path)
+                return
+            except PermissionError:
+                if attempt >= 19:
+                    raise
+                time.sleep(0.025)
+    except Exception:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def _profile_path(work_dir: Path, host: str) -> Path:

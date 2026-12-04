@@ -5,8 +5,10 @@ import json
 import os
 import re
 import runpy
+import secrets
 import stat
 import sys
+import time
 from contextlib import chdir, redirect_stderr, redirect_stdout
 from dataclasses import asdict, fields
 from pathlib import Path
@@ -722,9 +724,23 @@ DATA_PLANE_PROFILES: dict[str, dict[str, str]] = {
 
 def _atomic_bytes(path: Path, content: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f"{path.name}.tmp")
+    temporary = path.with_name(f"{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
     temporary.write_bytes(content)
-    temporary.replace(path)
+    try:
+        for attempt in range(20):
+            try:
+                temporary.replace(path)
+                return
+            except PermissionError:
+                if attempt >= 19:
+                    raise
+                time.sleep(0.025)
+    except Exception:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def _atomic_json(path: Path, payload: dict[str, Any]) -> None:
