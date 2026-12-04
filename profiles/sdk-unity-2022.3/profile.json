@@ -1,0 +1,128 @@
+{
+  "profile": "sdk-unity-2022.3",
+  "engine": "unity",
+  "version": "2022.3",
+  "contains_game_data": false,
+  "files": [
+    {
+      "path": "prepare.py",
+      "bytes": 10624,
+      "sha256": "c4eccd7e2c02492398ccc0c1a889851fbeddfaa9f612bdb06f98edc5defaaef1"
+    },
+    {
+      "path": "unity_clr.py",
+      "bytes": 21949,
+      "sha256": "f3eac1ebd70ba9badb15120312d94669e915bcf4d7306ea64ca55535901d5d53"
+    },
+    {
+      "path": "unity_dotnet_resources.py",
+      "bytes": 7532,
+      "sha256": "bb88d48af2e34802a5e76788b6e2d393fc81782e367ae9760eed0f5efcf5d379"
+    },
+    {
+      "path": "unity_inventory.py",
+      "bytes": 16758,
+      "sha256": "c7258f62e3c48047602176552bb35d761bc475a80e22e35f68a892043d6cec43"
+    },
+    {
+      "path": "unity_inventory_cache.py",
+      "bytes": 16569,
+      "sha256": "b3a476f7cccfbbb03f96f2ecd561888c5248211503593e840222d483971ce9d4"
+    },
+    {
+      "path": "unity_managed.py",
+      "bytes": 53716,
+      "sha256": "af60549ac5092f7910d1f72d52747e2c3c05b94f96e24cf4fe7378c676583b35"
+    },
+    {
+      "path": "unity_managed_fixture.py",
+      "bytes": 13922,
+      "sha256": "923d507459235a39a4e0b86133e81515bc985a84d406086f59f2fb1b61dc48a1"
+    },
+    {
+      "path": "unity_media.py",
+      "bytes": 8068,
+      "sha256": "d31f37ca3c6366668cbe0646b23e20b2a2124af5de2e01350c8b2b7bcc5bb51b"
+    },
+    {
+      "path": "unity_native.py",
+      "bytes": 18857,
+      "sha256": "c1c30f05bbbe42745eece6a1f2e9640f9020d5a8ccecd1336bae47adfc1ed492"
+    },
+    {
+      "path": "unity_native_calls.py",
+      "bytes": 24258,
+      "sha256": "958ba16cb69213bb76cbf48f4b038e2f46ae28c68809615053b2017b0e5046ce"
+    },
+    {
+      "path": "unity_native_fixture.py",
+      "bytes": 6518,
+      "sha256": "00c617ab69f8d4dd77312d60805f8697d31e34e1d027c77d3a12f754b6f01ed5"
+    },
+    {
+      "path": "unity_objects.py",
+      "bytes": 49930,
+      "sha256": "8e9b34a36a83d29ce6b8053493cada039f9a338b34f7c9dc4ee0cc1b2eae0e77"
+    },
+    {
+      "path": "unity_objects_fixture.py",
+      "bytes": 6519,
+      "sha256": "960d5f2f64b7ebdaeb1b141f6ad463c0bc83815d99ebcb97903d52ff011865c5"
+    },
+    {
+      "path": "unity_pe.py",
+      "bytes": 8230,
+      "sha256": "244fb1eb05b0e9c7b9c1eb32606ae07cb1fef351733d7dc086396dded13b786b"
+    },
+    {
+      "path": "unity_raw.py",
+      "bytes": 28975,
+      "sha256": "f8d204fd2e3e7feb578e19c263916f2a457372120649a4a5d98a0438423fb35b"
+    },
+    {
+      "path": "pack.py",
+      "bytes": 897,
+      "sha256": "0fd8e204007331c0ae466afd8fe8e7f97ee3658796d35a519927c943727f1f92"
+    },
+    {
+      "path": "README.md",
+      "bytes": 3986,
+      "sha256": "4353bc1fd36ef9e1458605c49cb89b5dfa6836938a59ee643f45469ed88f8e08"
+    },
+    {
+      "path": "selftest.py",
+      "bytes": 2506,
+      "sha256": "5fb032acc190e342422f25dcbe6c9eb3adc4faa5bb2a82f221c1b38fe97efdc5"
+    },
+    {
+      "path": "unity_layout.py",
+      "bytes": 5085,
+      "sha256": "4de5d461b0a2c702645bbf707d8ce21159359ccf9cebb49b2df1224bfc5c9a3a"
+    },
+    {
+      "path": "unity_serialized.py",
+      "bytes": 5933,
+      "sha256": "049fc004053fef4bc0b84aa3d5f848d6648c784813a3a28be5eae23fba97e115"
+    },
+    {
+      "path": "unity_textasset.py",
+      "bytes": 23390,
+      "sha256": "5b8a8da59df8947cf82ca98145c223c85b04a5975c96324e7d516d4afa8d74b5"
+    },
+    {
+      "path": "unpack.py",
+      "bytes": 908,
+      "sha256": "84d3f2aa3efb7400c10996a00b9f199e66cbfe2492534dbb84b6108547970534"
+    },
+    {
+      "path": "unity_tmp.py",
+      "bytes": 28437,
+      "sha256": "5d460978b3b92aa62b347bb049d6c82d078ebab9a64c1f2bc8c6d36cf447c1b4"
+    },
+    {
+      "path": "unity_tmp_wire.py",
+      "bytes": 15170,
+      "sha256": "0d79e9da24881c259eb48153dc6d44a52830046989dbbb464c9f054be1f80197"
+    }
+  ]
+}
