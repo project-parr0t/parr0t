@@ -21,12 +21,13 @@ Parr0t localization progress dashboard for Antigravity:
   `var(--chart-6)`). Never add `:root` color overrides or hardcoded dark/light
   background classes such as `bg-slate-900` or `text-white`.
 
-## 3-Tab Layout (`text-xs`)
+## 4-Tab Layout (`text-xs`)
 
 1. **Header**: status indicator dot (`w-2 h-2 rounded-full`), dashboard title,
    categorical status pill badge, computer local timestamp (never raw UTC in
    panel UI), and pill tab switcher
-   (`data-tab="overview"`, `data-tab="details"`, `data-tab="logs"`).
+   (`data-tab="overview"`, `data-tab="details"`, `data-tab="logs"`,
+   `data-tab="streams"`).
    Format all visible panel timestamps (header, recent logs, full logs,
    Markdown) in the computer's local timezone while keeping JSON/JSONL schemas
    as UTC ISO-8601.
@@ -52,6 +53,17 @@ Parr0t localization progress dashboard for Antigravity:
 4. **Activity Log Tab (`id="panel-logs"`)**:
    - Scrollable (`max-h-64 overflow-y-auto`) categorical log entries showing
      timestamp, severity badge, stage, event, and optional integer counts.
+   - Automatically merges host-agnostic runtime events recorded by hosts and
+     brokers into `.game-l10n/native/panel-activity.jsonl`.
+5. **Live Stream Tab (`id="panel-streams"`, Strictly Panel-Only / RAM-Only)**:
+   - Displays live sub-session prompt inputs and streaming model responses in
+     RAM inside the dashboard webview only (`GET /api/worker-streams` +
+     `POST /api/worker-streams/session`).
+   - Strictly isolated from agents, subagents, CLI scripts, and workspace disk:
+     requires Chromium CORS fetch headers (`Sec-Fetch-Mode: cors`,
+     `X-Parr0t-User-Control: dashboard-panel`), non-script browser `User-Agent`,
+     and rolling single-use `X-Parr0t-Stream-Nonce`. Agents and subagents MUST
+     NOT attempt to read stream endpoints or external sink descriptors.
 
 ## Privacy & Artifact Workflow
 

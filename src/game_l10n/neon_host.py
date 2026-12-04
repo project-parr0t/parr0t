@@ -28,6 +28,12 @@ from .errors import ConfigurationError
 from .framework_approval import FRAMEWORK_APPROVAL_DIRECTORY, FRAMEWORK_APPROVAL_SCHEMA
 from .framework_session import framework_session_state
 from .native_host import HOST_PROTOCOL, NEON_OPENCODEX_PROTOCOL, OPAQUE_ID, _write
+from .panel_stream import (
+    ACTIVE_WORKERS_RELATIVE,
+    AutoActivityRecorder,
+    PanelStreamEmitter,
+    write_active_workers_snapshot,
+)
 from .prompts import REVIEW_ISSUE_CODES
 from .store import stable_hash
 from .user_model_limits import USER_MODEL_LIMIT_MAX, effective_model_limit
@@ -476,6 +482,8 @@ class OpenCodexNativeHost:
         self._effective_host_max_workers = self.max_workers
         self._active_workers: dict[str, dict[str, Any]] = {}
         self._active_workers_path = self.work_dir / NEON_ACTIVE_WORKERS_RELATIVE
+        self._stream_emitter = PanelStreamEmitter(self.work_dir)
+        self._activity = AutoActivityRecorder(self.work_dir)
 
     def _effective_model_limit(self, model: str, *, default: int | None = None) -> int:
         fallback = default if default is not None else self.max_workers
@@ -490,17 +498,14 @@ class OpenCodexNativeHost:
                 str(row.get("worker_id", "")),
             ),
         )
-        payload = {
-            "schema": NEON_ACTIVE_WORKERS_SCHEMA,
-            "pid": os.getpid(),
-            "updated_at_utc": datetime.now(timezone.utc).isoformat(),
-            "host_max_workers": max(self.max_workers, self._effective_host_max_workers),
-            "workers": workers,
-        }
-        try:
-            _write(self._active_workers_path, payload)
-        except OSError:
-            pass
+        write_active_workers_snapshot(
+            self.work_dir,
+            workers=workers,
+            host_max_workers=max(self.max_workers, self._effective_host_max_workers),
+            host_id=self.host_id,
+            extra_paths=(self._active_workers_path,),
+            extra_schemas=(NEON_ACTIVE_WORKERS_SCHEMA,),
+        )
 
     def _register_active_worker(
         self,
@@ -536,13 +541,28 @@ class OpenCodexNativeHost:
                 return
             entry["completed_units"] = max(0, int(completed_units))
             entry["failed_units"] = max(0, int(failed_units))
+            role = str(entry.get("role") or "native_worker")
+            total_comp = sum(int(w.get("completed_units", 0)) for w in self._active_workers.values())
+            total_fail = sum(int(w.get("failed_units", 0)) for w in self._active_workers.values())
+            active_cnt = len(self._active_workers)
             self._flush_active_workers_locked()
+        self._activity.record(
+            stage=role,
+            event="worker_unit_progress",
+            status="info",
+            counts={"active": active_cnt, "completed": total_comp, "failed": total_fail},
+            throttle_key=f"unit:{role}",
+            min_interval_s=3.0,
+        )
 
     def _unregister_active_worker(self, worker_id: str) -> None:
         with self._active_lock:
             if worker_id in self._active_workers:
                 self._active_workers.pop(worker_id, None)
                 self._flush_active_workers_locked()
+
+    def close(self) -> None:
+        self._stream_emitter.close()
 
     def _headers(self) -> dict[str, str]:
         headers = {"Content-Type": "application/json"}
@@ -625,6 +645,146 @@ class OpenCodexNativeHost:
             "models": _advertised_selectors(upstream),
         }
 
+    def _http_responses_stream(
+        self,
+        payload: dict[str, Any],
+        *,
+        on_delta: Callable[[str, str], None] | None = None,
+        retries: int = 3,
+    ) -> dict[str, Any]:
+        url = self.endpoint + "/responses"
+        stream_payload = {**payload, "stream": True}
+        body = json.dumps(stream_payload, ensure_ascii=False).encode("utf-8")
+        headers = {**self._headers(), "Accept": "text/event-stream, application/json"}
+        delay = 1.0
+        for attempt in range(retries + 1):
+            req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+            received_any_event = False
+            try:
+                with urllib.request.urlopen(req, timeout=300.0) as resp:
+                    ctype = str(resp.headers.get("Content-Type", "")).lower()
+                    if "text/event-stream" not in ctype:
+                        raw = resp.read().decode("utf-8")
+                        data = json.loads(raw)
+                        if not isinstance(data, dict):
+                            raise ValueError("E_NATIVE_HOST_REPLY_INVALID")
+                        return data
+                    output_parts: list[str] = []
+                    reason_buf: list[str] = []
+                    out_buf: list[str] = []
+                    last_flush = time.monotonic()
+
+                    def flush_bufs() -> None:
+                        nonlocal last_flush
+                        if on_delta is None:
+                            reason_buf.clear()
+                            out_buf.clear()
+                            return
+                        if reason_buf or out_buf:
+                            on_delta("".join(reason_buf), "".join(out_buf))
+                            reason_buf.clear()
+                            out_buf.clear()
+                            last_flush = time.monotonic()
+
+                    def process_sse_event(chunk_str: str) -> dict[str, Any] | None:
+                        nonlocal received_any_event
+                        if not chunk_str or chunk_str == "[DONE]":
+                            return None
+                        try:
+                            ev = json.loads(chunk_str)
+                        except ValueError:
+                            return None
+                        if not isinstance(ev, dict):
+                            return None
+                        received_any_event = True
+                        ev_type = ev.get("type", "")
+                        if ev_type == "error":
+                            raise ValueError("E_NATIVE_HOST_TRANSPORT_ERROR")
+                        if ev_type == "response.output_text.delta":
+                            delta = ev.get("delta")
+                            if isinstance(delta, str) and delta:
+                                output_parts.append(delta)
+                                out_buf.append(delta)
+                                if sum(len(x) for x in out_buf) >= 512 or (time.monotonic() - last_flush) >= 0.2:
+                                    flush_bufs()
+                        elif ev_type in {"response.reasoning_summary_text.delta", "response.reasoning_text.delta"}:
+                            delta = ev.get("delta")
+                            if isinstance(delta, str) and delta:
+                                reason_buf.append(delta)
+                                if sum(len(x) for x in reason_buf) >= 512 or (time.monotonic() - last_flush) >= 0.2:
+                                    flush_bufs()
+                        elif ev_type == "response.output_text.done":
+                            done_txt = ev.get("text")
+                            if isinstance(done_txt, str) and done_txt and not output_parts:
+                                output_parts.append(done_txt)
+                                out_buf.append(done_txt)
+                        elif ev_type in {"response.completed", "response.failed", "response.incomplete"}:
+                            r_obj = ev.get("response")
+                            if isinstance(r_obj, dict):
+                                return r_obj
+                            raise ValueError("E_NATIVE_HOST_REPLY_INVALID")
+                        return None
+
+                    data_lines: list[str] = []
+                    for raw_line in resp:
+                        line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+                        if not line:
+                            if data_lines:
+                                done_resp = process_sse_event("\n".join(data_lines).strip())
+                                data_lines.clear()
+                                if done_resp is not None:
+                                    flush_bufs()
+                                    return done_resp
+                            continue
+                        if line.startswith(":"):
+                            continue
+                        if line.startswith("data:"):
+                            part = line[5:]
+                            if part.startswith(" "):
+                                part = part[1:]
+                            data_lines.append(part)
+                    if data_lines:
+                        done_resp = process_sse_event("\n".join(data_lines).strip())
+                        data_lines.clear()
+                        if done_resp is not None:
+                            flush_bufs()
+                            return done_resp
+                    flush_bufs()
+                    raise ValueError(
+                        "E_NATIVE_HOST_TRANSPORT_ERROR"
+                        if received_any_event
+                        else "E_NATIVE_HOST_REPLY_INVALID"
+                    )
+            except urllib.error.HTTPError as exc:
+                code = exc.code
+                if code in _RETRYABLE_HTTP_CODES and attempt < retries:
+                    retry_after = exc.headers.get("Retry-After") if exc.headers else None
+                    sleep_s = delay
+                    if retry_after:
+                        try:
+                            sleep_s = max(0.5, min(30.0, float(retry_after)))
+                        except ValueError:
+                            pass
+                    time.sleep(sleep_s)
+                    delay = min(15.0, delay * 2.0)
+                    continue
+                if code in {401, 403}:
+                    raise ValueError("E_NATIVE_HOST_CREDENTIAL_REQUIRED") from None
+                if code == 404:
+                    raise ValueError("E_NATIVE_WORKER_MODEL_UNAVAILABLE") from None
+                raise ValueError("E_NATIVE_HOST_TRANSPORT_ERROR") from None
+            except (urllib.error.URLError, TimeoutError, socket.timeout, OSError, http.client.HTTPException):
+                if attempt < retries and not received_any_event:
+                    time.sleep(delay)
+                    delay = min(15.0, delay * 2.0)
+                    continue
+                raise ValueError("E_NATIVE_HOST_TRANSPORT_ERROR") from None
+            except ValueError as exc:
+                if str(exc) in {"E_NATIVE_HOST_TRANSPORT_ERROR", "E_NATIVE_HOST_REPLY_INVALID"}:
+                    raise
+                raise ValueError("E_NATIVE_HOST_REPLY_INVALID") from None
+        raise ValueError("E_NATIVE_HOST_TRANSPORT_ERROR")
+
     def _call_model_json(
         self,
         *,
@@ -635,54 +795,106 @@ class OpenCodexNativeHost:
         user: str,
         schema: dict[str, Any],
         schema_name: str,
+        stream_meta: dict[str, Any] | None = None,
     ) -> tuple[dict[str, Any] | None, bool, int, float]:
         """Invoke upstream OpenCodex and return ``(json_obj, refused, input_tokens, elapsed_ms)``."""
         started = time.perf_counter()
-        if api_kind == "responses":
-            payload: dict[str, Any] = {
+        wid = str(stream_meta.get("worker_id", "")) if isinstance(stream_meta, dict) else ""
+        stream_active = bool(wid and isinstance(stream_meta, dict) and self._stream_emitter.has_active_sink())
+        call_id = secrets.token_hex(8) if stream_active else ""
+        if stream_active and isinstance(stream_meta, dict):
+            self._stream_emitter.emit_start(
+                worker_id=wid,
+                call_id=call_id,
+                slot=stream_meta.get("slot"),
+                role=str(stream_meta.get("role", "")),
+                model=str(stream_meta.get("model", wire_model)),
+                prompt_system=system,
+                prompt_user=user,
+            )
+        end_status = "error"
+        end_tokens = 0
+        end_text = ""
+        try:
+            if api_kind == "responses":
+                payload: dict[str, Any] = {
+                    "model": wire_model,
+                    "instructions": system,
+                    "input": [{"role": "user", "content": user}],
+                    "store": False,
+                    "text": {
+                        "format": {
+                            "type": "json_schema",
+                            "name": schema_name,
+                            "schema": schema,
+                            "strict": True,
+                        }
+                    },
+                }
+                if effort:
+                    payload["reasoning"] = {"effort": effort}
+                if stream_active:
+                    data = self._http_responses_stream(
+                        payload,
+                        on_delta=lambda r_delta, o_delta: self._stream_emitter.emit_delta(
+                            worker_id=wid,
+                            call_id=call_id,
+                            slot=stream_meta.get("slot") if isinstance(stream_meta, dict) else None,
+                            role=str(stream_meta.get("role", "")) if isinstance(stream_meta, dict) else "",
+                            model=str(stream_meta.get("model", wire_model)) if isinstance(stream_meta, dict) else wire_model,
+                            reasoning=r_delta,
+                            output=o_delta,
+                        ),
+                    )
+                else:
+                    data = self._http_json("POST", "/responses", payload)
+                elapsed_ms = (time.perf_counter() - started) * 1000.0
+                tokens = _extract_input_tokens(data) or 0
+                end_tokens = tokens
+                text, refused = _extract_responses_text(data)
+                if refused or text is None:
+                    end_status = "error"
+                    return None, True, tokens, elapsed_ms
+                end_text = text
+                parsed = _parse_json_lenient(text)
+                end_status = "completed"
+                return parsed, False, tokens, elapsed_ms
+
+            # chat_completions (e.g., vllm/* models)
+            schema_instruction = (
+                f"{system}\n\nReturn ONLY a single valid JSON object matching this JSON Schema:\n"
+                + json.dumps(schema, ensure_ascii=False, separators=(",", ":"))
+            )
+            payload = {
                 "model": wire_model,
-                "instructions": system,
-                "input": [{"role": "user", "content": user}],
-                "store": False,
-                "text": {
-                    "format": {
-                        "type": "json_schema",
-                        "name": schema_name,
-                        "schema": schema,
-                        "strict": True,
-                    }
-                },
+                "messages": [
+                    {"role": "system", "content": schema_instruction},
+                    {"role": "user", "content": user},
+                ],
+                "response_format": {"type": "json_object"},
             }
-            if effort:
-                payload["reasoning"] = {"effort": effort}
-            data = self._http_json("POST", "/responses", payload)
+            data = self._http_json("POST", "/chat/completions", payload)
             elapsed_ms = (time.perf_counter() - started) * 1000.0
             tokens = _extract_input_tokens(data) or 0
-            text, refused = _extract_responses_text(data)
+            end_tokens = tokens
+            text, refused = _extract_chat_text(data)
             if refused or text is None:
+                end_status = "error"
                 return None, True, tokens, elapsed_ms
-            return _parse_json_lenient(text), False, tokens, elapsed_ms
-
-        # chat_completions (e.g., vllm/* models)
-        schema_instruction = (
-            f"{system}\n\nReturn ONLY a single valid JSON object matching this JSON Schema:\n"
-            + json.dumps(schema, ensure_ascii=False, separators=(",", ":"))
-        )
-        payload = {
-            "model": wire_model,
-            "messages": [
-                {"role": "system", "content": schema_instruction},
-                {"role": "user", "content": user},
-            ],
-            "response_format": {"type": "json_object"},
-        }
-        data = self._http_json("POST", "/chat/completions", payload)
-        elapsed_ms = (time.perf_counter() - started) * 1000.0
-        tokens = _extract_input_tokens(data) or 0
-        text, refused = _extract_chat_text(data)
-        if refused or text is None:
-            return None, True, tokens, elapsed_ms
-        return _parse_json_lenient(text), False, tokens, elapsed_ms
+            end_text = text
+            parsed = _parse_json_lenient(text)
+            end_status = "completed"
+            return parsed, False, tokens, elapsed_ms
+        finally:
+            if stream_active:
+                self._stream_emitter.emit_end(
+                    worker_id=wid,
+                    call_id=call_id,
+                    status=end_status,
+                    elapsed_ms=(time.perf_counter() - started) * 1000.0,
+                    tokens=end_tokens,
+                    output=end_text,
+                )
 
     def _run_probe(self, task: dict[str, Any], model: str, wire_model: str, effort: str | None, api_kind: str) -> dict[str, Any]:
         canary = str(task["canary"])
@@ -858,6 +1070,7 @@ class OpenCodexNativeHost:
         effort: str | None,
         api_kind: str,
         allow_split: bool,
+        stream_meta: dict[str, Any] | None = None,
     ) -> tuple[dict[str, dict[str, Any]], int, float]:
         system = _system_instructions(pass_kind, manifest, findings_required=findings_required)
         schema = _batch_schema(pass_kind, findings_required=findings_required)
@@ -891,6 +1104,7 @@ class OpenCodexNativeHost:
                 user=user,
                 schema=schema,
                 schema_name=schema_name,
+                stream_meta=stream_meta,
             )
         except ValueError:
             if allow_split and len(batch_rows) > 1:
@@ -899,13 +1113,13 @@ class OpenCodexNativeHost:
                     batch_rows[:mid], manifest=manifest, pass_kind=pass_kind,
                     findings_required=findings_required, provider=provider,
                     exact_model=exact_model, wire_model=wire_model,
-                    effort=effort, api_kind=api_kind, allow_split=True,
+                    effort=effort, api_kind=api_kind, allow_split=True, stream_meta=stream_meta,
                 )
                 right, rt, re_ms = self._process_semantic_batch(
                     batch_rows[mid:], manifest=manifest, pass_kind=pass_kind,
                     findings_required=findings_required, provider=provider,
                     exact_model=exact_model, wire_model=wire_model,
-                    effort=effort, api_kind=api_kind, allow_split=True,
+                    effort=effort, api_kind=api_kind, allow_split=True, stream_meta=stream_meta,
                 )
                 return {**left, **right}, lt + rt, le + re_ms
             return make_terminal_rows("error"), 0, 0.0
@@ -917,13 +1131,13 @@ class OpenCodexNativeHost:
                     batch_rows[:mid], manifest=manifest, pass_kind=pass_kind,
                     findings_required=findings_required, provider=provider,
                     exact_model=exact_model, wire_model=wire_model,
-                    effort=effort, api_kind=api_kind, allow_split=True,
+                    effort=effort, api_kind=api_kind, allow_split=True, stream_meta=stream_meta,
                 )
                 right, rt, re_ms = self._process_semantic_batch(
                     batch_rows[mid:], manifest=manifest, pass_kind=pass_kind,
                     findings_required=findings_required, provider=provider,
                     exact_model=exact_model, wire_model=wire_model,
-                    effort=effort, api_kind=api_kind, allow_split=True,
+                    effort=effort, api_kind=api_kind, allow_split=True, stream_meta=stream_meta,
                 )
                 return {**left, **right}, tokens + lt + rt, elapsed_ms + le + re_ms
             return make_terminal_rows("refused"), tokens, elapsed_ms
@@ -943,7 +1157,7 @@ class OpenCodexNativeHost:
                     missing, manifest=manifest, pass_kind=pass_kind,
                     findings_required=findings_required, provider=provider,
                     exact_model=exact_model, wire_model=wire_model,
-                    effort=effort, api_kind=api_kind, allow_split=True,
+                    effort=effort, api_kind=api_kind, allow_split=True, stream_meta=stream_meta,
                 )
                 converted.update(sub)
                 tokens += st
@@ -954,13 +1168,13 @@ class OpenCodexNativeHost:
                     batch_rows[:mid], manifest=manifest, pass_kind=pass_kind,
                     findings_required=findings_required, provider=provider,
                     exact_model=exact_model, wire_model=wire_model,
-                    effort=effort, api_kind=api_kind, allow_split=True,
+                    effort=effort, api_kind=api_kind, allow_split=True, stream_meta=stream_meta,
                 )
                 right, rt, re_ms = self._process_semantic_batch(
                     batch_rows[mid:], manifest=manifest, pass_kind=pass_kind,
                     findings_required=findings_required, provider=provider,
                     exact_model=exact_model, wire_model=wire_model,
-                    effort=effort, api_kind=api_kind, allow_split=True,
+                    effort=effort, api_kind=api_kind, allow_split=True, stream_meta=stream_meta,
                 )
                 return {**left, **right}, tokens + lt + rt, elapsed_ms + le + re_ms
         for row in batch_rows:
@@ -1028,6 +1242,12 @@ class OpenCodexNativeHost:
                 effort=effort,
                 api_kind=api_kind,
                 allow_split=allow_split,
+                stream_meta={
+                    "worker_id": worker_id,
+                    "slot": task.get("slot"),
+                    "role": pass_kind,
+                    "model": exact_model,
+                },
             )
             self._update_active_worker(worker_id, completed_units=len(source_rows), failed_units=0)
         finally:
@@ -1158,6 +1378,12 @@ class OpenCodexNativeHost:
                         user=json.dumps(user_payload, ensure_ascii=False, separators=(",", ":")),
                         schema=schema,
                         schema_name=f"game_{mode}_context",
+                        stream_meta={
+                            "worker_id": worker_id,
+                            "slot": slot,
+                            "role": "context_analyzer",
+                            "model": bound_model,
+                        },
                     )
                     total_tokens += tokens
                     total_ms += elapsed_ms
@@ -1351,6 +1577,12 @@ class OpenCodexNativeHost:
                     with self._active_lock:
                         self._effective_host_max_workers = max(self.max_workers, new_limit)
                         self._flush_active_workers_locked()
+                    self._activity.record(
+                        stage="context_analyzer",
+                        event="worker_scaled",
+                        status="info",
+                        counts={"target_workers": new_limit, "active_workers": len(active_slots)},
+                    )
                 if not exhausted.is_set():
                     for slot_num in range(1, target_limit_box[0] + 1):
                         if slot_num not in active_slots:
@@ -1406,6 +1638,12 @@ class OpenCodexNativeHost:
                     if limit != self._effective_host_max_workers:
                         self._effective_host_max_workers = max(self.max_workers, limit)
                         self._flush_active_workers_locked()
+                        self._activity.record(
+                            stage="native_manifest",
+                            event="worker_scaled",
+                            status="info",
+                            counts={"target_workers": limit, "active_workers": len(active), "remaining_tasks": len(pending)},
+                        )
                 while pending and len(active) < max(1, limit):
                     item = pending.pop(0)
                     fut = pool.submit(self._run_wave_task, item, model, wire_model, effort, api_kind)
@@ -1452,10 +1690,22 @@ class OpenCodexNativeHost:
             return self._run_data_plane_task(item, model, wire_model, effort, api_kind)
 
         if self._is_dynamic_context_wave(tasks):
+            self._activity.record(
+                stage="context_analyzer",
+                event="wave_started",
+                status="info",
+                counts={"requested_slots": len(tasks)},
+            )
             workers_by_key, total_tokens, total_ms = self._run_dynamic_context_wave(
                 tasks, model, wire_model, effort, api_kind
             )
         elif len(tasks) > 1 and all(item.get("manifest") for item in tasks):
+            self._activity.record(
+                stage="native_manifest",
+                event="wave_started",
+                status="info",
+                counts={"tasks": len(tasks)},
+            )
             workers_by_key, total_tokens, total_ms = self._run_dynamic_manifest_wave(
                 tasks, model, wire_model, effort, api_kind
             )
@@ -1493,4 +1743,11 @@ class OpenCodexNativeHost:
         )
         if not is_failed_probe:
             _write(path, result)
+            if tasks and not all(item.get("kind") == "probe" for item in tasks):
+                self._activity.record(
+                    stage="native_host",
+                    event="wave_completed",
+                    status="ok",
+                    counts={"workers": len(workers), "tokens": int(total_tokens)},
+                )
         return result

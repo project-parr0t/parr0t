@@ -16,10 +16,13 @@ from .context_analysis import (
     _BASE_SYSTEM_PROMPT,
     _MODE_SYSTEM_PROMPTS,
     _SCHEMAS,
+    CONTEXT_DEDUP_POLICY_VERSION,
+    CONTEXT_DEDUP_WINDOW_DEFAULT,
     CONTEXT_DISPOSITION_DETERMINISTIC_UI,
     CONTEXT_PREFLIGHT_POLICY_VERSION,
     CONTEXT_PREFLIGHT_SCHEMA,
     CONTEXT_STATE_SCHEMA,
+    build_context_dedup_plan,
     build_context_preflight,
     chunk_localization_inputs,
     context_chunks,
@@ -28,6 +31,7 @@ from .context_analysis import (
     infer_context_mode,
     infer_segment_domains,
     merge_context_parts,
+    project_context_pack_duplicates,
     require_complete_context,
     semantic_context_segments,
     validate_context_part,
@@ -342,6 +346,7 @@ def _write_context_manifest(
     context_mode: str,
     chunk_chars: int,
     contract_fingerprints: dict[str, Any],
+    dedup_window: int = CONTEXT_DEDUP_WINDOW_DEFAULT,
     localization: dict[str, Any] | None = None,
     content_source_policy: dict[str, Any] | None = None,
     semantic_route: str = "",
@@ -351,13 +356,19 @@ def _write_context_manifest(
     reconcile_only: bool = False,
 ) -> tuple[Path | None, dict[str, Any]]:
     semantic = semantic_context_segments(segments, preflight)
+    dedup_plan = build_context_dedup_plan(
+        segments,
+        eligible_ids={item.id for item in semantic},
+        window=dedup_window,
+    )
+    canonical_semantic = dedup_plan["canonical_segments"]
     resolved_mode = (
         infer_context_mode(segments)
         if context_mode == ContextMode.AUTO.value
         else context_mode
     )
-    by_id = {item.id: item for item in semantic}
-    ordered_ids = [item.id for item in semantic]
+    by_id = {item.id: item for item in canonical_semantic}
+    ordered_ids = [item.id for item in canonical_semantic]
     positions = {item_id: index for index, item_id in enumerate(ordered_ids)}
     fragment_index = _context_fragment_index(work_dir)
     policies = {
@@ -463,7 +474,7 @@ def _write_context_manifest(
         )
     pending_runs: list[list[Segment]] = []
     current: list[Segment] = []
-    for segment in semantic:
+    for segment in canonical_semantic:
         if segment.id in covered:
             if current:
                 pending_runs.append(current)
@@ -473,13 +484,22 @@ def _write_context_manifest(
     if current:
         pending_runs.append(current)
     if reconcile_only:
+        semantic_count = len(semantic)
+        canonical_count = len(canonical_semantic)
+        deduplicated_count = int(dedup_plan["deduplicated_records"])
+        dedup_ratio = round(deduplicated_count / semantic_count, 4) if semantic_count else 0.0
         return None, {
             "source_records": len(segments),
-            "semantic_records": len(semantic),
+            "semantic_records": semantic_count,
+            "canonical_records": canonical_count,
+            "deduplicated_records": deduplicated_count,
+            "dedup_window": dedup_window,
+            "dedup_policy_version": CONTEXT_DEDUP_POLICY_VERSION,
+            "dedup_ratio": dedup_ratio,
             "deterministic_records": len(segments) - len(semantic),
             "validated_reusable_records": len(covered),
             "validated_reusable_chunks": len(units),
-            "pending_records": len(semantic) - len(covered),
+            "pending_records": canonical_count - len(covered),
             "pending_chunks": sum(1 for run in pending_runs for _ in context_chunks(run, chunk_chars)),
             "cached_bindings_examined": len(fragment_index),
             "invalidation_reasons": invalidations,
@@ -549,6 +569,16 @@ def _write_context_manifest(
         "source_records": len(segments),
         "semantic_records": len(semantic),
         "deterministic_records": len(segments) - len(semantic),
+        "context_dedup": {
+            "policy_version": CONTEXT_DEDUP_POLICY_VERSION,
+            "window": dedup_window,
+            "semantic_records": len(semantic),
+            "canonical_records": len(canonical_semantic),
+            "deduplicated_records": int(dedup_plan["deduplicated_records"]),
+            "source_ids_digest": dedup_plan["source_ids_digest"],
+            "canonical_ids_digest": dedup_plan["canonical_ids_digest"],
+            "canonical_to_duplicates": dedup_plan["canonical_to_duplicates"],
+        },
         "chunks": chunk_index,
     }
     manifest = {**unsigned, "manifest_id": stable_hash(unsigned)}
@@ -628,12 +658,16 @@ def _context_reconciliation_report(
     chunk_chars = int(config.get("routing", {}).get("context_chunk_chars", 30000))
     if chunk_chars <= 0:
         raise ConfigurationError("E_DATA_PLANE_TASK_ROUTE: context chunk size must be positive")
+    raw_dedup_window = config.get("routing", {}).get("context_dedup_window", CONTEXT_DEDUP_WINDOW_DEFAULT)
+    if isinstance(raw_dedup_window, bool) or not isinstance(raw_dedup_window, int) or raw_dedup_window < 0 or raw_dedup_window > 8:
+        raise ConfigurationError("E_DATA_PLANE_TASK_ROUTE: context dedup window must be between 0 and 8")
     segments = read_segments(primary)
     _, counts = _write_context_manifest(
         work_dir, segments=segments, preflight=build_context_preflight(segments),
         source_inventory_fingerprint=verified["primary_fingerprint"],
         context_mode=str(config.get("project", {}).get("context_mode", ContextMode.AUTO.value)),
         chunk_chars=chunk_chars, contract_fingerprints=context_contract_fingerprints(),
+        dedup_window=raw_dedup_window,
         localization=_context_localization(work_dir, config), content_source_policy=policy,
         semantic_route=route, runtime_model=model,
         source_policies=prior.get("context_source_policies", []), retained_binding_ids=retained,
@@ -2309,7 +2343,13 @@ def _context_claim_status(work_dir: Path, relay_path: Path) -> dict[str, Any]:
     counts = dict.fromkeys(("unclaimed", "claimed", "committed", "failed", "invalid"), 0)
     issues: dict[str, int] = {}
     occupied: set[int] = set()
+    frag_root = work_dir / ".game-l10n/context-progress/fragments"
     for chunk in manifest["chunks"]:
+        if chunk.get("initial_status") == "complete":
+            b_dir = frag_root / str(chunk["binding_id"])
+            if b_dir.is_dir() and any(b_dir.glob("*.json")):
+                counts["committed"] += 1
+                continue
         path = root / chunk["binding_id"] / "claim.json"
         if not path.is_file():
             counts["unclaimed"] += 1
@@ -2685,6 +2725,16 @@ def _expected_context_pack_from_fragments(
         [item[2]["context_part"] for item in complete],
         str(manifest["resolved_context_mode"]),
     )
+    canonical_to_duplicates = (manifest.get("context_dedup") or {}).get("canonical_to_duplicates") or {}
+    id_order: dict[str, int] | None = None
+    if canonical_to_duplicates and task.get("input_inventory"):
+        try:
+            inv_path = (work_dir / str(task["input_inventory"])).resolve()
+            if is_within(inv_path, work_dir) and inv_path.is_file():
+                id_order = {seg.id: idx for idx, seg in enumerate(read_segments(inv_path))}
+        except Exception:
+            id_order = None
+    pack = project_context_pack_duplicates(pack, canonical_to_duplicates, id_order=id_order)
     return pack, complete, manifest
 
 
@@ -2725,6 +2775,9 @@ def _context_attestation_inputs(
             or stable_hash(preflight) != manifest["preflight_digest"]):
         raise ConfigurationError("E_CONTEXT_FINALIZE_INVALID: scoped context preflight changed")
     targets = {target for chunk in manifest["chunks"] for target in chunk["binding"]["ordered_evidence_ids"]}
+    canonical_to_duplicates = (manifest.get("context_dedup") or {}).get("canonical_to_duplicates") or {}
+    for canon_id in list(targets):
+        targets.update(canonical_to_duplicates.get(canon_id, ()))
     targets.update(row["target_id"] for row in preflight["overrides"])
     segments = [segment for segment in segments if segment.id in targets]
     if (len(segments) != len(targets) or len(segments) != manifest["source_records"]
@@ -2847,6 +2900,8 @@ def accept_incomplete_context(work_dir: Path, *, expected_missing: int) -> dict[
     complete.sort(key=lambda item: int(item[0]["source_index"]))
     pack = merge_context_parts([item[2]["context_part"] for item in complete],
                                str(manifest["resolved_context_mode"]))
+    canonical_to_duplicates = (manifest.get("context_dedup") or {}).get("canonical_to_duplicates") or {}
+    pack = project_context_pack_duplicates(pack, canonical_to_duplicates)
     artifact_path = (work_dir / task["output_artifact"]).resolve()
     state_path = (work_dir / task["output_state"]).resolve()
     if not is_within(artifact_path, work_dir) or not is_within(state_path, work_dir):
@@ -2860,7 +2915,11 @@ def accept_incomplete_context(work_dir: Path, *, expected_missing: int) -> dict[
         "receipt_sha256": hashlib.sha256(receipt_body).hexdigest(),
         "manifest_id": manifest["manifest_id"],
         "skipped_binding_ids": [chunk["binding_id"] for chunk in pending],
-        "skipped_segment_count": sum(len(chunk["rows"]) for chunk in pending),
+        "skipped_segment_count": sum(
+            1 + len(canonical_to_duplicates.get(row["id"], ()))
+            for chunk in pending
+            for row in chunk["rows"]
+        ),
     }
     state = {
         "schema": CONTEXT_STATE_SCHEMA,
@@ -5020,6 +5079,10 @@ def prepare_data_plane_task(
         base_context_chunk_chars = int(
             config.get("routing", {}).get("context_chunk_chars", 30000)
         )
+        raw_dedup_window = config.get("routing", {}).get("context_dedup_window", CONTEXT_DEDUP_WINDOW_DEFAULT)
+        if isinstance(raw_dedup_window, bool) or not isinstance(raw_dedup_window, int) or raw_dedup_window < 0 or raw_dedup_window > 8:
+            raise ConfigurationError("E_DATA_PLANE_TASK_ROUTE: context dedup window must be between 0 and 8")
+        context_dedup_window = raw_dedup_window
         if repaired_context_ceiling is not None:
             base_context_chunk_chars = repaired_context_ceiling
             private_payload["compacted_context_input"] = True
@@ -5097,6 +5160,7 @@ def prepare_data_plane_task(
             context_mode=context_mode,
             chunk_chars=context_chunk_chars,
             contract_fingerprints=context_fingerprints,
+            dedup_window=context_dedup_window,
             localization=_context_localization(work_dir, config),
             content_source_policy=source_policy,
             semantic_route=worker_route,
@@ -5116,7 +5180,7 @@ def prepare_data_plane_task(
         attempt_binding = stable_hash({
             "manifest": context_manifest["manifest_id"],
             "route": worker_route, "model": runtime_model,
-            "chunk_chars": context_chunk_chars, "runtime": runtime,
+            "chunk_chars": context_chunk_chars, "dedup_window": context_dedup_window, "runtime": runtime,
             "base_chunk_chars": base_context_chunk_chars, "max_workers": configured_context_workers,
             "pending": [chunk["binding_id"] for chunk in pending_context_chunks],
             **({"admission_recovery": context_recovery} if context_recovery is not None else {}),
@@ -5132,6 +5196,7 @@ def prepare_data_plane_task(
                     source_inventory_fingerprint=verified["primary_fingerprint"],
                     context_mode=context_mode, chunk_chars=context_chunk_chars,
                     contract_fingerprints=context_fingerprints,
+                    dedup_window=context_dedup_window,
                     localization=_context_localization(work_dir, config),
                     content_source_policy=source_policy, semantic_route=alternative,
                     runtime_model=alternative_model,
@@ -5142,7 +5207,7 @@ def prepare_data_plane_task(
                 alternative_binding = stable_hash({
                     "manifest": alternative_manifest["manifest_id"],
                     "route": alternative, "model": alternative_model,
-                    "chunk_chars": context_chunk_chars, "runtime": runtime,
+                    "chunk_chars": context_chunk_chars, "dedup_window": context_dedup_window, "runtime": runtime,
                     "base_chunk_chars": base_context_chunk_chars, "max_workers": alternative_workers,
                     "pending": [chunk["binding_id"] for chunk in alternative_pending],
                     **({"admission_recovery": context_recovery} if context_recovery is not None else {}),
@@ -5199,6 +5264,13 @@ def prepare_data_plane_task(
                     "max_workers": relay_max_workers,
                     "pending_chunks": len(pending_context_chunks),
                     "completed_chunks": context_progress_baseline,
+                    "dedup_summary": {
+                        "policy_version": CONTEXT_DEDUP_POLICY_VERSION,
+                        "window": context_dedup_window,
+                        "semantic_records": int((context_manifest.get("context_dedup") or {}).get("semantic_records", context_manifest["semantic_records"])),
+                        "canonical_records": int((context_manifest.get("context_dedup") or {}).get("canonical_records", context_manifest["semantic_records"])),
+                        "deduplicated_records": int((context_manifest.get("context_dedup") or {}).get("deduplicated_records", 0)),
+                    },
                     "assignment": "atomic_lowest_unfinished_chunk_claim_loop",
                     "claim_root": ".game-l10n/context-progress/claims",
                     "fragment_root": ".game-l10n/context-progress/fragments",

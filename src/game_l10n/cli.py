@@ -980,12 +980,22 @@ def _analyze_context(
     routing = config["routing"]
     chain = list(routing.get("context_analyzers") or routing["translators"])
     registry = ProviderRegistry.from_config(config, work_dir)
+    from .context_analysis import CONTEXT_DEDUP_WINDOW_DEFAULT, parse_context_dedup_window
+
+    try:
+        dedup_window = parse_context_dedup_window(
+            routing.get("context_dedup_window", CONTEXT_DEDUP_WINDOW_DEFAULT)
+        )
+    except ValueError:
+        raise ConfigurationError("E_DATA_PLANE_TASK_ROUTE: context dedup window must be between 0 and 8") from None
+
     analyzer = ContextAnalyzer(
         registry,
         chain,
         max_chunk_chars=int(routing.get("context_chunk_chars", 30000)),
         max_workers=int(routing.get("context_max_workers", routing.get("max_workers", 1))),
         context_mode=context_mode or str(config.get("project", {}).get("context_mode", "auto")),
+        dedup_window=dedup_window,
         **_context_localization_inputs(work_dir, config),
     )
     context_relative = config.get("files", {}).get("context_pack", "context/context-pack.json")
@@ -2647,6 +2657,7 @@ def cmd_render_progress_dashboard(args: argparse.Namespace) -> int:
         api_url=args.api_url,
         api_logs_url=args.api_logs_url,
         api_limits_url=args.api_limits_url,
+        api_streams_url=args.api_streams_url,
         poll_ms=int(args.poll_ms),
         refresh_unique=bool(args.refresh_unique_cache),
         approved_binding=(Path(args.approved_binding) if args.approved_binding else None),
@@ -6343,6 +6354,7 @@ def build_parser() -> argparse.ArgumentParser:
     dashboard.add_argument("--api-url")
     dashboard.add_argument("--api-logs-url")
     dashboard.add_argument("--api-limits-url")
+    dashboard.add_argument("--api-streams-url")
     dashboard.add_argument("--poll-ms", type=int, default=15000)
     dashboard.add_argument("--refresh-unique-cache", action="store_true")
     dashboard.add_argument("--approved-binding")

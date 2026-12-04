@@ -14,6 +14,7 @@ from .control_plane import require_control_plane_ready
 from .native_host import (HOST_PROTOCOL, PROBE_SCHEMA, OPAQUE_ID, NativeHostClient,
                           _write, native_host_profile, probe_path, verified_host_probe)
 from .native_runtime import native_runtime, record_native_launch, _load
+from .panel_stream import AutoActivityRecorder
 from .store import exclusive_file_lock, stable_hash
 from .user_model_limits import effective_model_limit
 
@@ -263,6 +264,14 @@ def _run_native_broker(work_dir: Path, relay_path: Path, *, poll_seconds: float 
             planned = {"binding": binding, "groups": groups}
             _write(admission, planned)
         record_native_launch(work_dir, relay_path, event="capability-available")
+        activity = AutoActivityRecorder(work_dir)
+        activity_stage = "native_wave" if wave else str(relay.get("worker_role") or "data_plane")
+        activity.record(
+            stage=activity_stage,
+            event="broker_wave_started",
+            status="info",
+            counts={"groups": len(groups), "tasks": len(contract["tasks"])},
+        )
         finished_records = 0
         failed_records = 0
         provider_generation_ms = None
@@ -321,6 +330,12 @@ def _run_native_broker(work_dir: Path, relay_path: Path, *, poll_seconds: float 
             result = _drive(client, state_path, identity, tasks, started=started,
                             progress=report, poll_seconds=poll_seconds, observe_generation=wave)
             if result["status"] != "completed":
+                activity.record(
+                    stage=activity_stage,
+                    event="broker_wave_paused",
+                    status="warning",
+                    counts={"group": index, "completed_records": finished_records},
+                )
                 return {"status": "pending", "issue_codes": result["issue_codes"]}
             if generation_known:
                 reported = _generation_ms(result.get("provider_generation_ms"))
@@ -347,6 +362,12 @@ def _run_native_broker(work_dir: Path, relay_path: Path, *, poll_seconds: float 
         if wave:
             from .native_pass import seal_native_wave_relay
             sealed = seal_native_wave_relay(work_dir, relay_path, relay_ended=True)
+            activity.record(
+                stage=activity_stage,
+                event="broker_wave_completed",
+                status="ok",
+                counts={"records": finished_records, "failed": failed_records},
+            )
             elapsed_ms = planned.get("elapsed_ms")
             # A restart cannot reconstruct the original monotonic interval.
             if type(elapsed_ms) is not int or elapsed_ms < 0:
@@ -363,7 +384,14 @@ def _run_native_broker(work_dir: Path, relay_path: Path, *, poll_seconds: float 
             }
             return sealed
         from .data_plane_task import seal_data_plane_task
-        return seal_data_plane_task(work_dir, relay_path, worker_ended=True)
+        sealed_dp = seal_data_plane_task(work_dir, relay_path, worker_ended=True)
+        activity.record(
+            stage=activity_stage,
+            event="broker_wave_completed",
+            status="ok" if sealed_dp.get("status") == "success" else "warning",
+            counts={"tasks": len(contract["tasks"])},
+        )
+        return sealed_dp
 
 
 def _categorical(operation: Callable[[], dict]) -> dict:

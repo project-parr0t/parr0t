@@ -17,6 +17,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import select
 import threading
 import time
 from typing import Any, Callable
@@ -24,6 +25,15 @@ from urllib.parse import parse_qs, urlparse
 
 from .errors import ConfigurationError
 from .framework_session import framework_session_state
+from .panel_stream import (
+    ACTIVE_WORKERS_RELATIVE,
+    PANEL_ACTIVITY_RELATIVE,
+    PanelStreamStore,
+    is_panel_browser_request,
+    read_panel_activity_lines,
+    remove_panel_stream_sink,
+    write_panel_stream_sink,
+)
 from .progress_ui import format_count_with_unique
 from .user_model_limits import compute_model_limits_view, save_user_model_limits
 
@@ -383,8 +393,7 @@ def record_activity_event(
     return entry
 
 
-def _read_recent_activity(work_dir: Path, limit: int = 50) -> list[dict[str, Any]]:
-    log_path = work_dir.resolve() / ACTIVITY_LOG_RELATIVE
+def _read_log_file_events(log_path: Path) -> list[dict[str, Any]]:
     if not log_path.is_file():
         return []
     events: list[dict[str, Any]] = []
@@ -411,7 +420,30 @@ def _read_recent_activity(work_dir: Path, limit: int = 50) -> list[dict[str, Any
             events.append(clean_row)
         except (ValueError, KeyError, TypeError, ConfigurationError):
             continue
-    return list(reversed(events[-limit:]))
+    return events
+
+
+def _merged_activity_events(work_dir: Path) -> list[dict[str, Any]]:
+    root = work_dir.resolve()
+    combined = [
+        *_read_log_file_events(root / ACTIVITY_LOG_RELATIVE),
+        *read_panel_activity_lines(root),
+    ]
+    seen: set[tuple[Any, ...]] = set()
+    unique: list[dict[str, Any]] = []
+    for idx, row in enumerate(combined):
+        cnt_key = tuple(sorted((row.get("counts") or {}).items()))
+        key = (row["timestamp_utc"], row["stage"], row["event"], row["status"], cnt_key)
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append((row["timestamp_utc"], idx, row))  # type: ignore[arg-type]
+    unique.sort(key=lambda item: (item[0], item[1]))  # type: ignore[index]
+    return [item[2] for item in unique]  # type: ignore[index]
+
+
+def _read_recent_activity(work_dir: Path, limit: int = 50) -> list[dict[str, Any]]:
+    return list(reversed(_merged_activity_events(work_dir)[-limit:]))
 
 
 def _native_resume_aggregates(work_dir: Path) -> dict[str, Any]:
@@ -733,13 +765,18 @@ def _active_workers_section(
 
     configured_max, host_max = _read_worker_caps(root, host_name, relay_obj)
 
-    reg_path = root / NEON_ACTIVE_WORKERS_RELATIVE
-    if reg_path.is_file():
+    for rel_path, expected_schema in (
+        (ACTIVE_WORKERS_RELATIVE, "parr0t.active-workers.v1"),
+        (NEON_ACTIVE_WORKERS_RELATIVE, "parr0t.neon-active-workers.v1"),
+    ):
+        reg_path = root / rel_path
+        if not reg_path.is_file():
+            continue
         try:
             reg = json.loads(reg_path.read_bytes().decode("utf-8"))
             if (
                 isinstance(reg, dict)
-                and reg.get("schema") == "parr0t.neon-active-workers.v1"
+                and reg.get("schema") == expected_schema
                 and isinstance(reg.get("pid"), int)
                 and not isinstance(reg.get("pid"), bool)
                 and _is_pid_alive(int(reg["pid"]))
@@ -783,11 +820,12 @@ def _active_workers_section(
                         item["slot"] = slot
                     cleaned_workers.append(item)
                 if cleaned_workers:
+                    src_name = "active_registry" if rel_path == ACTIVE_WORKERS_RELATIVE else "neon_registry"
                     return {
                         "count": len(cleaned_workers),
                         "configured_max_workers": configured_max,
                         "host_max_workers": host_max,
-                        "source": "neon_registry",
+                        "source": src_name,
                         "workers": cleaned_workers,
                     }
         except (OSError, ValueError, TypeError, UnicodeDecodeError):
@@ -870,8 +908,13 @@ def _write_dashboard_state_and_log(
     if not default_log.exists():
         default_log.write_text("", encoding="utf-8")
     target_log = log_out.resolve() if log_out is not None else default_log
+    merged_rows = _merged_activity_events(root)
+    merged_text = "\n".join(
+        json.dumps({"schema": ACTIVITY_EVENT_SCHEMA, **row}, ensure_ascii=False, sort_keys=True)
+        for row in merged_rows[-2000:]
+    ) + ("\n" if merged_rows else "")
     if target_log != default_log:
-        _atomic_write_text(target_log, default_log.read_text(encoding="utf-8", errors="replace"))
+        _atomic_write_text(target_log, merged_text)
     return target_state, target_log
 
 
@@ -896,6 +939,22 @@ class _DashboardDataServer(ThreadingHTTPServer):
         self.on_limits_updated = on_limits_updated
         self._nonce_lock = threading.Lock()
         self._nonces: dict[str, float] = {}
+        self.stream_store = PanelStreamStore()
+        self.ingest_token = secrets.token_urlsafe(24)
+        self.stream_instance_id = secrets.token_hex(12)
+        if self.work_dir is not None:
+            bound_port = int(self.server_address[1])
+            write_panel_stream_sink(
+                self.work_dir,
+                ingest_url=f"http://127.0.0.1:{bound_port}/internal/stream-ingest",
+                ingest_token=self.ingest_token,
+                instance_id=self.stream_instance_id,
+            )
+
+    def server_close(self) -> None:
+        if self.work_dir is not None:
+            remove_panel_stream_sink(self.work_dir, instance_id=self.stream_instance_id)
+        super().server_close()
 
     def issue_nonce(self) -> str:
         now = time.monotonic()
@@ -926,6 +985,8 @@ class _DashboardDataHandler(BaseHTTPRequestHandler):
 
     def _send(self, body: bytes, content_type: str, status: HTTPStatus = HTTPStatus.OK) -> None:
         self.send_response(status)
+        if self.close_connection:
+            self.send_header("Connection", "close")
         if status != HTTPStatus.NO_CONTENT:
             self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
@@ -935,7 +996,7 @@ class _DashboardDataHandler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header(
             "Access-Control-Allow-Headers",
-            "Content-Type, X-Parr0t-Token, X-Parr0t-User-Control, X-Parr0t-Nonce",
+            "Content-Type, X-Parr0t-Token, X-Parr0t-User-Control, X-Parr0t-Nonce, X-Parr0t-Stream-Nonce",
         )
         self.end_headers()
         if body:
@@ -986,10 +1047,18 @@ class _DashboardDataHandler(BaseHTTPRequestHandler):
             self._send(body, "application/json; charset=utf-8")
             return
         if parsed.path == "/api/logs":
-            try:
-                body = self.server.log_path.read_bytes()
-            except OSError:
-                body = b""
+            if self.server.work_dir is not None:
+                merged_rows = _merged_activity_events(self.server.work_dir)
+                text = "\n".join(
+                    json.dumps({"schema": ACTIVITY_EVENT_SCHEMA, **row}, ensure_ascii=False, sort_keys=True)
+                    for row in merged_rows[-2000:]
+                ) + ("\n" if merged_rows else "")
+                body = text.encode("utf-8")
+            else:
+                try:
+                    body = self.server.log_path.read_bytes()
+                except OSError:
+                    body = b""
             self._send(body, "application/x-ndjson; charset=utf-8")
             return
         if parsed.path == "/api/model-limits":
@@ -1000,6 +1069,19 @@ class _DashboardDataHandler(BaseHTTPRequestHandler):
             }
             self._send(json.dumps(payload, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
             return
+        if parsed.path == "/api/worker-streams":
+            stream_nonce = self.headers.get("X-Parr0t-Stream-Nonce", "")
+            if (
+                not is_panel_browser_request(self.headers)
+                or not self.server.stream_store.consume_stream_nonce(stream_nonce)
+            ):
+                self._send(b'{"error":"panel_only_stream"}', "application/json; charset=utf-8", HTTPStatus.FORBIDDEN)
+                return
+            sel_wid = (query.get("worker_id") or [""])[0] or None
+            snap = self.server.stream_store.snapshot(worker_id=sel_wid)
+            snap["nonce"] = self.server.stream_store.issue_stream_nonce()
+            self._send(json.dumps(snap, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
+            return
         self._send(b'{"error":"not_found"}', "application/json; charset=utf-8", HTTPStatus.NOT_FOUND)
 
     def do_POST(self) -> None:  # noqa: N802
@@ -1008,14 +1090,75 @@ class _DashboardDataHandler(BaseHTTPRequestHandler):
         try:
             raw_len = int(self.headers.get("Content-Length", "0"))
         except ValueError:
-            raw_len = 0
+            self._send(b'{"error":"invalid_body_length"}', "application/json; charset=utf-8", HTTPStatus.BAD_REQUEST)
+            return
+        max_body = 262144 if parsed.path == "/internal/stream-ingest" else 8192
+        if raw_len < 0:
+            self._send(b'{"error":"invalid_body_length"}', "application/json; charset=utf-8", HTTPStatus.BAD_REQUEST)
+            return
+        if raw_len > max_body:
+            self.close_connection = True
+            self._send(
+                b'{"error":"payload_too_large"}',
+                "application/json; charset=utf-8",
+                HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+            )
+            try:
+                self.wfile.flush()
+                drained = 0
+                while drained < 524288:
+                    readable, _, _ = select.select([self.connection], [], [], 0.05)
+                    if not readable:
+                        break
+                    chunk = self.connection.recv(65536)
+                    if not chunk:
+                        break
+                    drained += len(chunk)
+            except (OSError, ValueError):
+                pass
+            return
         raw_body = b""
-        if 0 < raw_len <= 8192:
+        if raw_len > 0:
             try:
                 raw_body = self.rfile.read(raw_len)
             except OSError:
-                raw_body = b""
+                return
+
+        if parsed.path == "/internal/stream-ingest":
+            supplied_ingest = self.headers.get("X-Parr0t-Stream-Ingest", "")
+            if not supplied_ingest or not hmac.compare_digest(supplied_ingest, self.server.ingest_token):
+                self._send(b'{"error":"forbidden"}', "application/json; charset=utf-8", HTTPStatus.FORBIDDEN)
+                return
+            if raw_len <= 0 or raw_len > max_body or len(raw_body) != raw_len:
+                self._send(b'{"error":"invalid_body_length"}', "application/json; charset=utf-8", HTTPStatus.BAD_REQUEST)
+                return
+            try:
+                ev_obj = json.loads(raw_body.decode("utf-8"))
+            except (ValueError, UnicodeDecodeError):
+                self._send(b'{"error":"invalid_json"}', "application/json; charset=utf-8", HTTPStatus.BAD_REQUEST)
+                return
+            ok = self.server.stream_store.ingest(ev_obj)
+            if not ok:
+                self._send(b'{"error":"invalid_stream_event"}', "application/json; charset=utf-8", HTTPStatus.BAD_REQUEST)
+                return
+            self._send(b'{"ok":true}', "application/json; charset=utf-8")
+            return
+
         if not self._authenticate(query):
+            return
+        if parsed.path == "/api/worker-streams/session":
+            if not is_panel_browser_request(self.headers):
+                self._send(b'{"error":"panel_only_stream"}', "application/json; charset=utf-8", HTTPStatus.FORBIDDEN)
+                return
+            self._send(
+                json.dumps(
+                    {
+                        "schema": "parr0t.panel-stream-session.v1",
+                        "nonce": self.server.stream_store.issue_stream_nonce(),
+                    }
+                ).encode("utf-8"),
+                "application/json; charset=utf-8",
+            )
             return
         if parsed.path != "/api/model-limits":
             self._send(b'{"error":"not_found"}', "application/json; charset=utf-8", HTTPStatus.NOT_FOUND)
@@ -1102,6 +1245,7 @@ def _render_html(
     api_url: str | None = None,
     api_logs_url: str | None = None,
     api_limits_url: str | None = None,
+    api_streams_url: str | None = None,
     poll_ms: int = 15000,
 ) -> str:
     inv = snapshot["inventory"]
@@ -1267,7 +1411,7 @@ def _render_html(
 
     active_grid_html = "\n          ".join(
         (
-            f'<div class="px-2 py-1 rounded bg-[var(--card)] border border-[var(--{"success" if w.get("status") == "running" else "card-border"})] space-y-0.5 min-w-0">'
+            f'<div class="aw-worker-card cursor-pointer hover:border-[var(--primary)] px-2 py-1 rounded bg-[var(--card)] border border-[var(--{"success" if w.get("status") == "running" else "card-border"})] space-y-0.5 min-w-0" data-worker-id="{html.escape(str(w.get("worker_id", "")))}">'
             f'<div class="flex items-center justify-between gap-1">'
             f'<span class="flex items-center gap-1 min-w-0"><span class="inline-block w-1.5 h-1.5 rounded-full bg-[var(--success)] shrink-0"></span><span class="font-semibold text-[var(--foreground)] truncate" title="{html.escape(str(w.get("worker_id", "")))}">{html.escape(str(w.get("worker_id", "")))}</span></span>'
             f'<span class="text-[var(--muted-foreground)] shrink-0">완료 {int(w.get("completed_units", 0)):,} · 오류 {int(w.get("failed_units", 0)):,}</span>'
@@ -1324,7 +1468,7 @@ def _render_html(
         for row in model_limits_rows
     ) or '<div class="text-[var(--muted-foreground)]">바인딩된 모델이 없습니다.</div>'
 
-    has_live_source = any(bool(u) for u in (state_url, log_url, api_url, api_logs_url, api_limits_url))
+    has_live_source = any(bool(u) for u in (state_url, log_url, api_url, api_logs_url, api_limits_url, api_streams_url))
     sync_label = f"LIVE · {max(1, round(poll_ms / 1000))}s" if has_live_source else "STATIC"
     config_json = json.dumps(
         {
@@ -1333,6 +1477,7 @@ def _render_html(
             "apiUrl": api_url or "",
             "apiLogsUrl": api_logs_url or "",
             "apiLimitsUrl": api_limits_url or "",
+            "apiStreamsUrl": api_streams_url or "",
             "pollMs": max(1000, int(poll_ms)) if has_live_source else 0,
         },
         ensure_ascii=False,
@@ -1346,8 +1491,12 @@ def _render_html(
         overview: document.getElementById("panel-overview"),
         details: document.getElementById("panel-details"),
         logs: document.getElementById("panel-logs"),
+        streams: document.getElementById("panel-streams"),
       };
+      let activeTab = "overview";
       function activate(name) {
+        if (!panels[name]) return;
+        activeTab = name;
         Object.keys(panels).forEach((key) => {
           panels[key].classList.toggle("hidden", key !== name);
         });
@@ -1357,6 +1506,9 @@ def _render_html(
           btn.classList.toggle("text-[var(--primary-foreground)]", active);
           btn.classList.toggle("text-[var(--muted-foreground)]", !active);
         });
+        if (name === "streams") {
+          pollStreamsOnce();
+        }
       }
       buttons.forEach((btn) => btn.addEventListener("click", () => activate(btn.dataset.tab)));
       const jump = document.getElementById("jump-logs");
@@ -1370,12 +1522,35 @@ def _render_html(
       const dirtyModels = new Set();
       const draftValues = new Map();
       let limitsNonce = "";
+      let streamNonce = "";
+      let selectedWorkerId = "";
+      let streamEnabled = true;
+      let streamPolling = false;
       function resolvedLimitsUrl() {
         if (cfg.apiLimitsUrl) return cfg.apiLimitsUrl;
         if (cfg.apiUrl && cfg.apiUrl.indexOf("/api/state") >= 0) {
           return cfg.apiUrl.replace("/api/state", "/api/model-limits");
         }
         return "";
+      }
+      function resolvedStreamsUrl() {
+        if (cfg.apiStreamsUrl) return cfg.apiStreamsUrl;
+        if (cfg.apiUrl && cfg.apiUrl.indexOf("/api/state") >= 0) {
+          return cfg.apiUrl.replace("/api/state", "/api/worker-streams");
+        }
+        return "";
+      }
+      function withPathSuffix(rawUrl, suffix) {
+        if (!rawUrl) return "";
+        const qIdx = rawUrl.indexOf("?");
+        if (qIdx >= 0) {
+          return rawUrl.slice(0, qIdx) + suffix + rawUrl.slice(qIdx);
+        }
+        return rawUrl + suffix;
+      }
+      function withQueryParam(rawUrl, key, val) {
+        if (!rawUrl || !val) return rawUrl;
+        return rawUrl + (rawUrl.indexOf("?") >= 0 ? "&" : "?") + encodeURIComponent(key) + "=" + encodeURIComponent(val);
       }
 
       function escHtml(val) {
@@ -1649,7 +1824,7 @@ def _render_html(
           awGrid.innerHTML = awList.map((w) => {
             const slotMeta = w.slot ? `slot-${w.slot} \\u00b7 ` : `${escHtml(w.role || "")} \\u00b7 `;
             const bdr = w.status === "running" ? "border-[var(--success)]" : "border-[var(--card-border)]";
-            return `<div class="px-2 py-1 rounded bg-[var(--card)] border ${bdr} space-y-0.5 min-w-0"><div class="flex items-center justify-between gap-1"><span class="flex items-center gap-1 min-w-0"><span class="inline-block w-1.5 h-1.5 rounded-full bg-[var(--success)] shrink-0"></span><span class="font-semibold text-[var(--foreground)] truncate" title="${escHtml(w.worker_id)}">${escHtml(w.worker_id)}</span></span><span class="text-[var(--muted-foreground)] shrink-0">\\uc644\\ub8cc ${fmtNum(w.completed_units)} \\u00b7 \\uc624\\ub958 ${fmtNum(w.failed_units)}</span></div><div class="text-[var(--muted-foreground)] truncate">${slotMeta}${escHtml(w.model || "")}</div></div>`;
+            return `<div class="aw-worker-card cursor-pointer hover:border-[var(--primary)] px-2 py-1 rounded bg-[var(--card)] border ${bdr} space-y-0.5 min-w-0" data-worker-id="${escHtml(w.worker_id)}"><div class="flex items-center justify-between gap-1"><span class="flex items-center gap-1 min-w-0"><span class="inline-block w-1.5 h-1.5 rounded-full bg-[var(--success)] shrink-0"></span><span class="font-semibold text-[var(--foreground)] truncate" title="${escHtml(w.worker_id)}">${escHtml(w.worker_id)}</span></span><span class="text-[var(--muted-foreground)] shrink-0">\\uc644\\ub8cc ${fmtNum(w.completed_units)} \\u00b7 \\uc624\\ub958 ${fmtNum(w.failed_units)}</span></div><div class="text-[var(--muted-foreground)] truncate">${slotMeta}${escHtml(w.model || "")}</div></div>`;
           }).join("") || '<div class="col-span-full text-[var(--muted-foreground)]">\\ud604\\uc7ac \\uad6c\\ub3d9 \\uc911\\uc778 \\uc5d0\\uc774\\uc804\\ud2b8\\uac00 \\uc5c6\\uc2b5\\ub2c8\\ub2e4.</div>';
         }
         const awDetails = document.getElementById("details-active-workers");
@@ -1862,10 +2037,173 @@ def _render_html(
 
       const refBtn = document.getElementById("btn-refresh");
       if (refBtn) refBtn.addEventListener("click", pollOnce);
+      const awGridRoot = document.getElementById("active-workers-grid");
+      if (awGridRoot) {
+        awGridRoot.addEventListener("click", (ev) => {
+          const card = ev.target && ev.target.closest ? ev.target.closest(".aw-worker-card") : null;
+          const wid = card ? card.dataset.workerId : "";
+          if (wid) {
+            selectedWorkerId = wid;
+            activate("streams");
+          }
+        });
+      }
+      const streamSel = document.getElementById("stream-worker-select");
+      if (streamSel) {
+        streamSel.addEventListener("change", () => {
+          selectedWorkerId = streamSel.value || "";
+          pollStreamsOnce();
+        });
+      }
+      const streamToggleBtn = document.getElementById("btn-stream-toggle");
+      if (streamToggleBtn) {
+        streamToggleBtn.addEventListener("click", () => {
+          streamEnabled = !streamEnabled;
+          streamToggleBtn.textContent = streamEnabled ? "\\uc2a4\\ud2b8\\ub9bc \\uc77c\\uc2dc\\uc815\\uc9c0" : "\\uc2a4\\ud2b8\\ub9bc \\uc7ac\\uac1c";
+          if (streamEnabled) pollStreamsOnce();
+        });
+      }
+
+      function renderStreamView(data) {
+        const badge = document.getElementById("stream-status-badge");
+        const sel = document.getElementById("stream-worker-select");
+        const metaEl = document.getElementById("stream-worker-meta");
+        const promptBox = document.getElementById("stream-prompt-box");
+        const outputBox = document.getElementById("stream-output-box");
+        const workers = Array.isArray(data && data.workers) ? data.workers : [];
+        if (sel) {
+          const prevVal = selectedWorkerId || sel.value;
+          sel.innerHTML = workers.map((w) => {
+            const slotTxt = w.slot ? `slot-${w.slot}` : (w.role || "worker");
+            return `<option value="${escHtml(w.worker_id)}">${escHtml(w.worker_id)} (${escHtml(slotTxt)} \\u00b7 ${escHtml(w.status)})</option>`;
+          }).join("") || '<option value="">\\uc2a4\\ud2b8\\ub9ac\\ubc0d \\uc138\\uc158 \\uc5c6\\uc74c</option>';
+          if (prevVal && workers.some((w) => w.worker_id === prevVal)) {
+            sel.value = prevVal;
+            selectedWorkerId = prevVal;
+          } else if (data && data.selected && data.selected.worker_id) {
+            sel.value = data.selected.worker_id;
+            selectedWorkerId = data.selected.worker_id;
+          }
+        }
+        const active = data && data.selected ? data.selected : null;
+        if (!active) {
+          if (metaEl) metaEl.textContent = "\\ud604\\uc7ac \\uc218\\uc2e0\\ub41c \\ud558\\uc704 \\uc138\\uc158 \\uc2a4\\ud2b8\\ub9bc\\uc774 \\uc5c6\\uc2b5\\ub2c8\\ub2e4.";
+          if (promptBox) promptBox.textContent = "";
+          if (outputBox) outputBox.textContent = "";
+          if (badge) {
+            badge.textContent = "\\ub300\\uae30 \\uc911 \\u00b7 RAM \\uc804\\uc6a9";
+            badge.style.color = "var(--muted-foreground)";
+          }
+          return;
+        }
+        if (badge) {
+          badge.textContent = active.status === "streaming" ? "STREAMING \\u00b7 RAM \\uc804\\uc6a9" : `${String(active.status || "").toUpperCase()} \\u00b7 RAM \\uc804\\uc6a9`;
+          badge.style.color = active.status === "streaming" ? "var(--success)" : (active.status === "error" ? "var(--error)" : "var(--muted-foreground)");
+        }
+        if (metaEl) {
+          const slotLbl = active.slot ? `slot-${active.slot} \\u00b7 ` : "";
+          const tsLoc = formatLocalTime(active.updated_at_utc, true);
+          metaEl.textContent = `${active.worker_id} \\u00b7 ${slotLbl}${active.role || ""} \\u00b7 ${active.model || ""} \\u00b7 ${tsLoc} \\u00b7 ${Number(active.elapsed_ms || 0).toFixed(0)}ms \\u00b7 seq ${active.seq || 0}`;
+        }
+        if (promptBox) {
+          const combinedPrompt = `[SYSTEM]\\n${active.prompt_system || ""}\\n\\n[USER]\\n${active.prompt_user || ""}`;
+          if (promptBox.textContent !== combinedPrompt) {
+            promptBox.textContent = combinedPrompt;
+          }
+        }
+        if (outputBox) {
+          const nearBottom = (outputBox.scrollHeight - outputBox.scrollTop - outputBox.clientHeight) < 40;
+          const reasonPart = active.reasoning_stream ? `[REASONING]\\n${active.reasoning_stream}\\n\\n` : "";
+          const combinedOut = `${reasonPart}[OUTPUT]\\n${active.output_stream || ""}`;
+          if (outputBox.textContent !== combinedOut) {
+            outputBox.textContent = combinedOut;
+            if (nearBottom) outputBox.scrollTop = outputBox.scrollHeight;
+          }
+        }
+      }
+
+      async function handshakeStreamNonce(sUrl) {
+        const res = await fetch(withPathSuffix(sUrl, "/session"), {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Parr0t-User-Control": "dashboard-panel",
+          },
+          body: "{}",
+        });
+        if (!res.ok) return false;
+        const data = await res.json();
+        if (data && typeof data.nonce === "string") {
+          streamNonce = data.nonce;
+          return true;
+        }
+        return false;
+      }
+
+      async function pollStreamsOnce() {
+        if (activeTab !== "streams" || !streamEnabled || streamPolling) return;
+        const sUrl = resolvedStreamsUrl();
+        const badge = document.getElementById("stream-status-badge");
+        if (!sUrl) {
+          if (badge) {
+            badge.textContent = "\\uc2e4\\uc2dc\\uac04 \\uc11c\\ubc84 \\uc5f0\\uacb0 \\uc5c6\\uc74c";
+            badge.style.color = "var(--warning)";
+          }
+          return;
+        }
+        streamPolling = true;
+        const reqWid = selectedWorkerId;
+        try {
+          if (!streamNonce) {
+            const ok = await handshakeStreamNonce(sUrl);
+            if (!ok) return;
+          }
+          const targetUrl = bust(withQueryParam(sUrl, "worker_id", reqWid));
+          let res = await fetch(targetUrl, {
+            cache: "no-store",
+            headers: {
+              "X-Parr0t-User-Control": "dashboard-panel",
+              "X-Parr0t-Stream-Nonce": streamNonce,
+            },
+          });
+          if (res.status === 403) {
+            const ok = await handshakeStreamNonce(sUrl);
+            if (!ok) return;
+            res = await fetch(targetUrl, {
+              cache: "no-store",
+              headers: {
+                "X-Parr0t-User-Control": "dashboard-panel",
+                "X-Parr0t-Stream-Nonce": streamNonce,
+              },
+            });
+          }
+          if (!res.ok) return;
+          const data = await res.json();
+          if (data && typeof data.nonce === "string") streamNonce = data.nonce;
+          if (reqWid !== selectedWorkerId) {
+            setTimeout(pollStreamsOnce, 0);
+            return;
+          }
+          renderStreamView(data);
+          if ((!data || !data.selected) && Array.isArray(data && data.workers) && data.workers.length > 0 && reqWid) {
+            selectedWorkerId = "";
+            setTimeout(pollStreamsOnce, 0);
+          }
+        } catch (_err) {
+          if (badge) {
+            badge.textContent = "\\uc5f0\\uacb0 \\ub300\\uae30";
+            badge.style.color = "var(--muted-foreground)";
+          }
+        } finally {
+          streamPolling = false;
+        }
+      }
+
       renderSnapshot(currentSnap);
       if (cfg.pollMs > 0) {
         pollOnce();
         setInterval(pollOnce, cfg.pollMs);
+        setInterval(pollStreamsOnce, 1200);
       }
     })();
   </script>"""
@@ -1893,6 +2231,7 @@ def _render_html(
           <button type="button" data-tab="overview" class="tab-btn px-2 py-0.5 rounded font-medium bg-[var(--primary)] text-[var(--primary-foreground)]">전체 진행도</button>
           <button type="button" data-tab="details" class="tab-btn px-2 py-0.5 rounded font-medium text-[var(--muted-foreground)]">상세 · 모델</button>
           <button type="button" id="dash-log-count" data-tab="logs" class="tab-btn px-2 py-0.5 rounded font-medium text-[var(--muted-foreground)]">작업 로그 ({len(act_list)})</button>
+          <button type="button" data-tab="streams" class="tab-btn px-2 py-0.5 rounded font-medium text-[var(--muted-foreground)]">라이브 스트림</button>
         </div>
       </div>
     </div>
@@ -2044,6 +2383,30 @@ def _render_html(
         {full_logs_html}
       </div>
     </div>
+
+    <div id="panel-streams" class="hidden space-y-2">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="flex items-center gap-2">
+          <span class="font-semibold text-[var(--foreground)]">하위 세션 프롬프트 스트리밍 (패널 전용)</span>
+          <span id="stream-status-badge" class="px-1.5 py-0.5 rounded bg-[var(--card)] border border-[var(--card-border)] font-mono text-[var(--muted-foreground)]">대기 중 · RAM 전용</span>
+        </div>
+        <div class="flex items-center gap-1.5">
+          <select id="stream-worker-select" class="px-2 py-0.5 rounded bg-[var(--card)] border border-[var(--card-border)] font-mono text-[var(--foreground)] max-w-xs">
+            <option value="">스트리밍 세션 없음</option>
+          </select>
+          <button type="button" id="btn-stream-toggle" class="px-2 py-0.5 rounded bg-[var(--card)] border border-[var(--card-border)] text-[var(--foreground)] hover:border-[var(--primary)]">스트림 일시정지</button>
+        </div>
+      </div>
+      <div id="stream-worker-meta" class="px-2 py-1 rounded bg-[var(--card)] border border-[var(--card-border)] font-mono text-[var(--muted-foreground)] truncate">에이전트·디스크 조회 불가 · 브라우저 패널 RAM 전용 스트림</div>
+      <div class="space-y-1">
+        <div class="font-medium text-[var(--foreground)]">입력 프롬프트 (System + User)</div>
+        <pre id="stream-prompt-box" class="p-2 rounded bg-[var(--card)] border border-[var(--card-border)] font-mono whitespace-pre-wrap break-words max-h-44 overflow-y-auto text-[var(--muted-foreground)]"></pre>
+      </div>
+      <div class="space-y-1">
+        <div class="font-medium text-[var(--foreground)]">실시간 응답 스트림 (Reasoning + Output)</div>
+        <pre id="stream-output-box" class="p-2 rounded bg-[var(--card)] border border-[var(--card-border)] font-mono whitespace-pre-wrap break-words max-h-56 overflow-y-auto text-[var(--foreground)]"></pre>
+      </div>
+    </div>
   </div>
 
   <script id="initial-snapshot" type="application/json">{snapshot_json}</script>
@@ -2146,6 +2509,7 @@ def render_progress_dashboard(
     api_url: str | None = None,
     api_logs_url: str | None = None,
     api_limits_url: str | None = None,
+    api_streams_url: str | None = None,
     poll_ms: int = 15000,
     refresh_unique: bool = False,
     approved_binding: Path | None = None,
@@ -2174,6 +2538,7 @@ def render_progress_dashboard(
         api_url=api_url,
         api_logs_url=api_logs_url,
         api_limits_url=api_limits_url,
+        api_streams_url=api_streams_url,
         poll_ms=poll_ms,
     )
     rendered_md = _render_markdown(snapshot)
