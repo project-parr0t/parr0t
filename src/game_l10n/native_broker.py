@@ -11,12 +11,14 @@ import time
 from typing import Callable
 
 from .control_plane import require_control_plane_ready
+from .errors import GameL10nError
 from .native_host import (HOST_PROTOCOL, PROBE_SCHEMA, OPAQUE_ID, NativeHostClient,
                           _write, native_host_profile, probe_path, verified_host_probe)
 from .native_runtime import native_runtime, record_native_launch, _load
 from .panel_stream import AutoActivityRecorder
 from .store import exclusive_file_lock, stable_hash
 from .user_model_limits import effective_model_limit
+from .user_role_policy import enforce_runtime_against_user_role_policy, is_subagent_model
 
 
 
@@ -128,6 +130,18 @@ def _probe_native_host(work_dir: Path, route: str, *, live: bool = False,
         raise ValueError("E_NATIVE_BROKER_NOT_SELECTED")
     profile = native_host_profile(work_dir, runtime["host"])
     model = runtime["models"].get(route)
+    if isinstance(model, str) and model:
+        enforce_runtime_against_user_role_policy(work_dir, route, model)
+    if is_subagent_model(model or ""):
+        return {
+            "host": runtime["host"],
+            "route": route,
+            "model": model,
+            "max_workers": 4,
+            "ready": True,
+            "execution_mode": "antigravity_subagent",
+            "execution_verified": True,
+        }
     client = NativeHostClient(profile, work_dir=work_dir)
     capabilities = client.capabilities()
     if model not in capabilities["models"]:
@@ -196,6 +210,16 @@ def _run_native_broker(work_dir: Path, relay_path: Path, *, poll_seconds: float 
     if contract.get("transport") != "native-host-api":
         raise ValueError("E_NATIVE_BROKER_BINDING_CHANGED")
     profile = native_host_profile(work_dir, runtime["host"])
+    enforce_runtime_against_user_role_policy(work_dir, contract["route"], contract["model"])
+    if is_subagent_model(contract["model"]):
+        return {
+            "status": "subagent_dispatch_required",
+            "execution_mode": "antigravity_subagent",
+            "route": contract["route"],
+            "model": contract["model"],
+            "relay": relay_path.relative_to(work_dir).as_posix(),
+            "issue_codes": [],
+        }
     probe = verified_host_probe(work_dir, runtime, contract["route"])
     client = NativeHostClient(profile, work_dir=work_dir)
     wave = relay.get("schema") == "parr0t.native-wave-relay.v1"
@@ -397,7 +421,7 @@ def _run_native_broker(work_dir: Path, relay_path: Path, *, poll_seconds: float 
 def _categorical(operation: Callable[[], dict]) -> dict:
     try:
         return operation()
-    except (ValueError, OSError, KeyError, TypeError, AttributeError) as error:
+    except (ValueError, OSError, KeyError, TypeError, AttributeError, GameL10nError) as error:
         # Validators may have inspected private files. Only a categorical code
         # may leave this code boundary; never echo raw host or artifact errors.
         code = str(error).split(":", 1)[0]

@@ -36,6 +36,7 @@ from .panel_stream import (
 )
 from .progress_ui import format_count_with_unique
 from .user_model_limits import compute_model_limits_view, save_user_model_limits
+from .user_role_policy import read_user_role_policy
 
 UNIQUE_SUMMARY_SCHEMA = "parr0t.inventory-unique-summary.v1"
 DASHBOARD_SCHEMA = "parr0t.antigravity-dashboard.v1"
@@ -678,6 +679,7 @@ def build_dashboard_snapshot(
         "inventory": inventory_section,
         "context_analyzer": ctx_section,
         "native_runtime": runtime_section,
+        "user_role_policy": read_user_role_policy(root),
         "active_workers": active_workers_section,
         "model_limits": model_limits,
         "native_resume": resume_section,
@@ -2464,14 +2466,19 @@ def _render_markdown(snapshot: dict[str, Any]) -> str:
         limits_by_model = {
             row["model"]: row for row in (snapshot.get("model_limits") or []) if isinstance(row, dict)
         }
+        locked_routes = (snapshot.get("user_role_policy") or {}).get("locked_routes") or {}
         for k, v in rt["models"].items():
             row = limits_by_model.get(v)
+            lock_tag = " [SDK LOCKED]" if locked_routes.get(k) == v else ""
             if row:
-                lines.append(f"- `{k}`: `{v}` (effective max: `{int(row.get('effective_limit', 1))}`)")
+                lines.append(f"- `{k}`: `{v}`{lock_tag} (effective max: `{int(row.get('effective_limit', 1))}`)")
             else:
-                lines.append(f"- `{k}`: `{v}`")
+                lines.append(f"- `{k}`: `{v}`{lock_tag}")
     else:
         lines.append("- `(unconfigured)`")
+    denied_prefixes = (snapshot.get("user_role_policy") or {}).get("denied_model_prefixes") or []
+    if denied_prefixes:
+        lines.append(f"- **SDK Denied Prefixes**: `{', '.join(denied_prefixes)}`")
 
     aw = snapshot.get("active_workers") or {}
     lines.extend([

@@ -340,6 +340,20 @@ def probe_path(work_dir: Path, host: str, route: str) -> Path:
 
 
 def verified_host_probe(work_dir: Path, runtime: dict, route: str) -> dict:
+    from .user_role_policy import enforce_runtime_against_user_role_policy, is_subagent_model
+
+    model = runtime["models"][route]
+    enforce_runtime_against_user_role_policy(work_dir, route, model)
+    if is_subagent_model(model):
+        return {
+            "schema": PROBE_SCHEMA,
+            "host": runtime["host"],
+            "route": route,
+            "model": model,
+            "max_workers": 4,
+            "ready": True,
+            "execution_mode": "antigravity_subagent",
+        }
     profile = native_host_profile(work_dir, runtime["host"])
     try:
         value = json.loads(probe_path(work_dir, runtime["host"], route).read_text(encoding="utf-8"))

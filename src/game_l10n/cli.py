@@ -123,6 +123,7 @@ from .native_runtime import (
     bind_data_plane_launch, configure_native_runtime, native_runtime, record_native_launch,
     core_runtime as _core_runtime,
 )
+from .user_role_policy import read_user_role_policy
 from .omp_isolation import runtime_isolation, tool_transport_contract
 from .native_host import configure_native_host
 from .native_broker import probe_native_host, run_native_broker
@@ -2529,6 +2530,9 @@ def cmd_native_runtime(args: argparse.Namespace) -> int:
                 "execution_environment_policy": active_execution_environment_policy(work_dir),
                 "translation_route_plan": _native_translation_retry_plan(work_dir, load_config(work_dir)),
             }
+        role_policy = read_user_role_policy(work_dir)
+        if role_policy["locked_roles"] or role_policy["denied_model_prefixes"]:
+            result = {**result, "user_role_policy": role_policy}
     print(json.dumps(result, ensure_ascii=False))
     return 0
 
@@ -2596,6 +2600,7 @@ def cmd_run_neon_pass(args: argparse.Namespace) -> int:
         raise ConfigurationError("E_NATIVE_NEON_MAX_WAVES_INVALID")
     waves_executed = 0
     receipts: list[dict[str, Any]] = []
+    subagent_handoff: dict[str, Any] | None = None
     while True:
         step = native_control_step(
             work_dir, manifest, results_dir,
@@ -2610,6 +2615,9 @@ def cmd_run_neon_pass(args: argparse.Namespace) -> int:
             break
         relay_path = _path_in_workspace(work_dir, relay_info["dispatch"], must_exist=True)
         sealed = run_native_broker(work_dir, relay_path, poll_seconds=0)
+        if sealed.get("status") == "subagent_dispatch_required":
+            subagent_handoff = sealed
+            break
         receipts.append({
             "wave": step["wave"],
             "receipt": sealed.get("receipt"),
@@ -2624,13 +2632,16 @@ def cmd_run_neon_pass(args: argparse.Namespace) -> int:
                 require_relay_receipt=True, require_runtime=True,
             )
             break
-    print(json.dumps({
+    payload = {
         "schema": "parr0t.neon-pass-run.v1",
         "waves_executed": waves_executed,
         "receipts": receipts,
         "final_step": step,
-    }, ensure_ascii=False))
-    return 0 if step["action"] in {"aggregate_completed_pass", "dispatch_isolated_wave_relay"} else 1
+    }
+    if subagent_handoff is not None:
+        payload["subagent_dispatch_required"] = subagent_handoff
+    print(json.dumps(payload, ensure_ascii=False))
+    return 0 if subagent_handoff is not None or step["action"] in {"aggregate_completed_pass", "dispatch_isolated_wave_relay"} else 1
 
 
 def cmd_render_progress_dashboard(args: argparse.Namespace) -> int:
@@ -2974,10 +2985,15 @@ def cmd_user_request(args: argparse.Namespace) -> int:
 
 
 def cmd_framework_status(args: argparse.Namespace) -> int:
-    print(json.dumps({
-        "framework_session": framework_session_state(Path(args.workspace).resolve()),
+    work_dir = Path(args.workspace).resolve()
+    payload: dict[str, Any] = {
+        "framework_session": framework_session_state(work_dir),
         "core_runtime": _core_runtime(),
-    }, ensure_ascii=False))
+    }
+    role_policy = read_user_role_policy(work_dir)
+    if role_policy["locked_roles"] or role_policy["denied_model_prefixes"]:
+        payload["user_role_policy"] = role_policy
+    print(json.dumps(payload, ensure_ascii=False))
     return 0
 
 
@@ -5206,6 +5222,14 @@ def cmd_status(args: argparse.Namespace) -> int:
                 }} if locale_probe is not None else {}),
                 "execution": config.get("execution", {}),
                 "runtime": config.get("runtime", {"default_policy": "deny"}),
+                **(
+                    {"user_role_policy": role_policy}
+                    if (
+                        (role_policy := read_user_role_policy(work_dir))["locked_roles"]
+                        or role_policy["denied_model_prefixes"]
+                    )
+                    else {}
+                ),
                 "target_language_policy": target_language_policy,
                 "image_localization": image_localization,
                 "control_plane": public_control_plane_state(control_state),

@@ -17,6 +17,7 @@ from .control_plane import control_plane_state, require_control_plane_ready, req
 from .store import exclusive_file_lock, stable_hash
 from .omp_isolation import ISOLATION_ENV, ISOLATION_ISSUE, runtime_isolation, tool_transport_contract
 from .model_policy import apply_native_role_models, exact_native_model, model_selection_authorization, native_role_bindings, native_role_models
+from .user_role_policy import enforce_runtime_against_user_role_policy, validate_role_policy_assignment
 
 RUNTIME_PATH = ".game-l10n/native/runtime.json"
 RUNTIME_SCHEMA = "parr0t.native-runtime.v1"
@@ -122,6 +123,7 @@ def configure_native_runtime(work_dir: Path, host: str, models: dict[str, str],
                              user_requested_models: bool = False,
                              host_policy_fingerprint: str | None = None,
                              retired_routes: tuple[str, ...] = ()) -> dict[str, Any]:
+    validate_role_policy_assignment(work_dir, role_models=role_models, route_models=models)
     if retired_routes and (not user_requested_models or not all(
         re.fullmatch(r"native-[a-z0-9][a-z0-9._-]*", route) for route in retired_routes
     )):
@@ -195,6 +197,7 @@ def configure_native_runtime(work_dir: Path, host: str, models: dict[str, str],
     if any(route in models and models[route] != model for route, model in requested_bindings.items()):
         raise ValueError("E_MODEL_POLICY_BINDING_CONFLICT: explicit role models take precedence")
     bindings.update(requested_bindings)
+    validate_role_policy_assignment(work_dir, route_models=bindings)
     for route in retired_routes:
         if route in configured_routes or route in requested_bindings or route in models:
             raise ValueError("E_MODEL_POLICY_ROUTE_STILL_CONFIGURED")
@@ -295,6 +298,7 @@ def launch_contract(work_dir: Path, route: str, tasks: list[str]) -> dict[str, A
         requested = native_role_bindings(policy_config).get(route)
         if requested is not None and runtime["models"][route] != requested:
             raise ValueError("E_MODEL_POLICY_BINDING_REQUIRED: requested role model is not bound")
+    enforce_runtime_against_user_role_policy(work_dir, route, runtime["models"][route])
     contract = {
         "host": runtime["host"], "runtime_fingerprint": runtime["fingerprint"],
         "route": route, "model": runtime["models"][route], "tasks": tasks,
