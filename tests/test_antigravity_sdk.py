@@ -9,7 +9,11 @@ import unittest
 from unittest.mock import patch
 
 from game_l10n.antigravity_sdk import (
+    ACTIVITY_LOG_RELATIVE,
+    DEFAULT_HTML_RELATIVE,
+    DEFAULT_MD_RELATIVE,
     UNIQUE_SUMMARY_SCHEMA,
+    build_dashboard_snapshot,
     compute_inventory_unique_summary,
     load_cached_unique_summary,
     record_activity_event,
@@ -227,6 +231,118 @@ class AntigravitySdkTests(unittest.TestCase):
             (work / ".game-l10n/native/unique-inventory-summary.json").unlink()
             miss_again = run_status()
             self.assertNotIn("unique_summary", miss_again["inventory_gate"])
+
+    def test_live_context_relay_supersedes_stale_receipt_in_snapshot_and_render(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = self._make_workspace(Path(tmp))
+            self._write_inventory(work, primary_fp="fp-1")
+            ctx_dir = work / ".game-l10n" / "data-plane" / "context_analyzer"
+            ctx_dir.mkdir(parents=True, exist_ok=True)
+            (ctx_dir / "receipt.json").write_text(
+                json.dumps(
+                    {
+                        "task_id": "stale-task-6",
+                        "status": "error",
+                        "counts": {"total": 100, "success": 10, "error": 1, "pending": 89},
+                        "issue_codes": ["timeout"],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (ctx_dir / "relay.json").write_text(
+                json.dumps({"task_id": "live-task-7", "attempt": 7}),
+                encoding="utf-8",
+            )
+
+            live_status = {
+                "claims": {"committed": 42, "claimed": 4, "failed": 2, "unclaimed": 52, "invalid": 0},
+                "slots_with_valid_claims": 4,
+                "issue_codes": {"fallback_required": 2},
+            }
+            with patch("game_l10n.data_plane_task._context_claim_status", return_value=live_status):
+                snap = build_dashboard_snapshot(work)
+                self.assertTrue(snap["context_analyzer"].get("live"))
+                self.assertEqual(snap["context_analyzer"]["counts"]["success"], 42)
+                self.assertEqual(snap["context_analyzer"]["counts"]["total"], 100)
+                self.assertEqual(snap["context_analyzer"]["counts"]["claimed"], 4)
+                self.assertEqual(snap["context_analyzer"]["counts"]["unclaimed"], 52)
+                self.assertEqual(snap["context_analyzer"]["counts"]["error"], 2)
+
+                html_out = work / "live.html"
+                md_out = work / "live.md"
+                rendered = render_progress_dashboard(work, html_out=html_out, md_out=md_out)
+                self.assertTrue(rendered["snapshot"]["context_analyzer"].get("live"))
+
+            html_text = html_out.read_text(encoding="utf-8")
+            md_text = md_out.read_text(encoding="utf-8")
+            self.assertIn("42 / 100", html_text)
+            self.assertIn("\uc2e4\ud589 \uc911", html_text)
+            self.assertIn("42 / 100", md_text)
+            self.assertIn("live slots: `4`", md_text)
+            for secret in ("SYNTH_HELLO_ALPHA", "SYNTH_WORLD_BETA", "SYNTH_RETIRED_ONLY"):
+                self.assertNotIn(secret, html_text)
+                self.assertNotIn(secret, md_text)
+
+    def test_watch_progress_dashboard_cli_updates_outputs_and_dedups_activity_logs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = self._make_workspace(Path(tmp))
+            self._write_inventory(work, primary_fp="fp-1")
+            ctx_dir = work / ".game-l10n" / "data-plane" / "context_analyzer"
+            ctx_dir.mkdir(parents=True, exist_ok=True)
+            (ctx_dir / "relay.json").write_text(
+                json.dumps({"task_id": "live-task-7", "attempt": 7}),
+                encoding="utf-8",
+            )
+            live_status = {
+                "claims": {"committed": 15, "claimed": 2, "failed": 1, "unclaimed": 82, "invalid": 0},
+                "slots_with_valid_claims": 2,
+                "issue_codes": {"fallback_required": 1},
+            }
+
+            html_out = work / "ext" / "progress.html"
+            md_out = work / "ext" / "progress.md"
+            buf = io.StringIO()
+            with (
+                patch("sys.stdout", buf),
+                patch("game_l10n.data_plane_task._context_claim_status", return_value=live_status),
+            ):
+                rc = cli_main(
+                    [
+                        "watch-progress-dashboard",
+                        "--workspace",
+                        str(work),
+                        "--html-out",
+                        str(html_out),
+                        "--md-out",
+                        str(md_out),
+                        "--interval-seconds",
+                        "0",
+                        "--resume-refresh-seconds",
+                        "60",
+                        "--max-ticks",
+                        "2",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            payload = json.loads(buf.getvalue())
+            self.assertEqual(payload["schema"], "parr0t.antigravity-dashboard-watch.v1")
+            self.assertEqual(payload["ticks"], 2)
+            self.assertTrue(html_out.is_file())
+            self.assertTrue(md_out.is_file())
+            self.assertTrue((work / DEFAULT_HTML_RELATIVE).is_file())
+            self.assertTrue((work / DEFAULT_MD_RELATIVE).is_file())
+            self.assertIn("15 / 100", html_out.read_text(encoding="utf-8"))
+            self.assertIn("15 / 100", (work / DEFAULT_HTML_RELATIVE).read_text(encoding="utf-8"))
+
+            log_lines = [
+                json.loads(line)
+                for line in (work / ACTIVITY_LOG_RELATIVE).read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            ctx_events = [row for row in log_lines if row.get("stage") == "context_analyzer"]
+            self.assertEqual(len(ctx_events), 1)
+            self.assertEqual(ctx_events[0]["event"], "attempt_7_live_progress")
+            self.assertEqual(ctx_events[0]["counts"]["committed"], 15)
 
 
 if __name__ == "__main__":

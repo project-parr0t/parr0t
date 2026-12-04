@@ -13,7 +13,8 @@ import json
 import os
 from pathlib import Path
 import re
-from typing import Any
+import time
+from typing import Any, Callable
 
 from .errors import ConfigurationError
 from .framework_session import framework_session_state
@@ -21,6 +22,7 @@ from .progress_ui import format_count_with_unique
 
 UNIQUE_SUMMARY_SCHEMA = "parr0t.inventory-unique-summary.v1"
 DASHBOARD_SCHEMA = "parr0t.antigravity-dashboard.v1"
+DASHBOARD_WATCH_SCHEMA = "parr0t.antigravity-dashboard-watch.v1"
 ACTIVITY_EVENT_SCHEMA = "parr0t.antigravity-activity-event.v1"
 COUNTING_RULE_VERSION = 1
 
@@ -72,7 +74,14 @@ def _atomic_write_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
     tmp.write_text(text, encoding="utf-8")
-    os.replace(tmp, path)
+    for attempt in range(3):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            if attempt >= 2:
+                raise
+            time.sleep(0.05)
 
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
@@ -394,11 +403,60 @@ def _native_resume_aggregates(work_dir: Path) -> dict[str, Any]:
     }
 
 
+def _live_context_analyzer_section(
+    root: Path, receipt_task_id: str | None
+) -> dict[str, Any] | None:
+    relay_path = root / ".game-l10n" / "data-plane" / "context_analyzer" / "relay.json"
+    if not relay_path.is_file():
+        return None
+    try:
+        relay = json.loads(relay_path.read_bytes().decode("utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(relay, dict):
+        return None
+    relay_task_id = relay.get("task_id")
+    if isinstance(receipt_task_id, str) and receipt_task_id and receipt_task_id == relay_task_id:
+        return None
+
+    from .data_plane_task import _context_claim_status
+
+    try:
+        status_obj = _context_claim_status(root, relay_path)
+    except Exception:
+        return None
+    claims = status_obj.get("claims") or {}
+    committed = int(claims.get("committed", 0))
+    claimed = int(claims.get("claimed", 0))
+    failed = int(claims.get("failed", 0))
+    invalid = int(claims.get("invalid", 0))
+    unclaimed = int(claims.get("unclaimed", 0))
+    total = committed + claimed + failed + invalid + unclaimed
+    attempt_raw = relay.get("attempt")
+    return {
+        "status": "running",
+        "live": True,
+        "attempt": int(attempt_raw) if isinstance(attempt_raw, int) and not isinstance(attempt_raw, bool) else 0,
+        "counts": {
+            "total": total,
+            "success": committed,
+            "error": failed + invalid,
+            "pending": unclaimed + claimed,
+            "claimed": claimed,
+            "unclaimed": unclaimed,
+            "failed": failed,
+            "invalid": invalid,
+        },
+        "issue_codes": sorted(str(k) for k in (status_obj.get("issue_codes") or {}).keys()),
+    }
+
+
 def build_dashboard_snapshot(
     work_dir: Path,
     *,
     refresh_unique: bool = False,
     approved_binding: Path | None = None,
+    resume_override: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build a strictly text-free aggregate progress snapshot for Antigravity UI."""
     root = work_dir.resolve()
@@ -454,9 +512,13 @@ def build_dashboard_snapshot(
 
     ctx_receipt_path = root / ".game-l10n" / "data-plane" / "context_analyzer" / "receipt.json"
     ctx_section: dict[str, Any] = {"status": "not_started", "counts": {"total": 0, "success": 0, "error": 0, "pending": 0}, "issue_codes": []}
+    receipt_task_id: str | None = None
     if ctx_receipt_path.is_file():
         try:
             ctx_receipt = json.loads(ctx_receipt_path.read_bytes().decode("utf-8"))
+            raw_tid = ctx_receipt.get("task_id")
+            if isinstance(raw_tid, str) and raw_tid:
+                receipt_task_id = raw_tid
             counts = ctx_receipt.get("counts") or {}
             ctx_section = {
                 "status": str(ctx_receipt.get("status", "unknown")),
@@ -470,6 +532,9 @@ def build_dashboard_snapshot(
             }
         except (OSError, ValueError, TypeError):
             pass
+    live_ctx = _live_context_analyzer_section(root, receipt_task_id)
+    if live_ctx is not None:
+        ctx_section = live_ctx
 
     runtime_path = root / ".game-l10n" / "native" / "runtime.json"
     runtime_section: dict[str, Any] = {"host": "unconfigured", "transport": "unconfigured", "models": {}}
@@ -491,6 +556,9 @@ def build_dashboard_snapshot(
         except (OSError, ValueError, TypeError):
             pass
 
+    resume_section = (
+        resume_override if resume_override is not None else _native_resume_aggregates(root)
+    )
     return {
         "schema": DASHBOARD_SCHEMA,
         "generated_at_utc": _utc_now(),
@@ -502,7 +570,7 @@ def build_dashboard_snapshot(
         "inventory": inventory_section,
         "context_analyzer": ctx_section,
         "native_runtime": runtime_section,
-        "native_resume": _native_resume_aggregates(root),
+        "native_resume": resume_section,
         "activity_log": _read_recent_activity(root),
     }
 
@@ -526,8 +594,16 @@ def _render_html(snapshot: dict[str, Any]) -> str:
         approved_disp = "-"
         cov_pct = 0.0
 
-    ctx = snapshot["context_analyzer"]["counts"]
+    ctx_obj = snapshot["context_analyzer"]
+    ctx = ctx_obj["counts"]
     ctx_pct = round(ctx["success"] * 100.0 / ctx["total"], 1) if ctx["total"] else 0.0
+    if ctx_obj.get("live"):
+        ctx_subtitle = (
+            f"(context_analyzer · 실행 중 · 슬롯 {ctx.get('claimed', 0)} · "
+            f"대기 {ctx.get('unclaimed', ctx['pending']):,} · 오류 {ctx['error']:,})"
+        )
+    else:
+        ctx_subtitle = f"(context_analyzer · 대기 {ctx['pending']:,} · 오류 {ctx['error']:,})"
     res = snapshot["native_resume"]
     by_kind = res.get("by_kind") or {}
     tx = by_kind.get("translation") or {"total": 0, "completed": 0, "incomplete": 0}
@@ -697,7 +773,7 @@ def _render_html(snapshot: dict[str, Any]) -> str:
 
         <div>
           <div class="flex justify-between mb-0.5">
-            <span class="font-medium text-[var(--foreground)]">3. 문맥 분석 <span class="text-[var(--muted-foreground)]">(context_analyzer · 대기 {ctx['pending']:,} · 오류 {ctx['error']:,})</span></span>
+            <span class="font-medium text-[var(--foreground)]">3. 문맥 분석 <span class="text-[var(--muted-foreground)]">{html.escape(ctx_subtitle)}</span></span>
             <span class="font-mono tabular-nums text-[var(--foreground)]">{ctx['success']:,} / {ctx['total']:,} 청크 · {ctx_pct}%</span>
           </div>
           <div class="w-full h-1.5 rounded-full bg-[var(--card)] border border-[var(--card-border)] overflow-hidden">
@@ -831,7 +907,8 @@ def _render_markdown(snapshot: dict[str, Any]) -> str:
     else:
         approved_disp = "-"
 
-    ctx = snapshot["context_analyzer"]["counts"]
+    ctx_obj = snapshot["context_analyzer"]
+    ctx = ctx_obj["counts"]
     res = snapshot["native_resume"]
     rt = snapshot["native_runtime"]
 
@@ -846,7 +923,12 @@ def _render_markdown(snapshot: dict[str, Any]) -> str:
         "",
         f"- **Active Display Targets**: `{agreed_disp}` (retired: `{inv['retired_count']:,}`, unresolved dynamic skip: `{inv['unresolved_display_dependencies']:,}`)",
         f"- **Approved Source Coverage**: `{approved_disp}`",
-        f"- **Context Analyzer Chunks**: `{ctx['success']:,} / {ctx['total']:,}` (pending: `{ctx['pending']:,}`, error: `{ctx['error']:,}`, status: `{snapshot['context_analyzer']['status']}`)",
+        (
+            f"- **Context Analyzer Chunks**: `{ctx['success']:,} / {ctx['total']:,}` "
+            f"(live slots: `{ctx.get('claimed', 0)}`, unclaimed: `{ctx.get('unclaimed', ctx['pending']):,}`, error: `{ctx['error']:,}`, status: `{ctx_obj['status']}`)"
+            if ctx_obj.get("live")
+            else f"- **Context Analyzer Chunks**: `{ctx['success']:,} / {ctx['total']:,}` (pending: `{ctx['pending']:,}`, error: `{ctx['error']:,}`, status: `{ctx_obj['status']}`)"
+        ),
         f"- **Native Pass Manifests**: `{res['completed_manifests']:,} / {res['total_manifests']:,}` (incomplete: `{res['incomplete_manifests']:,}`)",
         "",
         "## Bound Model Routes",
@@ -876,19 +958,140 @@ def render_progress_dashboard(
     md_out: Path | None = None,
     refresh_unique: bool = False,
     approved_binding: Path | None = None,
+    resume_override: dict[str, Any] | None = None,
+    also_write_default: bool = False,
 ) -> dict[str, Any]:
     """Render self-contained interactive HTML and Markdown progress dashboards."""
     root = work_dir.resolve()
     snapshot = build_dashboard_snapshot(
-        root, refresh_unique=refresh_unique, approved_binding=approved_binding
+        root,
+        refresh_unique=refresh_unique,
+        approved_binding=approved_binding,
+        resume_override=resume_override,
     )
-    target_html = html_out.resolve() if html_out is not None else (root / DEFAULT_HTML_RELATIVE)
-    target_md = md_out.resolve() if md_out is not None else (root / DEFAULT_MD_RELATIVE)
-    _atomic_write_text(target_html, _render_html(snapshot))
-    _atomic_write_text(target_md, _render_markdown(snapshot))
+    default_html = root / DEFAULT_HTML_RELATIVE
+    default_md = root / DEFAULT_MD_RELATIVE
+    target_html = html_out.resolve() if html_out is not None else default_html
+    target_md = md_out.resolve() if md_out is not None else default_md
+    rendered_html = _render_html(snapshot)
+    rendered_md = _render_markdown(snapshot)
+    _atomic_write_text(target_html, rendered_html)
+    _atomic_write_text(target_md, rendered_md)
+    if also_write_default:
+        if target_html != default_html:
+            _atomic_write_text(default_html, rendered_html)
+        if target_md != default_md:
+            _atomic_write_text(default_md, rendered_md)
     return {
         "schema": DASHBOARD_SCHEMA,
         "snapshot": snapshot,
         "html_path": str(target_html),
         "markdown_path": str(target_md),
+    }
+
+
+def _latest_live_context_counts(work_dir: Path) -> dict[str, int] | None:
+    for ev in _read_recent_activity(work_dir, limit=25):
+        if ev.get("stage") == "context_analyzer" and isinstance(ev.get("counts"), dict):
+            return {
+                k: int(v)
+                for k, v in ev["counts"].items()
+                if isinstance(k, str) and isinstance(v, int) and not isinstance(v, bool)
+            }
+    return None
+
+
+def _context_receipt_task_id(root: Path) -> str | None:
+    ctx_receipt_path = root / ".game-l10n" / "data-plane" / "context_analyzer" / "receipt.json"
+    if not ctx_receipt_path.is_file():
+        return None
+    try:
+        ctx_receipt = json.loads(ctx_receipt_path.read_bytes().decode("utf-8"))
+        raw_tid = ctx_receipt.get("task_id")
+        if isinstance(raw_tid, str) and raw_tid:
+            return raw_tid
+    except (OSError, ValueError, TypeError, UnicodeDecodeError):
+        return None
+    return None
+
+
+def watch_progress_dashboard(
+    work_dir: Path,
+    *,
+    html_out: Path | None = None,
+    md_out: Path | None = None,
+    interval_seconds: float = 15.0,
+    resume_refresh_seconds: float = 60.0,
+    max_ticks: int = 0,
+    on_first_tick: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    """Silently refresh workspace/artifact dashboards in-place without chat notifications."""
+    if interval_seconds < 0 or resume_refresh_seconds < 0 or max_ticks < 0:
+        raise ConfigurationError("E_ANTIGRAVITY_WATCH_ARGS_INVALID")
+    root = work_dir.resolve()
+    last_logged_counts = _latest_live_context_counts(root)
+    cached_resume: dict[str, Any] | None = None
+    last_resume_ts = 0.0
+    tick = 0
+    rendered: dict[str, Any] = {}
+
+    while True:
+        tick_start = time.monotonic()
+        tick += 1
+        if cached_resume is None or (tick_start - last_resume_ts) >= resume_refresh_seconds:
+            cached_resume = _native_resume_aggregates(root)
+            last_resume_ts = tick_start
+
+        live_ctx = _live_context_analyzer_section(root, _context_receipt_task_id(root))
+        if live_ctx is not None:
+            ctx_counts = live_ctx["counts"]
+            live_counts = {
+                "committed": int(ctx_counts.get("success", 0)),
+                "claimed": int(ctx_counts.get("claimed", 0)),
+                "failed": int(ctx_counts.get("failed", 0)),
+                "unclaimed": int(ctx_counts.get("unclaimed", 0)),
+                "total": int(ctx_counts.get("total", 0)),
+            }
+            if live_counts != last_logged_counts:
+                attempt_num = live_ctx.get("attempt", 0)
+                event_name = f"attempt_{attempt_num}_live_progress" if attempt_num else "live_progress"
+                record_activity_event(
+                    root,
+                    stage="context_analyzer",
+                    event=event_name,
+                    status="info",
+                    counts=live_counts,
+                )
+                last_logged_counts = live_counts
+
+        rendered = render_progress_dashboard(
+            root,
+            html_out=html_out,
+            md_out=md_out,
+            resume_override=cached_resume,
+            also_write_default=True,
+        )
+        if tick == 1 and on_first_tick is not None:
+            on_first_tick(
+                {
+                    "schema": DASHBOARD_WATCH_SCHEMA,
+                    "status": "watching",
+                    "ticks": tick,
+                    "html_path": rendered["html_path"],
+                    "markdown_path": rendered["markdown_path"],
+                }
+            )
+        if max_ticks > 0 and tick >= max_ticks:
+            break
+        elapsed = time.monotonic() - tick_start
+        sleep_for = max(0.0, interval_seconds - elapsed)
+        if sleep_for > 0:
+            time.sleep(sleep_for)
+
+    return {
+        "schema": DASHBOARD_WATCH_SCHEMA,
+        "status": "complete",
+        "ticks": tick,
+        "html_path": rendered.get("html_path", ""),
+        "markdown_path": rendered.get("markdown_path", ""),
     }

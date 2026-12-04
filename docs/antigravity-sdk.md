@@ -23,7 +23,11 @@ sessions so OMP and Codex execution paths remain untouched while supporting:
    - `render-progress-dashboard` renders a self-contained HTML dashboard and
      Markdown activity report displaying occurrence counts alongside
      deduplicated unique counts in parentheses (`N (unique M)` /
-     `N / T (unique M / U)`).
+     `N / T (unique M / U)`), surfacing live active `context_analyzer` claim
+     counts whenever an active relay supersedes `receipt.json`.
+   - `watch-progress-dashboard` runs a silent in-place background loop (default
+     15s interval) that logs changed aggregate milestones and overwrites target
+     dashboard artifacts atomically without posting chat UI messages per tick.
 
 All outputs adhere strictly to the text-free privacy boundary: zero source
 text, translations, target IDs, per-string digests, or game file paths are

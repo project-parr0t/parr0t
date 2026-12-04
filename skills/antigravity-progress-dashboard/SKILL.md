@@ -50,3 +50,19 @@ Parr0t localization progress dashboard for Antigravity:
 - Render via `game-l10n render-progress-dashboard`, save the `.html` artifact with
   `UserFacing: true` and `RequestFeedback: false`, and embed it with
   `<agent-embed src="file:///.../progress_dashboard.html"></agent-embed>`.
+
+## Silent Refresh & Reporting Policy
+
+- Register the `.html` dashboard artifact once via `write_file` (`UserFacing: true`,
+  `RequestFeedback: false`) and emit `<agent-embed>` ONLY on initial presentation,
+  explicit user request, or major milestone/error transitions.
+- **NEVER post chat UI messages or repeat `<agent-embed>` on every periodic
+  refresh tick.** Update ONLY the dashboard artifact files in-place during
+  routine polling.
+- For periodic live updates (e.g., every 15 seconds while background brokers run),
+  launch `game-l10n watch-progress-dashboard --workspace <ws> --html-out <artifact_html> --md-out <artifact_md> --interval-seconds 15`
+  as a silent background daemon (`IsDaemon: true`) so it refreshes the workspace
+  and artifact dashboard files in-place without waking or spamming chat UI.
+- Append categorical activity log entries only when aggregate counts or stage
+  status actually change, and surface live active `context_analyzer` claim
+  counts whenever an active relay supersedes `receipt.json`.
