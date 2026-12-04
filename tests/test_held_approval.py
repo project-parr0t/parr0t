@@ -281,3 +281,59 @@ class HeldApprovalTests(unittest.TestCase):
                 with self.assertRaisesRegex(ConfigurationError, "E_HELD_APPROVAL_CONFIRMATION_SCOPE"):
                     cmd_prepare_held_approval_confirmation(unknown_args)
 
+    def test_bumps_past_existing_v1_receipts_and_supersedes_colliding_enrollment(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            config, segment, row, accepted, source, _ = self.fixture(root)
+            gen5_receipt = _review_approval_path(root, row.segment_id, row.source, 5, row.candidate_digest)
+            gen5_receipt.parent.mkdir(parents=True, exist_ok=True)
+            gen5_receipt.write_text('{"schema":"parr0t.native-review-approval.v1"}', encoding="utf-8")
+
+            # Seed an undispatchable pre-fix gen=5 enrollment in enrollments.json without manifest.json.
+            old_row = replace(row, candidate_generation=5)
+            old_cand = {"text": row.text, "generation": 5, "digest": row.candidate_digest, "provider": row.translator,
+                        "content_provenance_lineage": row.metadata["content_provenance_lineage"]}
+            old_seg = _pending_segment(replace(segment, metadata={**segment.metadata, CANDIDATE_METADATA_KEY: old_cand}), old_row)
+            old_input = root / ".game-l10n/native/held-approval-confirmations/pre-fix/input.json"
+            old_input.parent.mkdir(parents=True, exist_ok=True)
+            old_input.write_text(json.dumps({"schema": "parr0t.native-review-queue.v1", "adjacency": "bound",
+                                             "segments": [asdict(old_seg)]}), encoding="utf-8")
+            ledger_path = root / ".game-l10n/native/held-approval-confirmations/enrollments.json"
+            original_receipt = _review_approval_path(root, row.segment_id, row.source, 4, row.candidate_digest)
+            ledger_path.write_text(json.dumps({
+                original_receipt.stem: {
+                    "binding": "stale-colliding-binding",
+                    "input": old_input.relative_to(root).as_posix(),
+                    "operation": {"input": old_input.relative_to(root).as_posix(),
+                                  "output": ".game-l10n/native/held-approval-confirmations/pre-fix/pass",
+                                  "native_provider": "native-fixture", "model": "fixture/reviewer",
+                                  "pass_kind": "review", "review_tier": "strong"},
+                }
+            }), encoding="utf-8")
+
+            result = self.prepare(root, config, source, accepted, user_requested=True)
+            self.assertEqual(result["queued"], 1)
+            queue = root / result["inputs"][0]
+            pending = read_segments(queue)
+            snapshot = _bound_result(pending[0])
+            self.assertEqual(snapshot.candidate_generation, 6)
+
+            tasks, results = root / result["operations"][0]["output"], root / "results"
+            prepare_native_tasks(root, queue, pending, tasks, pass_kind="review", review_tier="strong",
+                route_binding={"provider": "native-fixture", "model": "fixture/reviewer", "attempt": 1})
+            write_semantic_result_rows(results / "task-0001.jsonl", [
+                {"target_id": segment.id, "status": "success", "text": "OK", "issues": []}],
+                manifest=json.loads((tasks / "manifest.json").read_bytes()))
+            import_native_wave(root, tasks / "manifest.json", results, 1)
+            collect_native_review(root, queue, tasks / "manifest.json", root / "collected", tier="strong", target_language="en")
+            confirmed = read_translation_results(root / "collected/accepted.json")[0]
+            self.assertEqual(confirmed.candidate_generation, 6)
+            self.assertEqual(_review_approval_state(root, confirmed, segment=segment)[0], "valid")
+
+            # Changing binding on a valid, non-colliding gen=6 enrollment must still raise.
+            configure_native_runtime(root, "codex", {"native-fixture": "fixture/reviewer", "native-other": "fixture/other-reviewer"})
+            config["routing"]["reviewers"] = ["native-other"]
+            with self.assertRaisesRegex(ValueError, "CONFIRMATION_ALREADY_BOUND"):
+                self.prepare(root, config, source, accepted, user_requested=True)
+
+

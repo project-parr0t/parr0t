@@ -8,7 +8,7 @@ from .formats import read_segments, read_translation_results
 from .native_followup import CANDIDATE_METADATA_KEY, _atomic_json
 from .native_review import (
     REVIEW_STATE_KEY, _HELD_APPROVAL_CONFIRMATION, _PACKAGED_DRAFT_REVIEW,
-    _SAME_MODEL_FALLBACK, _approval_context, _dialogue_tone_history,
+    _SAME_MODEL_FALLBACK, _approval_context, _bound_result, _dialogue_tone_history,
     _historical_review_approval_input, _historical_review_approval_current_input,
     _issue_review_queue, _pending_segment,
     _review_approval_path, _review_approval_state, partition_native_review_routes,
@@ -100,7 +100,11 @@ def prepare_held_approval_confirmation(
             continue
         receipt = _review_approval_path(work_dir, row.segment_id, row.source,
                                         row.candidate_generation, row.candidate_digest)
-        candidate = {"text": row.text, "generation": row.candidate_generation + 1,
+        next_generation = row.candidate_generation + 1
+        while _review_approval_path(work_dir, row.segment_id, row.source,
+                                    next_generation, row.candidate_digest).exists():
+            next_generation += 1
+        candidate = {"text": row.text, "generation": next_generation,
                      "digest": row.candidate_digest, "provider": row.translator,
                      **{key: row.metadata[key] for key in ("content_provenance", "content_provenance_lineage")
                         if key in row.metadata}}
@@ -138,12 +142,29 @@ def prepare_held_approval_confirmation(
     with exclusive_file_lock(root / ".issuance.lock", issue_code="E_HELD_APPROVAL_CONFIRMATION_BUSY", blocking=True):
         ledger = json.loads(ledger_path.read_bytes()) if ledger_path.exists() else {}
         fresh = []
+        prior_inputs = {}
         for key, segment, route in selected:
             binding = stable_hash([asdict(segment), route, models[route]])
             existing = ledger.get(key)
             if existing is not None:
                 if existing["binding"] != binding:
-                    raise ValueError("E_HELD_APPROVAL_CONFIRMATION_ALREADY_BOUND")
+                    old_manifest = work_dir / existing["operation"]["output"] / "manifest.json"
+                    if old_manifest.exists():
+                        raise ValueError("E_HELD_APPROVAL_CONFIRMATION_ALREADY_BOUND")
+                    input_key = existing["input"]
+                    if input_key not in prior_inputs:
+                        old_input = work_dir / input_key
+                        prior_inputs[input_key] = (
+                            {item.id: item for item in read_segments(old_input)}
+                            if old_input.is_file() else {}
+                        )
+                    old_seg = prior_inputs[input_key].get(segment.id)
+                    if (old_seg is None or _review_approval_state(
+                            work_dir, _bound_result(old_seg), segment=old_seg, match_result=False
+                    )[0] != "legacy_context_held"):
+                        raise ValueError("E_HELD_APPROVAL_CONFIRMATION_ALREADY_BOUND")
+                    fresh.append((key, segment, route, binding))
+                    continue
                 enrolled += 1
                 if existing["input"] not in queues:
                     queues.append(existing["input"])
