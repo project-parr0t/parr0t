@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import tempfile
 import threading
@@ -435,6 +436,115 @@ class AntigravitySdkTests(unittest.TestCase):
             self.assertIn("http://127.0.0.1:12345/api/state?token=abc", html_text)
             self.assertIn("http://127.0.0.1:12345/api/logs?token=abc", html_text)
             self.assertIn("LIVE", html_text)
+
+    def test_active_workers_neon_registry_surfaces_ids_and_caps_text_free(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = self._make_workspace(Path(tmp))
+            self._write_inventory(work, primary_fp="fp-1")
+            native_dir = work / ".game-l10n" / "native"
+            hosts_dir = native_dir / "hosts"
+            hosts_dir.mkdir(parents=True, exist_ok=True)
+            (native_dir / "runtime.json").write_text(
+                json.dumps({"host": "neon", "transport": "native-host-api", "models": {"native-luna": "opencodex/gpt-6-luna:high"}}),
+                encoding="utf-8",
+            )
+            (hosts_dir / "neon.json").write_text(
+                json.dumps({"host": "neon", "max_workers": 25}),
+                encoding="utf-8",
+            )
+            (native_dir / "neon-active-workers.json").write_text(
+                json.dumps(
+                    {
+                        "schema": "parr0t.neon-active-workers.v1",
+                        "pid": os.getpid(),
+                        "host_max_workers": 25,
+                        "workers": [
+                            {
+                                "worker_id": "neon-ctx-alpha001",
+                                "task_key": "worker-1",
+                                "slot": 1,
+                                "role": "context_analyzer",
+                                "model": "opencodex/gpt-6-luna:high",
+                                "status": "running",
+                                "completed_units": 12,
+                                "failed_units": 1,
+                            },
+                            {
+                                "worker_id": "neon-ctx-beta0002",
+                                "task_key": "worker-2",
+                                "slot": 2,
+                                "role": "context_analyzer",
+                                "model": "opencodex/gpt-6-luna:high",
+                                "status": "running",
+                                "completed_units": 9,
+                                "failed_units": 0,
+                            },
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            snap = build_dashboard_snapshot(work)
+            aw = snap["active_workers"]
+            self.assertEqual(aw["source"], "neon_registry")
+            self.assertEqual(aw["count"], 2)
+            self.assertEqual(aw["host_max_workers"], 25)
+            self.assertEqual([w["worker_id"] for w in aw["workers"]], ["neon-ctx-alpha001", "neon-ctx-beta0002"])
+
+            html_out = work / "workers.html"
+            md_out = work / "workers.md"
+            render_progress_dashboard(work, html_out=html_out, md_out=md_out)
+            html_text = html_out.read_text(encoding="utf-8")
+            md_text = md_out.read_text(encoding="utf-8")
+            self.assertIn("neon-ctx-alpha001", html_text)
+            self.assertIn("neon-ctx-beta0002", html_text)
+            self.assertIn('id="active-workers-grid"', html_text)
+            self.assertIn("neon-ctx-alpha001", md_text)
+            self.assertIn("**Running**: `2`", md_text)
+
+    def test_active_workers_live_claims_fallback_without_registry(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = self._make_workspace(Path(tmp))
+            self._write_inventory(work, primary_fp="fp-1")
+            ctx_dir = work / ".game-l10n" / "data-plane" / "context_analyzer"
+            ctx_dir.mkdir(parents=True, exist_ok=True)
+            task_id = "abcdef1234567890"
+            (ctx_dir / "relay.json").write_text(
+                json.dumps({
+                    "task_id": task_id,
+                    "attempt": 7,
+                    "max_workers": 6,
+                    "launch_contract": {"model": "opencodex/gpt-6-luna:high"},
+                }),
+                encoding="utf-8",
+            )
+            claim_root = work / ".game-l10n" / "context-progress" / "claims" / task_id
+            for name, doc in (
+                ("chunk-a", {"slot": 1, "status": "claimed", "rows": [{"source": "SECRET_TEXT_SHOULD_NEVER_APPEAR"}]}),
+                ("chunk-b", {"slot": 3, "status": "claimed", "rows": [{"source": "SECRET_TEXT_2"}]}),
+                ("chunk-c", {"slot": 1, "status": "committed", "rows": [{"source": "SECRET_TEXT_3"}]}),
+                ("chunk-d", {"slot": 3, "status": "failed"}),
+            ):
+                p = claim_root / name / "claim.json"
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(json.dumps(doc), encoding="utf-8")
+
+            live_status = {
+                "claims": {"committed": 1, "claimed": 2, "failed": 1, "unclaimed": 0, "invalid": 0},
+                "slots_with_valid_claims": 2,
+                "issue_codes": {"fallback_required": 1},
+            }
+            with patch("game_l10n.data_plane_task._context_claim_status", return_value=live_status):
+                snap = build_dashboard_snapshot(work)
+            aw = snap["active_workers"]
+            self.assertEqual(aw["source"], "live_claims")
+            self.assertEqual(aw["count"], 2)
+            self.assertEqual(aw["configured_max_workers"], 6)
+            self.assertEqual([w["worker_id"] for w in aw["workers"]], ["neon-ctx-slot-1-abcdef12", "neon-ctx-slot-3-abcdef12"])
+            self.assertEqual(aw["workers"][0]["completed_units"], 1)
+            self.assertEqual(aw["workers"][1]["failed_units"], 1)
+            dumped = json.dumps(aw)
+            self.assertNotIn("SECRET_TEXT", dumped)
 
 
 if __name__ == "__main__":

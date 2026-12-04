@@ -8,6 +8,7 @@ All semantic payloads stay strictly inside the private workspace data plane.
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timezone
 import hashlib
 import http.client
 import json
@@ -16,6 +17,7 @@ from pathlib import Path
 import re
 import secrets
 import socket
+import threading
 import time
 from typing import Any
 import urllib.error
@@ -31,6 +33,8 @@ from .store import stable_hash
 
 DEFAULT_OPENCODEX_ENDPOINT = "http://127.0.0.1:10100/v1"
 DEFAULT_NEON_MAX_WORKERS = 20
+NEON_ACTIVE_WORKERS_SCHEMA = "parr0t.neon-active-workers.v1"
+NEON_ACTIVE_WORKERS_RELATIVE = ".game-l10n/native/neon-active-workers.json"
 
 _SESSION_ID_RE = re.compile(r"[A-Za-z0-9._:-]{1,128}")
 _OMP_ENV_MARKERS = (
@@ -466,6 +470,72 @@ class OpenCodexNativeHost:
             else DEFAULT_NEON_MAX_WORKERS
         )
         self._state_dir = self.work_dir / ".game-l10n" / "native" / "neon-host"
+        self._active_lock = threading.Lock()
+        self._active_workers: dict[str, dict[str, Any]] = {}
+        self._active_workers_path = self.work_dir / NEON_ACTIVE_WORKERS_RELATIVE
+
+    def _flush_active_workers_locked(self) -> None:
+        workers = sorted(
+            self._active_workers.values(),
+            key=lambda row: (
+                row.get("slot") if isinstance(row.get("slot"), int) else 999999,
+                str(row.get("task_key", "")),
+                str(row.get("worker_id", "")),
+            ),
+        )
+        payload = {
+            "schema": NEON_ACTIVE_WORKERS_SCHEMA,
+            "pid": os.getpid(),
+            "updated_at_utc": datetime.now(timezone.utc).isoformat(),
+            "host_max_workers": self.max_workers,
+            "workers": workers,
+        }
+        try:
+            _write(self._active_workers_path, payload)
+        except OSError:
+            pass
+
+    def _register_active_worker(
+        self,
+        worker_id: str,
+        *,
+        task_key: str,
+        role: str,
+        model: str,
+        slot: int | None = None,
+    ) -> None:
+        entry: dict[str, Any] = {
+            "worker_id": worker_id,
+            "task_key": task_key,
+            "role": role,
+            "model": model,
+            "status": "running",
+            "completed_units": 0,
+            "failed_units": 0,
+            "started_at_utc": datetime.now(timezone.utc).isoformat(),
+        }
+        if slot is not None:
+            entry["slot"] = slot
+        with self._active_lock:
+            self._active_workers[worker_id] = entry
+            self._flush_active_workers_locked()
+
+    def _update_active_worker(
+        self, worker_id: str, *, completed_units: int, failed_units: int
+    ) -> None:
+        with self._active_lock:
+            entry = self._active_workers.get(worker_id)
+            if entry is None:
+                return
+            entry["completed_units"] = max(0, int(completed_units))
+            entry["failed_units"] = max(0, int(failed_units))
+            self._flush_active_workers_locked()
+
+    def _unregister_active_worker(self, worker_id: str) -> None:
+        with self._active_lock:
+            if worker_id in self._active_workers:
+                self._active_workers.pop(worker_id, None)
+                self._flush_active_workers_locked()
 
     def _headers(self) -> dict[str, str]:
         headers = {"Content-Type": "application/json"}
@@ -933,18 +1003,28 @@ class OpenCodexNativeHost:
         # Core owns binary splitting for review manifests; translation/rewrite
         # isolates refusals/truncation inside the task without losing peers.
         allow_split = pass_kind in {"translation", "rewrite"}
-        by_id, tokens, elapsed_ms = self._process_semantic_batch(
-            source_rows,
-            manifest=manifest,
-            pass_kind=pass_kind,
-            findings_required=findings_required,
-            provider=provider,
-            exact_model=exact_model,
-            wire_model=wire_model,
-            effort=effort,
-            api_kind=api_kind,
-            allow_split=allow_split,
+        self._register_active_worker(
+            worker_id,
+            task_key=str(task["task_key"]),
+            role=pass_kind,
+            model=model,
         )
+        try:
+            by_id, tokens, elapsed_ms = self._process_semantic_batch(
+                source_rows,
+                manifest=manifest,
+                pass_kind=pass_kind,
+                findings_required=findings_required,
+                provider=provider,
+                exact_model=exact_model,
+                wire_model=wire_model,
+                effort=effort,
+                api_kind=api_kind,
+                allow_split=allow_split,
+            )
+            self._update_active_worker(worker_id, completed_units=len(source_rows), failed_units=0)
+        finally:
+            self._unregister_active_worker(worker_id)
         ordered = [by_id[row["target_id"]] for row in source_rows]
         result_path.parent.mkdir(parents=True, exist_ok=True)
         temp = result_path.with_name(result_path.name + ".tmp")
@@ -994,114 +1074,134 @@ class OpenCodexNativeHost:
         protocol = task_meta.get("context_protocol") or {}
         total_tokens = 0
         total_ms = 0.0
+        completed_units = 0
+        failed_units = 0
         committed_any = False
         had_failure = False
-        while True:
-            claimed = claim_context_chunk(self.work_dir, task_path, slot=slot)
-            if claimed.get("status") == "exhausted":
-                break
-            if claimed.get("status") != "claimed":
-                had_failure = True
-                break
-            claim_path = (self.work_dir / claimed["claim_path"]).resolve()
-            claim = json.loads(claim_path.read_text(encoding="utf-8"))
-            binding = claim.get("binding") or {}
-            mode = str(binding.get("context_mode") or task_meta.get("context_mode") or "narrative")
-            schema = protocol.get("context_part_schema") or _SCHEMAS[mode]
-            system = str(
-                protocol.get("analysis_instructions")
-                or f"{_BASE_SYSTEM_PROMPT}\n\n{_MODE_SYSTEM_PROMPTS[mode]}"
-            )
-            rows = claim.get("rows") or []
-            user_payload = {
-                "context_mode": mode,
-                **({"localization_inputs": claim["localization_inputs"]} if claim.get("localization_inputs") else {}),
-                "lines": [
-                    {
-                        "order": idx,
-                        "id": row.get("id", ""),
-                        "scene": row.get("scene", ""),
-                        "speaker": row.get("speaker", ""),
-                        "source": row.get("source", ""),
-                        "metadata": row.get("metadata") or {},
-                        "context_domains": row.get("context_domains") or [],
-                    }
-                    for idx, row in enumerate(rows)
-                ],
-            }
-            provider = str(binding.get("semantic_route") or claim.get("provider") or task_meta.get("context_route") or "native-luna")
-            bound_model = str(binding.get("runtime_model") or model)
-            provenance = direct_model_provenance(
-                policy=claim["content_source_policy"],
-                model=bound_model,
-                route=provider,
-            )
-            obj: dict[str, Any] | None = None
-            refused = False
-            call_error_code = ""
-            try:
-                obj, refused, tokens, elapsed_ms = self._call_model_json(
-                    wire_model=wire_model,
-                    effort=effort,
-                    api_kind=api_kind,
-                    system=system,
-                    user=json.dumps(user_payload, ensure_ascii=False, separators=(",", ":")),
-                    schema=schema,
-                    schema_name=f"game_{mode}_context",
+        self._register_active_worker(
+            worker_id,
+            task_key=str(task["task_key"]),
+            role="context_analyzer",
+            model=model,
+            slot=slot,
+        )
+        try:
+            while True:
+                claimed = claim_context_chunk(self.work_dir, task_path, slot=slot)
+                if claimed.get("status") == "exhausted":
+                    break
+                if claimed.get("status") != "claimed":
+                    had_failure = True
+                    break
+                claim_path = (self.work_dir / claimed["claim_path"]).resolve()
+                claim = json.loads(claim_path.read_text(encoding="utf-8"))
+                binding = claim.get("binding") or {}
+                mode = str(binding.get("context_mode") or task_meta.get("context_mode") or "narrative")
+                schema = protocol.get("context_part_schema") or _SCHEMAS[mode]
+                system = str(
+                    protocol.get("analysis_instructions")
+                    or f"{_BASE_SYSTEM_PROMPT}\n\n{_MODE_SYSTEM_PROMPTS[mode]}"
                 )
-                total_tokens += tokens
-                total_ms += elapsed_ms
-            except ValueError as exc:
-                code = str(exc)
-                if "RATE" in code:
-                    call_error_code = "rate_limited"
-                elif "TIMEOUT" in code:
-                    call_error_code = "timeout"
-                elif "TRUNCATED" in code:
-                    call_error_code = "output_truncated"
-                else:
-                    call_error_code = "provider_error"
+                rows = claim.get("rows") or []
+                user_payload = {
+                    "context_mode": mode,
+                    **({"localization_inputs": claim["localization_inputs"]} if claim.get("localization_inputs") else {}),
+                    "lines": [
+                        {
+                            "order": idx,
+                            "id": row.get("id", ""),
+                            "scene": row.get("scene", ""),
+                            "speaker": row.get("speaker", ""),
+                            "source": row.get("source", ""),
+                            "metadata": row.get("metadata") or {},
+                            "context_domains": row.get("context_domains") or [],
+                        }
+                        for idx, row in enumerate(rows)
+                    ],
+                }
+                provider = str(binding.get("semantic_route") or claim.get("provider") or task_meta.get("context_route") or "native-luna")
+                bound_model = str(binding.get("runtime_model") or model)
+                provenance = direct_model_provenance(
+                    policy=claim["content_source_policy"],
+                    model=bound_model,
+                    route=provider,
+                )
+                obj: dict[str, Any] | None = None
+                refused = False
+                call_error_code = ""
+                try:
+                    obj, refused, tokens, elapsed_ms = self._call_model_json(
+                        wire_model=wire_model,
+                        effort=effort,
+                        api_kind=api_kind,
+                        system=system,
+                        user=json.dumps(user_payload, ensure_ascii=False, separators=(",", ":")),
+                        schema=schema,
+                        schema_name=f"game_{mode}_context",
+                    )
+                    total_tokens += tokens
+                    total_ms += elapsed_ms
+                except ValueError as exc:
+                    code = str(exc)
+                    if "RATE" in code:
+                        call_error_code = "rate_limited"
+                    elif "TIMEOUT" in code:
+                        call_error_code = "timeout"
+                    elif "TRUNCATED" in code:
+                        call_error_code = "output_truncated"
+                    else:
+                        call_error_code = "provider_error"
 
-            out_path = claim_path.with_name(f"neon-slot-{slot}-{claim['binding_id'][:12]}.result.json")
-            result_schema = protocol.get("result_schema", "parr0t.context-chunk-result.v1")
-            if not call_error_code and not refused and isinstance(obj, dict) and obj.get("status") == "success":
-                result_doc = {
+                out_path = claim_path.with_name(f"neon-slot-{slot}-{claim['binding_id'][:12]}.result.json")
+                result_schema = protocol.get("result_schema", "parr0t.context-chunk-result.v1")
+                if not call_error_code and not refused and isinstance(obj, dict) and obj.get("status") == "success":
+                    result_doc = {
+                        "schema": result_schema,
+                        "claim_id": claim["claim_id"],
+                        "status": "success",
+                        "context_part": obj,
+                        "issue_code": "",
+                        "content_provenance": provenance,
+                    }
+                    out_path.write_text(json.dumps(result_doc, ensure_ascii=False), encoding="utf-8")
+                    try:
+                        committed = commit_context_fragment(self.work_dir, task_path, claim_path, out_path)
+                        if committed.get("status") == "committed":
+                            committed_any = True
+                            completed_units += 1
+                            self._update_active_worker(
+                                worker_id, completed_units=completed_units, failed_units=failed_units
+                            )
+                            continue
+                    except Exception:
+                        call_error_code = "malformed_response"
+                elif refused or (isinstance(obj, dict) and obj.get("status") == "refused"):
+                    call_error_code = "fallback_required"
+                elif not call_error_code:
+                    call_error_code = "malformed_response"
+
+                fail_status = "fallback_required" if call_error_code == "fallback_required" else "error"
+                fail_doc = {
                     "schema": result_schema,
                     "claim_id": claim["claim_id"],
-                    "status": "success",
-                    "context_part": obj,
-                    "issue_code": "",
+                    "status": fail_status,
+                    "context_part": {},
+                    "issue_code": call_error_code,
                     "content_provenance": provenance,
                 }
-                out_path.write_text(json.dumps(result_doc, ensure_ascii=False), encoding="utf-8")
+                out_path.write_text(json.dumps(fail_doc, ensure_ascii=False), encoding="utf-8")
                 try:
-                    committed = commit_context_fragment(self.work_dir, task_path, claim_path, out_path)
-                    if committed.get("status") == "committed":
-                        committed_any = True
-                        continue
+                    commit_context_fragment(self.work_dir, task_path, claim_path, out_path)
+                    failed_units += 1
+                    self._update_active_worker(
+                        worker_id, completed_units=completed_units, failed_units=failed_units
+                    )
                 except Exception:
-                    call_error_code = "malformed_response"
-            elif refused or (isinstance(obj, dict) and obj.get("status") == "refused"):
-                call_error_code = "fallback_required"
-            elif not call_error_code:
-                call_error_code = "malformed_response"
-
-            fail_status = "fallback_required" if call_error_code == "fallback_required" else "error"
-            fail_doc = {
-                "schema": result_schema,
-                "claim_id": claim["claim_id"],
-                "status": fail_status,
-                "context_part": {},
-                "issue_code": call_error_code,
-                "content_provenance": provenance,
-            }
-            out_path.write_text(json.dumps(fail_doc, ensure_ascii=False), encoding="utf-8")
-            try:
-                commit_context_fragment(self.work_dir, task_path, claim_path, out_path)
-            except Exception:
+                    had_failure = True
+                    break
                 had_failure = True
-                break
-            had_failure = True
+        finally:
+            self._unregister_active_worker(worker_id)
         return (
             {
                 "task_key": task["task_key"],

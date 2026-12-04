@@ -35,10 +35,13 @@ Parr0t localization progress dashboard for Antigravity:
      `N / T (unique M / U)`, using the localized label in top-level Python UI
      generators).
    - Recent activity log strip (latest 3 categorical lines) with a
-     `button#jump-logs` shortcut to the full log tab.
+     `button#jump-logs` shortcut to the full log tab, and a compact running
+     agents strip (`active_workers`) showing active worker count vs configured
+     and host caps plus individual running agent IDs.
 3. **Details & Models Tab (`id="panel-details"`)**:
-   - Per-kind progress bars (`translation`, `review`, `rewrite`) and a 6-role
-     model routing card grid (`grid grid-cols-2 gap-1.5`).
+   - Per-kind progress bars (`translation`, `review`, `rewrite`), a 6-role
+     model routing card grid (`grid grid-cols-2 gap-1.5`), and detailed active
+     agent status rows.
 4. **Activity Log Tab (`id="panel-logs"`)**:
    - Scrollable (`max-h-64 overflow-y-auto`) categorical log entries showing
      timestamp, severity badge, stage, event, and optional integer counts.

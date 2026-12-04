@@ -25,7 +25,8 @@ sessions so OMP and Codex execution paths remain untouched while supporting:
      artifact rewrites) and Markdown summary displaying occurrence counts
      alongside deduplicated unique counts in parentheses (`N (unique M)` /
      `N / T (unique M / U)`), surfacing live active `context_analyzer` claim
-     counts whenever an active relay supersedes `receipt.json`.
+     counts and running agent IDs/capacities from `neon-active-workers.json` or
+     live slot claims.
    - `watch-progress-dashboard` runs a silent background loop (default 15s
      interval, optional loopback `/api/state` & `/api/logs` HTTP server) that
      updates ONLY dedicated state JSON and JSONL activity log files without

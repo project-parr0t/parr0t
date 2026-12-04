@@ -35,10 +35,12 @@ COUNTING_RULE_VERSION = 1
 UNIQUE_SUMMARY_RELATIVE = ".game-l10n/native/unique-inventory-summary.json"
 ACTIVITY_LOG_RELATIVE = ".game-l10n/native/antigravity-activity.jsonl"
 DASHBOARD_STATE_RELATIVE = ".game-l10n/native/antigravity-dashboard-state.json"
+NEON_ACTIVE_WORKERS_RELATIVE = ".game-l10n/native/neon-active-workers.json"
 DEFAULT_HTML_RELATIVE = ".game-l10n/native/antigravity-progress-dashboard.html"
 DEFAULT_MD_RELATIVE = ".game-l10n/native/antigravity-progress-dashboard.md"
 
 _CATEGORICAL_RE = re.compile(r"^[a-z0-9_.:-]{1,64}$")
+_OPAQUE_WORKER_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,96}$")
 _SAFE_MODEL_RE = re.compile(r"^[A-Za-z0-9_.:/@-]{1,160}$")
 
 
@@ -566,6 +568,9 @@ def build_dashboard_snapshot(
     resume_section = (
         resume_override if resume_override is not None else _native_resume_aggregates(root)
     )
+    active_workers_section = _active_workers_section(
+        root, live_ctx, runtime_section["host"], runtime_section["models"]
+    )
     return {
         "schema": DASHBOARD_SCHEMA,
         "generated_at_utc": _utc_now(),
@@ -577,8 +582,208 @@ def build_dashboard_snapshot(
         "inventory": inventory_section,
         "context_analyzer": ctx_section,
         "native_runtime": runtime_section,
+        "active_workers": active_workers_section,
         "native_resume": resume_section,
         "activity_log": _read_recent_activity(root),
+    }
+
+
+def _is_pid_alive(pid: int) -> bool:
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(0x1000, False, int(pid))
+        if not handle:
+            return ctypes.GetLastError() == 5
+        try:
+            exit_code = ctypes.c_ulong(0)
+            if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return exit_code.value == 259
+            return False
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _read_worker_caps(
+    root: Path, host_name: str, relay_obj: dict[str, Any] | None
+) -> tuple[int, int]:
+    host_max = 0
+    if host_name and _CATEGORICAL_RE.fullmatch(host_name):
+        host_path = root / ".game-l10n" / "native" / "hosts" / f"{host_name}.json"
+        if host_path.is_file():
+            try:
+                h_obj = json.loads(host_path.read_bytes().decode("utf-8"))
+                raw_hw = h_obj.get("max_workers")
+                if isinstance(raw_hw, int) and not isinstance(raw_hw, bool) and raw_hw > 0:
+                    host_max = raw_hw
+            except (OSError, ValueError, TypeError, UnicodeDecodeError):
+                pass
+    configured_max = 0
+    if isinstance(relay_obj, dict):
+        raw_rw = relay_obj.get("max_workers")
+        if isinstance(raw_rw, int) and not isinstance(raw_rw, bool) and raw_rw > 0:
+            configured_max = raw_rw
+    if configured_max <= 0:
+        cfg_path = root / "game-l10n.json"
+        if cfg_path.is_file():
+            try:
+                cfg = json.loads(cfg_path.read_bytes().decode("utf-8"))
+                routing = cfg.get("routing") if isinstance(cfg, dict) else {}
+                if isinstance(routing, dict):
+                    raw_cw = routing.get("context_max_workers") or routing.get("max_workers")
+                    if isinstance(raw_cw, int) and not isinstance(raw_cw, bool) and raw_cw > 0:
+                        configured_max = raw_cw
+            except (OSError, ValueError, TypeError, UnicodeDecodeError):
+                pass
+    return configured_max, host_max
+
+
+def _active_workers_section(
+    root: Path,
+    live_ctx: dict[str, Any] | None,
+    host_name: str,
+    models: dict[str, str],
+) -> dict[str, Any]:
+    relay_obj: dict[str, Any] | None = None
+    relay_path = root / ".game-l10n" / "data-plane" / "context_analyzer" / "relay.json"
+    if relay_path.is_file():
+        try:
+            loaded = json.loads(relay_path.read_bytes().decode("utf-8"))
+            if isinstance(loaded, dict):
+                relay_obj = loaded
+        except (OSError, ValueError, UnicodeDecodeError):
+            relay_obj = None
+
+    configured_max, host_max = _read_worker_caps(root, host_name, relay_obj)
+
+    reg_path = root / NEON_ACTIVE_WORKERS_RELATIVE
+    if reg_path.is_file():
+        try:
+            reg = json.loads(reg_path.read_bytes().decode("utf-8"))
+            if (
+                isinstance(reg, dict)
+                and reg.get("schema") == "parr0t.neon-active-workers.v1"
+                and isinstance(reg.get("pid"), int)
+                and not isinstance(reg.get("pid"), bool)
+                and _is_pid_alive(int(reg["pid"]))
+                and isinstance(reg.get("workers"), list)
+                and reg["workers"]
+            ):
+                if host_max <= 0:
+                    raw_hm = reg.get("host_max_workers")
+                    if isinstance(raw_hm, int) and not isinstance(raw_hm, bool) and raw_hm > 0:
+                        host_max = raw_hm
+                cleaned_workers: list[dict[str, Any]] = []
+                for row in reg["workers"]:
+                    if not isinstance(row, dict):
+                        continue
+                    wid = row.get("worker_id")
+                    role = row.get("role")
+                    mdl = row.get("model")
+                    tkey = row.get("task_key", "worker")
+                    status = row.get("status", "running")
+                    if (
+                        not isinstance(wid, str) or not _OPAQUE_WORKER_ID_RE.fullmatch(wid)
+                        or not isinstance(role, str) or not _CATEGORICAL_RE.fullmatch(role)
+                        or not isinstance(mdl, str) or not _SAFE_MODEL_RE.fullmatch(mdl)
+                        or not isinstance(tkey, str) or not _CATEGORICAL_RE.fullmatch(tkey)
+                        or not isinstance(status, str) or not _CATEGORICAL_RE.fullmatch(status)
+                    ):
+                        continue
+                    c_units = row.get("completed_units", 0)
+                    f_units = row.get("failed_units", 0)
+                    item: dict[str, Any] = {
+                        "worker_id": wid,
+                        "task_key": tkey,
+                        "role": role,
+                        "model": mdl,
+                        "status": status,
+                        "completed_units": c_units if isinstance(c_units, int) and not isinstance(c_units, bool) and c_units >= 0 else 0,
+                        "failed_units": f_units if isinstance(f_units, int) and not isinstance(f_units, bool) and f_units >= 0 else 0,
+                    }
+                    slot = row.get("slot")
+                    if isinstance(slot, int) and not isinstance(slot, bool) and slot >= 1:
+                        item["slot"] = slot
+                    cleaned_workers.append(item)
+                if cleaned_workers:
+                    return {
+                        "count": len(cleaned_workers),
+                        "configured_max_workers": configured_max,
+                        "host_max_workers": host_max,
+                        "source": "neon_registry",
+                        "workers": cleaned_workers,
+                    }
+        except (OSError, ValueError, TypeError, UnicodeDecodeError):
+            pass
+
+    if live_ctx is not None and isinstance(relay_obj, dict):
+        task_id = relay_obj.get("task_id")
+        if isinstance(task_id, str) and task_id and _OPAQUE_WORKER_ID_RE.fullmatch(task_id):
+            claims_dir = root / ".game-l10n" / "context-progress" / "claims" / task_id
+            if claims_dir.is_dir():
+                claimed_slots: set[int] = set()
+                committed_by_slot: dict[int, int] = {}
+                failed_by_slot: dict[int, int] = {}
+                for c_path in claims_dir.glob("*/claim.json"):
+                    try:
+                        claim_doc = json.loads(c_path.read_bytes().decode("utf-8"))
+                    except (OSError, ValueError, UnicodeDecodeError):
+                        continue
+                    if not isinstance(claim_doc, dict):
+                        continue
+                    slot_val = claim_doc.get("slot")
+                    st_val = claim_doc.get("status")
+                    if not isinstance(slot_val, int) or isinstance(slot_val, bool) or slot_val < 1:
+                        continue
+                    if st_val == "claimed":
+                        claimed_slots.add(slot_val)
+                    elif st_val == "committed":
+                        committed_by_slot[slot_val] = committed_by_slot.get(slot_val, 0) + 1
+                    elif st_val == "failed":
+                        failed_by_slot[slot_val] = failed_by_slot.get(slot_val, 0) + 1
+                if claimed_slots:
+                    lc_req = (relay_obj.get("launch_contract") or {}) if isinstance(relay_obj.get("launch_contract"), dict) else {}
+                    relay_model = lc_req.get("model")
+                    if not isinstance(relay_model, str) or not _SAFE_MODEL_RE.fullmatch(relay_model):
+                        relay_model = models.get("native-luna") or "unknown"
+                    workers: list[dict[str, Any]] = []
+                    for slot_num in sorted(claimed_slots):
+                        workers.append({
+                            "worker_id": f"neon-ctx-slot-{slot_num}-{task_id[:8]}",
+                            "task_key": f"worker-{slot_num}",
+                            "slot": slot_num,
+                            "role": "context_analyzer",
+                            "model": relay_model,
+                            "status": "running",
+                            "completed_units": committed_by_slot.get(slot_num, 0),
+                            "failed_units": failed_by_slot.get(slot_num, 0),
+                        })
+                    return {
+                        "count": len(workers),
+                        "configured_max_workers": configured_max,
+                        "host_max_workers": host_max,
+                        "source": "live_claims",
+                        "workers": workers,
+                    }
+
+    return {
+        "count": 0,
+        "configured_max_workers": configured_max,
+        "host_max_workers": host_max,
+        "source": "idle",
+        "workers": [],
     }
 
 
@@ -816,6 +1021,47 @@ def _render_html(
         f"</div>"
         for label, val, border in role_cards
     )
+
+    aw = snapshot.get("active_workers") or {"count": 0, "configured_max_workers": 0, "host_max_workers": 0, "source": "idle", "workers": []}
+    aw_count = int(aw.get("count", 0))
+    aw_cfg = int(aw.get("configured_max_workers", 0))
+    aw_host = int(aw.get("host_max_workers", 0))
+    aw_workers = list(aw.get("workers") or [])
+    if aw_cfg > 0 and aw_host > 0:
+        agents_badge_text = f"에이전트 {aw_count}/{aw_cfg} (호스트 {aw_host})"
+        active_hdr_meta = f"{aw_count}개 · 설정 {aw_cfg} / 호스트 최대 {aw_host}"
+    elif aw_cfg > 0:
+        agents_badge_text = f"에이전트 {aw_count}/{aw_cfg}"
+        active_hdr_meta = f"{aw_count}개 · 설정 {aw_cfg}"
+    else:
+        agents_badge_text = f"에이전트 {aw_count}"
+        active_hdr_meta = f"{aw_count}개"
+    agents_badge_color = "var(--success)" if aw_count > 0 else "var(--muted-foreground)"
+
+    active_grid_html = "\n          ".join(
+        (
+            f'<div class="px-2 py-1 rounded bg-[var(--card)] border border-[var(--{"success" if w.get("status") == "running" else "card-border"})] space-y-0.5 min-w-0">'
+            f'<div class="flex items-center justify-between gap-1">'
+            f'<span class="flex items-center gap-1 min-w-0"><span class="inline-block w-1.5 h-1.5 rounded-full bg-[var(--success)] shrink-0"></span><span class="font-semibold text-[var(--foreground)] truncate" title="{html.escape(str(w.get("worker_id", "")))}">{html.escape(str(w.get("worker_id", "")))}</span></span>'
+            f'<span class="text-[var(--muted-foreground)] shrink-0">완료 {int(w.get("completed_units", 0)):,} · 오류 {int(w.get("failed_units", 0)):,}</span>'
+            f'</div>'
+            f'<div class="text-[var(--muted-foreground)] truncate">'
+            + (f'slot-{int(w["slot"])} · ' if isinstance(w.get("slot"), int) else f'{html.escape(str(w.get("role", "")))} · ')
+            + f'{html.escape(str(w.get("model", "")))}</div>'
+            f'</div>'
+        )
+        for w in aw_workers
+    ) or '<div class="col-span-full text-[var(--muted-foreground)]">현재 구동 중인 에이전트가 없습니다.</div>'
+
+    details_workers_html = "\n          ".join(
+        (
+            f'<div class="px-2 py-1 rounded bg-[var(--card)] border border-[var(--card-border)] flex flex-wrap items-center justify-between gap-2 font-mono">'
+            f'<span class="font-semibold text-[var(--foreground)]">{html.escape(str(w.get("worker_id", "")))}</span>'
+            f'<span class="text-[var(--muted-foreground)]">{html.escape(str(w.get("role", "")))} · {html.escape(str(w.get("model", "")))} · 완료 {int(w.get("completed_units", 0)):,} · 오류 {int(w.get("failed_units", 0)):,} · {html.escape(str(w.get("status", "running")))}</span>'
+            f'</div>'
+        )
+        for w in aw_workers
+    ) or '<div class="text-[var(--muted-foreground)]">현재 구동 중인 에이전트가 없습니다.</div>'
 
     has_live_source = any(bool(u) for u in (state_url, log_url, api_url, api_logs_url))
     sync_label = f"LIVE · {max(1, round(poll_ms / 1000))}s" if has_live_source else "STATIC"
@@ -1092,6 +1338,39 @@ def _render_html(
           }).join("") || '<div class="px-2 py-1 rounded bg-[var(--card)] border border-[var(--card-border)] text-[var(--muted-foreground)]">\\uae30\\ub85d\\ub41c \\uc791\\uc5c5 \\ub85c\\uadf8\\uac00 \\uc5c6\\uc2b5\\ub2c8\\ub2e4.</div>';
           fullLogsEl.scrollTop = prevScroll;
         }
+
+        const aw = snap.active_workers || { count: 0, configured_max_workers: 0, host_max_workers: 0, workers: [] };
+        const awCount = Number(aw.count || 0);
+        const awCfg = Number(aw.configured_max_workers || 0);
+        const awHost = Number(aw.host_max_workers || 0);
+        const awList = Array.isArray(aw.workers) ? aw.workers : [];
+        const awBadge = document.getElementById("dash-agents-badge");
+        if (awBadge) {
+          awBadge.textContent = awCfg > 0 && awHost > 0
+            ? `\\uc5d0\\uc774\\uc804\\ud2b8 ${awCount}/${awCfg} (\\ud638\\uc2a4\\ud2b8 ${awHost})`
+            : (awCfg > 0 ? `\\uc5d0\\uc774\\uc804\\ud2b8 ${awCount}/${awCfg}` : `\\uc5d0\\uc774\\uc804\\ud2b8 ${awCount}`);
+          awBadge.style.color = awCount > 0 ? "var(--success)" : "var(--muted-foreground)";
+        }
+        const awHdr = document.getElementById("active-workers-header");
+        if (awHdr) {
+          awHdr.textContent = awCfg > 0 && awHost > 0
+            ? `${awCount}\\uac1c \\u00b7 \\uc124\\uc815 ${awCfg} / \\ud638\\uc2a4\\ud2b8 \\ucd5c\\ub300 ${awHost}`
+            : (awCfg > 0 ? `${awCount}\\uac1c \\u00b7 \\uc124\\uc815 ${awCfg}` : `${awCount}\\uac1c`);
+        }
+        const awGrid = document.getElementById("active-workers-grid");
+        if (awGrid) {
+          awGrid.innerHTML = awList.map((w) => {
+            const slotMeta = w.slot ? `slot-${w.slot} \\u00b7 ` : `${escHtml(w.role || "")} \\u00b7 `;
+            const bdr = w.status === "running" ? "border-[var(--success)]" : "border-[var(--card-border)]";
+            return `<div class="px-2 py-1 rounded bg-[var(--card)] border ${bdr} space-y-0.5 min-w-0"><div class="flex items-center justify-between gap-1"><span class="flex items-center gap-1 min-w-0"><span class="inline-block w-1.5 h-1.5 rounded-full bg-[var(--success)] shrink-0"></span><span class="font-semibold text-[var(--foreground)] truncate" title="${escHtml(w.worker_id)}">${escHtml(w.worker_id)}</span></span><span class="text-[var(--muted-foreground)] shrink-0">\\uc644\\ub8cc ${fmtNum(w.completed_units)} \\u00b7 \\uc624\\ub958 ${fmtNum(w.failed_units)}</span></div><div class="text-[var(--muted-foreground)] truncate">${slotMeta}${escHtml(w.model || "")}</div></div>`;
+          }).join("") || '<div class="col-span-full text-[var(--muted-foreground)]">\\ud604\\uc7ac \\uad6c\\ub3d9 \\uc911\\uc778 \\uc5d0\\uc774\\uc804\\ud2b8\\uac00 \\uc5c6\\uc2b5\\ub2c8\\ub2e4.</div>';
+        }
+        const awDetails = document.getElementById("details-active-workers");
+        if (awDetails) {
+          awDetails.innerHTML = awList.map((w) =>
+            `<div class="px-2 py-1 rounded bg-[var(--card)] border border-[var(--card-border)] flex flex-wrap items-center justify-between gap-2 font-mono"><span class="font-semibold text-[var(--foreground)]">${escHtml(w.worker_id)}</span><span class="text-[var(--muted-foreground)]">${escHtml(w.role || "")} \\u00b7 ${escHtml(w.model || "")} \\u00b7 \\uc644\\ub8cc ${fmtNum(w.completed_units)} \\u00b7 \\uc624\\ub958 ${fmtNum(w.failed_units)} \\u00b7 ${escHtml(w.status || "running")}</span></div>`
+          ).join("") || '<div class="text-[var(--muted-foreground)]">\\ud604\\uc7ac \\uad6c\\ub3d9 \\uc911\\uc778 \\uc5d0\\uc774\\uc804\\ud2b8\\uac00 \\uc5c6\\uc2b5\\ub2c8\\ub2e4.</div>';
+        }
       }
 
       function bust(u) {
@@ -1174,6 +1453,7 @@ def _render_html(
         <span id="dash-status-label" class="px-2 py-0.5 rounded bg-[var(--card)] border border-[var(--card-border)] text-[var(--muted-foreground)] font-medium">{html.escape(status_label)} · {html.escape(rt['host'])}</span>
       </div>
       <div class="flex items-center gap-2">
+        <span id="dash-agents-badge" class="px-1.5 py-0.5 rounded bg-[var(--card)] border border-[var(--card-border)] font-mono tabular-nums" style="color: {agents_badge_color}">{html.escape(agents_badge_text)}</span>
         <span id="dash-sync-badge" class="px-1.5 py-0.5 rounded bg-[var(--card)] border border-[var(--card-border)] font-mono tabular-nums text-[var(--muted-foreground)]">{html.escape(sync_label)}</span>
         <button type="button" id="btn-refresh" title="지금 새로고침" class="px-1.5 py-0.5 rounded bg-[var(--card)] border border-[var(--card-border)] text-[var(--muted-foreground)] hover:text-[var(--foreground)]">↻</button>
         <span id="dash-updated-ts" class="font-mono tabular-nums text-[var(--muted-foreground)]">{html.escape(ts_hhmm)} UTC</span>
@@ -1265,6 +1545,16 @@ def _render_html(
 
       <div class="pt-2 border-t border-[var(--card-border)] space-y-1">
         <div class="flex items-center justify-between">
+          <span class="font-semibold text-[var(--foreground)]">구동 중인 에이전트</span>
+          <span id="active-workers-header" class="font-mono tabular-nums text-[var(--muted-foreground)]">{html.escape(active_hdr_meta)}</span>
+        </div>
+        <div id="active-workers-grid" class="grid grid-cols-2 sm:grid-cols-3 gap-1 font-mono">
+          {active_grid_html}
+        </div>
+      </div>
+
+      <div class="pt-2 border-t border-[var(--card-border)] space-y-1">
+        <div class="flex items-center justify-between">
           <span class="font-semibold text-[var(--foreground)]">최근 작업 로그</span>
           <button type="button" id="jump-logs" class="text-[var(--link)] hover:underline">전체 로그 보기 →</button>
         </div>
@@ -1289,6 +1579,13 @@ def _render_html(
         <div id="details-models-title" class="font-semibold text-[var(--foreground)]">역할별 모델 매핑 ({html.escape(rt['host'])} · {html.escape(rt['transport'])})</div>
         <div id="details-model-grid" class="grid grid-cols-2 gap-1.5">
           {model_grid_html}
+        </div>
+      </div>
+
+      <div class="pt-2 border-t border-[var(--card-border)] space-y-1">
+        <div class="font-semibold text-[var(--foreground)]">구동 중인 에이전트 상세</div>
+        <div id="details-active-workers" class="space-y-1">
+          {details_workers_html}
         </div>
       </div>
     </div>
@@ -1360,6 +1657,19 @@ def _render_markdown(snapshot: dict[str, Any]) -> str:
             lines.append(f"- `{k}`: `{v}`")
     else:
         lines.append("- `(unconfigured)`")
+
+    aw = snapshot.get("active_workers") or {}
+    lines.extend([
+        "",
+        "## Active Workers",
+        "",
+        f"- **Running**: `{int(aw.get('count', 0))}` (configured max: `{int(aw.get('configured_max_workers', 0))}`, host max: `{int(aw.get('host_max_workers', 0))}`, source: `{aw.get('source', 'idle')}`)",
+    ])
+    for w in (aw.get("workers") or []):
+        slot_txt = f"slot-{w['slot']}" if isinstance(w.get("slot"), int) else str(w.get("role", ""))
+        lines.append(
+            f"- `{w.get('worker_id', '')}` (`{slot_txt}`, model: `{w.get('model', '')}`, completed: `{int(w.get('completed_units', 0))}`, failed: `{int(w.get('failed_units', 0))}`, status: `{w.get('status', 'running')}`)"
+        )
 
     lines.extend(["", "## Activity Log (Categorical / Text-Free)", "", "| Time (UTC) | Stage | Event | Status | Counts |", "|---|---|---|---|---|"])
     if snapshot["activity_log"]:
