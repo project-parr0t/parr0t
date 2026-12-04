@@ -2644,6 +2644,24 @@ def cmd_run_neon_pass(args: argparse.Namespace) -> int:
     return 0 if subagent_handoff is not None or step["action"] in {"aggregate_completed_pass", "dispatch_isolated_wave_relay"} else 1
 
 
+def cmd_compile_terminology_guidance(args: argparse.Namespace) -> int:
+    from .terminology_guidance import audit_review_context_readiness, compile_terminology_guidance
+
+    work_dir = Path(args.workspace).resolve()
+    config = load_config(work_dir)
+    require_sdk_activation(work_dir, config)
+    if args.check_only:
+        payload = audit_review_context_readiness(work_dir)
+    else:
+        payload = compile_terminology_guidance(
+            work_dir,
+            resolve_conflicts_via_sol=bool(args.resolve_conflicts_via_sol),
+            promote_safe_glossary=bool(args.promote_safe_glossary),
+        )
+    print(json.dumps(payload, ensure_ascii=False))
+    return 0
+
+
 def cmd_render_progress_dashboard(args: argparse.Namespace) -> int:
     from .antigravity_sdk import record_activity_event, render_progress_dashboard
 
@@ -6384,6 +6402,16 @@ def build_parser() -> argparse.ArgumentParser:
     neon_pass.add_argument("--results-dir", required=True)
     neon_pass.add_argument("--max-waves", type=int, help="Optional limit on waves executed in this invocation")
     neon_pass.set_defaults(func=cmd_run_neon_pass)
+
+    compile_guidance = sub.add_parser(
+        "compile-terminology-guidance",
+        help="Normalize fragment terminology rules, define slots, and audit review context readiness",
+    )
+    compile_guidance.add_argument("--workspace", required=True)
+    compile_guidance.add_argument("--resolve-conflicts-via-sol", action="store_true")
+    compile_guidance.add_argument("--promote-safe-glossary", action="store_true")
+    compile_guidance.add_argument("--check-only", action="store_true")
+    compile_guidance.set_defaults(func=cmd_compile_terminology_guidance)
 
     dashboard = sub.add_parser(
         "render-progress-dashboard",

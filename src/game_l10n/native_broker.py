@@ -212,7 +212,7 @@ def _run_native_broker(work_dir: Path, relay_path: Path, *, poll_seconds: float 
     profile = native_host_profile(work_dir, runtime["host"])
     enforce_runtime_against_user_role_policy(work_dir, contract["route"], contract["model"])
     if is_subagent_model(contract["model"]):
-        return {
+        payload_out: dict[str, Any] = {
             "status": "subagent_dispatch_required",
             "execution_mode": "antigravity_subagent",
             "route": contract["route"],
@@ -220,6 +220,29 @@ def _run_native_broker(work_dir: Path, relay_path: Path, *, poll_seconds: float 
             "relay": relay_path.relative_to(work_dir).as_posix(),
             "issue_codes": [],
         }
+        if relay.get("schema") == "parr0t.native-wave-relay.v1" and relay.get("manifest"):
+            from .native_pass import _load_task_manifest
+            from .terminology_guidance import build_subagent_worker_contract
+
+            manifest_path = (work_dir / relay["manifest"]).resolve()
+            if manifest_path.is_file() and manifest_path.is_relative_to(work_dir.resolve()):
+                manifest = _load_task_manifest(work_dir, manifest_path)
+                findings_req = (
+                    (manifest.get("execution_contract") or {}).get("private_review_findings")
+                    == "candidate-bound-v1"
+                )
+                sidecar, readiness = build_subagent_worker_contract(
+                    work_dir,
+                    manifest,
+                    manifest_path,
+                    wave=int(relay.get("wave", 1)),
+                    findings_required=findings_req,
+                )
+                sidecar_path = relay_path.with_name(f"{relay_path.stem}-worker-contract.json")
+                _write(sidecar_path, sidecar)
+                payload_out["worker_contract_path"] = sidecar_path.relative_to(work_dir).as_posix()
+                payload_out["context_readiness"] = readiness
+        return payload_out
     probe = verified_host_probe(work_dir, runtime, contract["route"])
     client = NativeHostClient(profile, work_dir=work_dir)
     wave = relay.get("schema") == "parr0t.native-wave-relay.v1"

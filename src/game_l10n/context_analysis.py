@@ -521,6 +521,16 @@ def infer_segment_domains(segment: Segment) -> set[str]:
     domains: set[str] = set()
     if segment.speaker or segment.scene or tokens & _NARRATIVE_HINTS:
         domains.add(ContextMode.NARRATIVE.value)
+    elif not _is_structural_ui(segment):
+        src = segment.source or ""
+        meta_loc = f"{segment.metadata.get('file', '')} {segment.metadata.get('context', '')}".casefold()
+        has_dialogue_quotes = ("「" in src or "『" in src) and bool(segment.previous or segment.next)
+        has_rpg_event_ctx = bool(
+            (segment.previous or segment.next)
+            and re.search(r"\b(?:map\d+|commonevent\d*|troop\d*|message|script)\b", meta_loc)
+        )
+        if has_dialogue_quotes or has_rpg_event_ctx:
+            domains.add(ContextMode.NARRATIVE.value)
     if tokens & _FUNCTIONAL_HINTS:
         domains.add(ContextMode.FUNCTIONAL.value)
     if tokens & _KNOWLEDGE_HINTS:
