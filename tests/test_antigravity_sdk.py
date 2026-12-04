@@ -546,6 +546,26 @@ class AntigravitySdkTests(unittest.TestCase):
             dumped = json.dumps(aw)
             self.assertNotIn("SECRET_TEXT", dumped)
 
+    def test_dashboard_panel_renders_local_time_and_scrollable_worker_grid(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = self._make_workspace(Path(tmp))
+            self._write_inventory(work, primary_fp="fp-1")
+            record_activity_event(work, stage="core", event="local_time_check", status="info", counts={"ok": 1})
+            html_out = work / "local.html"
+            md_out = work / "local.md"
+            render_progress_dashboard(work, html_out=html_out, md_out=md_out)
+            html_text = html_out.read_text(encoding="utf-8")
+            md_text = md_out.read_text(encoding="utf-8")
+            self.assertIn("formatLocalTime", html_text)
+            self.assertRegex(html_text, r'id="dash-updated-ts"[^>]*>\d{2}:\d{2}:\d{2}</span>')
+            self.assertNotIn(" UTC</span>", html_text)
+            self.assertIn('id="active-workers-grid"', html_text)
+            self.assertIn("overflow-y-auto", html_text)
+            self.assertIn("Updated (Local)", md_text)
+            self.assertIn("| Time (Local) |", md_text)
+            self.assertNotIn("Updated (UTC)", md_text)
+            self.assertNotIn("| Time (UTC) |", md_text)
+
 
 if __name__ == "__main__":
     unittest.main()

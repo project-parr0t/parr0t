@@ -48,6 +48,38 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _parse_iso_local(iso_ts: str) -> datetime | None:
+    raw = str(iso_ts or "").strip()
+    if not raw:
+        return None
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone()
+
+
+def _format_local_time(iso_ts: str, *, with_seconds: bool = True) -> str:
+    dt = _parse_iso_local(iso_ts)
+    if dt is None:
+        return "--:--:--" if with_seconds else "--:--"
+    return dt.strftime("%H:%M:%S" if with_seconds else "%H:%M")
+
+
+def _format_local_datetime(iso_ts: str) -> str:
+    dt = _parse_iso_local(iso_ts)
+    if dt is None:
+        return "-"
+    offset = dt.strftime("%z")
+    if len(offset) == 5:
+        return f"{dt.strftime('%Y-%m-%d %H:%M:%S')} ({offset[:3]}:{offset[3:]})"
+    return dt.strftime("%Y-%m-%d %H:%M:%S")
+
+
 def _validate_categorical(value: str, *, field: str) -> str:
     if not isinstance(value, str) or _CATEGORICAL_RE.fullmatch(value) is None:
         raise ConfigurationError(f"E_ANTIGRAVITY_CATEGORICAL_INVALID: {field}")
@@ -917,7 +949,7 @@ def _render_html(
 
     rt = snapshot["native_runtime"]
     models = rt.get("models") or {}
-    ts_hhmm = snapshot["generated_at_utc"][11:16] if len(snapshot["generated_at_utc"]) >= 16 else "--:--"
+    ts_local = _format_local_time(snapshot["generated_at_utc"], with_seconds=True)
     mode = snapshot["framework_session"]["mode"]
     rev_num = snapshot["framework_session"]["revision"]
     is_active = snapshot["framework_session"].get("instructions_active", False)
@@ -970,7 +1002,7 @@ def _render_html(
     recent_strip_html = "\n          ".join(
         (
             f'<div class="flex items-center gap-2 truncate">'
-            f'<span class="text-[var(--{"success" if ev["status"] in {"ok", "success", "complete"} else "warning" if ev["status"] in {"warn", "warning", "pending"} else "error" if ev["status"] in {"error", "failed"} else "primary"})]">[{html.escape(ev["timestamp_utc"][11:16])}]</span>'
+            f'<span class="text-[var(--{"success" if ev["status"] in {"ok", "success", "complete"} else "warning" if ev["status"] in {"warn", "warning", "pending"} else "error" if ev["status"] in {"error", "failed"} else "primary"})]">[{html.escape(_format_local_time(ev["timestamp_utc"], with_seconds=True))}]</span>'
             f'<span>{html.escape(ev["stage"].upper())}</span>'
             f'<span class="text-[var(--foreground)] truncate">{html.escape(ev["event"])}'
             + (f' {html.escape(json.dumps(ev["counts"], ensure_ascii=False))}' if ev.get("counts") else "")
@@ -982,7 +1014,7 @@ def _render_html(
     full_logs_html = "\n        ".join(
         (
             f'<div class="px-2 py-1 rounded bg-[var(--card)] border {_badge_vars(ev["status"])[1]} flex items-start gap-2">'
-            f'<span class="text-[var(--muted-foreground)] shrink-0">{html.escape(ev["timestamp_utc"][11:16])}</span>'
+            f'<span class="text-[var(--muted-foreground)] shrink-0">{html.escape(_format_local_time(ev["timestamp_utc"], with_seconds=True))}</span>'
             f'<span class="px-1 rounded {_badge_vars(ev["status"])[0]} text-[var(--primary-foreground)] shrink-0">{html.escape(ev["status"].upper())}</span>'
             f'<span class="text-[var(--foreground)]">{html.escape(ev["stage"])} · {html.escape(ev["event"])}'
             + (f' · {html.escape(json.dumps(ev["counts"], ensure_ascii=False))}' if ev.get("counts") else "")
@@ -1115,6 +1147,19 @@ def _render_html(
       function fmtNum(n) {
         return Number(n || 0).toLocaleString("en-US");
       }
+      function formatLocalTime(iso, withSeconds) {
+        const raw = String(iso || "").trim();
+        if (!raw) return withSeconds ? "--:--:--" : "--:--";
+        const d = new Date(raw);
+        if (Number.isNaN(d.getTime())) {
+          return withSeconds ? "--:--:--" : "--:--";
+        }
+        const hh = String(d.getHours()).padStart(2, "0");
+        const mm = String(d.getMinutes()).padStart(2, "0");
+        if (!withSeconds) return `${hh}:${mm}`;
+        const ss = String(d.getSeconds()).padStart(2, "0");
+        return `${hh}:${mm}:${ss}`;
+      }
       function fmtUnique(count, unique, total, uniqueTotal) {
         const label = "\\uace0\\uc720";
         if (total !== null && total !== undefined) {
@@ -1222,7 +1267,7 @@ def _render_html(
         const models = rt.models || {};
         const sess = snap.framework_session || { mode: "unknown", revision: 0, instructions_active: false };
         const genTs = String(snap.generated_at_utc || "");
-        const tsHhmm = genTs.length >= 16 ? genTs.slice(11, 16) : "--:--";
+        const tsLocal = formatLocalTime(genTs, true);
         const actList = Array.isArray(snap.activity_log) ? snap.activity_log : [];
 
         const dot = document.getElementById("dash-status-dot");
@@ -1230,7 +1275,7 @@ def _render_html(
         const lbl = document.getElementById("dash-status-label");
         if (lbl) lbl.textContent = `${sess.mode} \\u00b7 rev.${sess.revision} \\u00b7 ${rt.host}`;
         const tsEl = document.getElementById("dash-updated-ts");
-        if (tsEl) tsEl.textContent = `${tsHhmm} UTC`;
+        if (tsEl) tsEl.textContent = tsLocal;
         const tabLogEl = document.getElementById("dash-log-count");
         if (tabLogEl) tabLogEl.textContent = `\\uc791\\uc5c5 \\ub85c\\uadf8 (${actList.length})`;
 
@@ -1306,8 +1351,8 @@ def _render_html(
           recentEl.innerHTML = actList.slice(0, 3).map((ev) => {
             const [, , cVar] = badgeVars(ev.status);
             const cnt = ev.counts ? ` ${escHtml(JSON.stringify(ev.counts))}` : "";
-            const hhmm = String(ev.timestamp_utc || "").slice(11, 16);
-            return `<div class="flex items-center gap-2 truncate"><span class="text-[${cVar}]">[${escHtml(hhmm)}]</span><span>${escHtml(String(ev.stage || "").toUpperCase())}</span><span class="text-[var(--foreground)] truncate">${escHtml(ev.event)}${cnt}</span></div>`;
+            const localTime = formatLocalTime(ev.timestamp_utc, true);
+            return `<div class="flex items-center gap-2 truncate"><span class="text-[${cVar}]">[${escHtml(localTime)}]</span><span>${escHtml(String(ev.stage || "").toUpperCase())}</span><span class="text-[var(--foreground)] truncate">${escHtml(ev.event)}${cnt}</span></div>`;
           }).join("") || '<div class="text-[var(--muted-foreground)]">\\uae30\\ub85d\\ub41c \\uc791\\uc5c5 \\ub85c\\uadf8\\uac00 \\uc5c6\\uc2b5\\ub2c8\\ub2e4.</div>';
         }
 
@@ -1333,8 +1378,8 @@ def _render_html(
           fullLogsEl.innerHTML = actList.map((ev) => {
             const [bgCls, bdrCls] = badgeVars(ev.status);
             const cnt = ev.counts ? ` \\u00b7 ${escHtml(JSON.stringify(ev.counts))}` : "";
-            const hhmm = String(ev.timestamp_utc || "").slice(11, 16);
-            return `<div class="px-2 py-1 rounded bg-[var(--card)] border ${bdrCls} flex items-start gap-2"><span class="text-[var(--muted-foreground)] shrink-0">${escHtml(hhmm)}</span><span class="px-1 rounded ${bgCls} text-[var(--primary-foreground)] shrink-0">${escHtml(String(ev.status || "").toUpperCase())}</span><span class="text-[var(--foreground)]">${escHtml(ev.stage)} \\u00b7 ${escHtml(ev.event)}${cnt}</span></div>`;
+            const localTime = formatLocalTime(ev.timestamp_utc, true);
+            return `<div class="px-2 py-1 rounded bg-[var(--card)] border ${bdrCls} flex items-start gap-2"><span class="text-[var(--muted-foreground)] shrink-0">${escHtml(localTime)}</span><span class="px-1 rounded ${bgCls} text-[var(--primary-foreground)] shrink-0">${escHtml(String(ev.status || "").toUpperCase())}</span><span class="text-[var(--foreground)]">${escHtml(ev.stage)} \\u00b7 ${escHtml(ev.event)}${cnt}</span></div>`;
           }).join("") || '<div class="px-2 py-1 rounded bg-[var(--card)] border border-[var(--card-border)] text-[var(--muted-foreground)]">\\uae30\\ub85d\\ub41c \\uc791\\uc5c5 \\ub85c\\uadf8\\uac00 \\uc5c6\\uc2b5\\ub2c8\\ub2e4.</div>';
           fullLogsEl.scrollTop = prevScroll;
         }
@@ -1431,6 +1476,7 @@ def _render_html(
 
       const refBtn = document.getElementById("btn-refresh");
       if (refBtn) refBtn.addEventListener("click", pollOnce);
+      renderSnapshot(currentSnap);
       if (cfg.pollMs > 0) {
         pollOnce();
         setInterval(pollOnce, cfg.pollMs);
@@ -1456,7 +1502,7 @@ def _render_html(
         <span id="dash-agents-badge" class="px-1.5 py-0.5 rounded bg-[var(--card)] border border-[var(--card-border)] font-mono tabular-nums" style="color: {agents_badge_color}">{html.escape(agents_badge_text)}</span>
         <span id="dash-sync-badge" class="px-1.5 py-0.5 rounded bg-[var(--card)] border border-[var(--card-border)] font-mono tabular-nums text-[var(--muted-foreground)]">{html.escape(sync_label)}</span>
         <button type="button" id="btn-refresh" title="지금 새로고침" class="px-1.5 py-0.5 rounded bg-[var(--card)] border border-[var(--card-border)] text-[var(--muted-foreground)] hover:text-[var(--foreground)]">↻</button>
-        <span id="dash-updated-ts" class="font-mono tabular-nums text-[var(--muted-foreground)]">{html.escape(ts_hhmm)} UTC</span>
+        <span id="dash-updated-ts" class="font-mono tabular-nums text-[var(--muted-foreground)]">{html.escape(ts_local)}</span>
         <div class="inline-flex rounded bg-[var(--card)] border border-[var(--card-border)] p-0.5 gap-0.5" role="tablist">
           <button type="button" data-tab="overview" class="tab-btn px-2 py-0.5 rounded font-medium bg-[var(--primary)] text-[var(--primary-foreground)]">전체 진행도</button>
           <button type="button" data-tab="details" class="tab-btn px-2 py-0.5 rounded font-medium text-[var(--muted-foreground)]">상세 · 모델</button>
@@ -1548,7 +1594,7 @@ def _render_html(
           <span class="font-semibold text-[var(--foreground)]">구동 중인 에이전트</span>
           <span id="active-workers-header" class="font-mono tabular-nums text-[var(--muted-foreground)]">{html.escape(active_hdr_meta)}</span>
         </div>
-        <div id="active-workers-grid" class="grid grid-cols-2 sm:grid-cols-3 gap-1 font-mono">
+        <div id="active-workers-grid" class="grid grid-cols-2 sm:grid-cols-3 gap-1 font-mono max-h-44 overflow-y-auto pr-1">
           {active_grid_html}
         </div>
       </div>
@@ -1584,7 +1630,7 @@ def _render_html(
 
       <div class="pt-2 border-t border-[var(--card-border)] space-y-1">
         <div class="font-semibold text-[var(--foreground)]">구동 중인 에이전트 상세</div>
-        <div id="details-active-workers" class="space-y-1">
+        <div id="details-active-workers" class="space-y-1 max-h-56 overflow-y-auto pr-1">
           {details_workers_html}
         </div>
       </div>
@@ -1633,7 +1679,7 @@ def _render_markdown(snapshot: dict[str, Any]) -> str:
     lines = [
         "# Parr0t Antigravity SDK Localization Progress & Activity Log",
         "",
-        f"- **Updated (UTC)**: `{snapshot['generated_at_utc']}`",
+        f"- **Updated (Local)**: `{_format_local_datetime(snapshot['generated_at_utc'])}`",
         f"- **Framework Mode**: `{snapshot['framework_session']['mode']}` (revision `{snapshot['framework_session']['revision']}`)",
         f"- **Native Host / Transport**: `{rt['host']}` / `{rt['transport']}`",
         "",
@@ -1671,11 +1717,11 @@ def _render_markdown(snapshot: dict[str, Any]) -> str:
             f"- `{w.get('worker_id', '')}` (`{slot_txt}`, model: `{w.get('model', '')}`, completed: `{int(w.get('completed_units', 0))}`, failed: `{int(w.get('failed_units', 0))}`, status: `{w.get('status', 'running')}`)"
         )
 
-    lines.extend(["", "## Activity Log (Categorical / Text-Free)", "", "| Time (UTC) | Stage | Event | Status | Counts |", "|---|---|---|---|---|"])
+    lines.extend(["", "## Activity Log (Categorical / Text-Free)", "", "| Time (Local) | Stage | Event | Status | Counts |", "|---|---|---|---|---|"])
     if snapshot["activity_log"]:
         for ev in snapshot["activity_log"]:
             cnt = json.dumps(ev.get("counts") or {}, ensure_ascii=False)
-            lines.append(f"| `{ev['timestamp_utc'][:19]}` | `{ev['stage']}` | `{ev['event']}` | `{ev['status']}` | `{cnt}` |")
+            lines.append(f"| `{_format_local_datetime(ev['timestamp_utc'])}` | `{ev['stage']}` | `{ev['event']}` | `{ev['status']}` | `{cnt}` |")
     else:
         lines.append("| `-` | `-` | `no_events_recorded` | `info` | `{}` |")
     lines.append("")

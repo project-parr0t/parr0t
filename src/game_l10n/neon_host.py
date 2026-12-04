@@ -471,6 +471,7 @@ class OpenCodexNativeHost:
         )
         self._state_dir = self.work_dir / ".game-l10n" / "native" / "neon-host"
         self._active_lock = threading.Lock()
+        self._claim_lock = threading.Lock()
         self._active_workers: dict[str, dict[str, Any]] = {}
         self._active_workers_path = self.work_dir / NEON_ACTIVE_WORKERS_RELATIVE
 
@@ -1087,7 +1088,8 @@ class OpenCodexNativeHost:
         )
         try:
             while True:
-                claimed = claim_context_chunk(self.work_dir, task_path, slot=slot)
+                with self._claim_lock:
+                    claimed = claim_context_chunk(self.work_dir, task_path, slot=slot)
                 if claimed.get("status") == "exhausted":
                     break
                 if claimed.get("status") != "claimed":
@@ -1165,7 +1167,8 @@ class OpenCodexNativeHost:
                     }
                     out_path.write_text(json.dumps(result_doc, ensure_ascii=False), encoding="utf-8")
                     try:
-                        committed = commit_context_fragment(self.work_dir, task_path, claim_path, out_path)
+                        with self._claim_lock:
+                            committed = commit_context_fragment(self.work_dir, task_path, claim_path, out_path)
                         if committed.get("status") == "committed":
                             committed_any = True
                             completed_units += 1
@@ -1191,7 +1194,8 @@ class OpenCodexNativeHost:
                 }
                 out_path.write_text(json.dumps(fail_doc, ensure_ascii=False), encoding="utf-8")
                 try:
-                    commit_context_fragment(self.work_dir, task_path, claim_path, out_path)
+                    with self._claim_lock:
+                        commit_context_fragment(self.work_dir, task_path, claim_path, out_path)
                     failed_units += 1
                     self._update_active_worker(
                         worker_id, completed_units=completed_units, failed_units=failed_units

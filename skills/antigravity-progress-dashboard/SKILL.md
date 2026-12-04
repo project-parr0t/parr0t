@@ -24,8 +24,12 @@ Parr0t localization progress dashboard for Antigravity:
 ## 3-Tab Layout (`text-xs`)
 
 1. **Header**: status indicator dot (`w-2 h-2 rounded-full`), dashboard title,
-   categorical status pill badge, UTC timestamp, and pill tab switcher
+   categorical status pill badge, computer local timestamp (never raw UTC in
+   panel UI), and pill tab switcher
    (`data-tab="overview"`, `data-tab="details"`, `data-tab="logs"`).
+   Format all visible panel timestamps (header, recent logs, full logs,
+   Markdown) in the computer's local timezone while keeping JSON/JSONL schemas
+   as UTC ISO-8601.
 2. **Overview Tab (`id="panel-overview"`)**:
    - 6-stage pipeline strip (`grid grid-cols-6 gap-1`) showing each milestone
      with semantic status border colors.

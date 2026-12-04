@@ -26,7 +26,9 @@ sessions so OMP and Codex execution paths remain untouched while supporting:
      alongside deduplicated unique counts in parentheses (`N (unique M)` /
      `N / T (unique M / U)`), surfacing live active `context_analyzer` claim
      counts and running agent IDs/capacities from `neon-active-workers.json` or
-     live slot claims.
+     live slot claims. All visible panel timestamps (HTML header, recent/full
+     logs, Markdown summary) are formatted in the host computer's local timezone
+     while JSON/JSONL fields remain UTC ISO-8601.
    - `watch-progress-dashboard` runs a silent background loop (default 15s
      interval, optional loopback `/api/state` & `/api/logs` HTTP server) that
      updates ONLY dedicated state JSON and JSONL activity log files without
