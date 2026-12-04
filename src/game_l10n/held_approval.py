@@ -143,21 +143,29 @@ def prepare_held_approval_confirmation(
         ledger = json.loads(ledger_path.read_bytes()) if ledger_path.exists() else {}
         fresh = []
         prior_inputs = {}
+        poisoned_inputs = {}
         for key, segment, route in selected:
             binding = stable_hash([asdict(segment), route, models[route]])
             existing = ledger.get(key)
             if existing is not None:
-                if existing["binding"] != binding:
-                    old_manifest = work_dir / existing["operation"]["output"] / "manifest.json"
-                    if old_manifest.exists():
-                        raise ValueError("E_HELD_APPROVAL_CONFIRMATION_ALREADY_BOUND")
-                    input_key = existing["input"]
+                old_manifest = work_dir / existing["operation"]["output"] / "manifest.json"
+                input_key = existing["input"]
+                if not old_manifest.exists():
                     if input_key not in prior_inputs:
                         old_input = work_dir / input_key
                         prior_inputs[input_key] = (
                             {item.id: item for item in read_segments(old_input)}
                             if old_input.is_file() else {}
                         )
+                        poisoned_inputs[input_key] = any(
+                            _review_approval_state(
+                                work_dir, _bound_result(item), segment=item, match_result=False,
+                            )[0] == "legacy_context_held"
+                            for item in prior_inputs[input_key].values()
+                        )
+                if existing["binding"] != binding:
+                    if old_manifest.exists():
+                        raise ValueError("E_HELD_APPROVAL_CONFIRMATION_ALREADY_BOUND")
                     old_seg = prior_inputs[input_key].get(segment.id)
                     if (old_seg is None or _review_approval_state(
                             work_dir, _bound_result(old_seg), segment=old_seg, match_result=False
@@ -165,9 +173,12 @@ def prepare_held_approval_confirmation(
                         raise ValueError("E_HELD_APPROVAL_CONFIRMATION_ALREADY_BOUND")
                     fresh.append((key, segment, route, binding))
                     continue
+                if not old_manifest.exists() and poisoned_inputs.get(input_key):
+                    fresh.append((key, segment, route, binding))
+                    continue
                 enrolled += 1
-                if existing["input"] not in queues:
-                    queues.append(existing["input"])
+                if input_key not in queues:
+                    queues.append(input_key)
                     operations.append(existing["operation"])
             else:
                 fresh.append((key, segment, route, binding))

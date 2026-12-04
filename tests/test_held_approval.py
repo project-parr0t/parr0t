@@ -336,4 +336,48 @@ class HeldApprovalTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "CONFIRMATION_ALREADY_BOUND"):
                 self.prepare(root, config, source, accepted, user_requested=True)
 
+    def test_re_enrolls_non_colliding_siblings_out_of_poisoned_mixed_input(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            config, seg1, row1, _, _, receipt1 = self.fixture(root)
+            seg2 = Segment("synthetic-2", "Second synthetic source", previous="Original neighbor")
+            row2 = TranslationResult(
+                seg2.id, seg2.source, "Second synthetic candidate", "reviewed", translator="fixture-author",
+                candidate_generation=4, candidate_digest=stable_hash("Second synthetic candidate"), acceptance_authority="reviewer",
+                attempts=[AttemptRecord("review-triage", "native-fixture", "approved", model="fixture/reviewer", ordinal=1, candidate_generation=4)],
+                metadata={"content_provenance_lineage": [{"model": "fixture/author"}]},
+            )
+            receipt2 = _review_approval_path(root, row2.segment_id, row2.source, 4, row2.candidate_digest)
+            receipt2.parent.mkdir(parents=True, exist_ok=True)
+            receipt2.write_text('{"schema":"parr0t.native-review-approval.v1"}', encoding="utf-8")
+
+            accepted = root / "batches/legacy/accepted.json"
+            source = root / "source.json"
+            write_results(accepted, [row1, row2])
+            source.write_text(json.dumps({"schema": "parr0t.context-qualified-workset.v1", "adjacency": "bound",
+                                          "segments": [asdict(seg1), asdict(seg2)]}), encoding="utf-8")
+
+            # Seed an unstarted mixed cohort at gen=5 where seg1 subsequently collides with a gen=5 v1 receipt.
+            first = prepare_held_approval_confirmation(
+                root, source, accepted, expected_records=2, config=config,
+                target_language="en", engine_controls=re.compile(r"\\!"), glossary=[], user_requested=True,
+            )
+            mixed_input_rel = first["inputs"][0]
+            gen5_receipt = _review_approval_path(root, row1.segment_id, row1.source, 5, row1.candidate_digest)
+            gen5_receipt.parent.mkdir(parents=True, exist_ok=True)
+            gen5_receipt.write_text('{"schema":"parr0t.native-review-approval.v1"}', encoding="utf-8")
+
+            result = prepare_held_approval_confirmation(
+                root, source, accepted, expected_records=2, config=config,
+                target_language="en", engine_controls=re.compile(r"\\!"), glossary=[], user_requested=True,
+            )
+            self.assertEqual(len(result["operations"]), 1)
+            self.assertNotEqual(result["inputs"][0], mixed_input_rel)
+            queue = root / result["inputs"][0]
+            pending = read_segments(queue)
+            self.assertEqual([_bound_result(s).candidate_generation for s in pending], [6, 5])
+            tasks = root / result["operations"][0]["output"]
+            prepare_native_tasks(root, queue, pending, tasks, pass_kind="review", review_tier="strong",
+                                 route_binding={"provider": "native-fixture", "model": "fixture/reviewer", "attempt": 1})
+
 
