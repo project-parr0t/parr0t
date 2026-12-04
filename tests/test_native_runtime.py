@@ -1849,7 +1849,11 @@ class NativeRuntimeTests(unittest.TestCase):
         frozen = relay.read_bytes()
         configure_native_runtime(self.root, "omp", {},
                                  host_policy_fingerprint=stable_hash({"operator_role": "another-policy"}))
-        with self.assertRaisesRegex(ValueError, "E_NATIVE_LAUNCH_INVALID"):
+        bind_data_plane_launch(self.root, relay)
+        self.assertEqual(native_launch_summary(self.root, relay)["started_workers"], 1)
+        self.assertEqual(relay.read_bytes(), frozen)
+        configure_native_runtime(self.root, "omp", {"native-sol": "fixture/different-model"})
+        with self.assertRaisesRegex(ValueError, "cannot rebind a started or unverified worker"):
             bind_data_plane_launch(self.root, relay)
         self.assertEqual(relay.read_bytes(), frozen)
 

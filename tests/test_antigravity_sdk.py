@@ -1,0 +1,225 @@
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from game_l10n.antigravity_sdk import (
+    UNIQUE_SUMMARY_SCHEMA,
+    compute_inventory_unique_summary,
+    load_cached_unique_summary,
+    record_activity_event,
+    render_progress_dashboard,
+)
+from game_l10n.cli import _public_inventory_gate, main as cli_main
+from game_l10n.control_plane import establish_control_plane_entry
+from game_l10n.errors import ConfigurationError
+from game_l10n.neon_host import issue_neon_framework_approval
+from game_l10n.workspace import initialize_workspace
+
+
+class AntigravitySdkTests(unittest.TestCase):
+    def _make_workspace(self, root: Path) -> Path:
+        work = root / "ws"
+        sdk = root / "sdk"
+        sdk.mkdir(parents=True, exist_ok=True)
+        initialize_workspace(work, sdk, git_choice="disabled")
+        establish_control_plane_entry(work)
+        config = json.loads((work / "game-l10n.json").read_text(encoding="utf-8"))
+        (work / "game-root").mkdir(exist_ok=True)
+        config["game_roots"] = [str(work / "game-root")]
+        config["sdk_selection"] = {"status": "selected", "mode": "reuse", "branch": "sdk-synthetic"}
+        (work / "game-l10n.json").write_text(json.dumps(config), encoding="utf-8")
+        return work
+
+    def _write_inventory(self, work: Path, primary_fp: str = "fp-1") -> None:
+        segments = [
+            {"id": "seg-1", "source": "SYNTH_HELLO_ALPHA", "metadata": {}},
+            {"id": "seg-2", "source": "SYNTH_HELLO_ALPHA", "metadata": {}},
+            {"id": "seg-3", "source": "SYNTH_WORLD_BETA", "metadata": {}},
+            {"id": "seg-4", "source": "SYNTH_RETIRED_ONLY", "metadata": {}},
+        ]
+        inv_path = work / "inputs" / "primary-inventory.json"
+        inv_path.parent.mkdir(parents=True, exist_ok=True)
+        inv_path.write_text(
+            json.dumps(
+                {
+                    "coverage": {
+                        "display_scope": {
+                            "raw_occurrence_count": 10,
+                            "display_candidate_count": 3,
+                            "control_only_count": 6,
+                            "unclassified_count": 1,
+                        },
+                        "scope_correction": {
+                            "records": [{"canonical_id": "seg-4", "classification": "proven_non_display"}]
+                        },
+                    },
+                    "segments": segments,
+                }
+            ),
+            encoding="utf-8",
+        )
+        att_path = work / ".game-l10n" / "inventory-attestation.json"
+        att_path.write_text(
+            json.dumps(
+                {
+                    "schema": "parr0t.inventory-attestation.v1",
+                    "status": "static_verified",
+                    "static_complete": True,
+                    "primary_path": str(inv_path),
+                    "primary_fingerprint": primary_fp,
+                    "agreed_target_count": 3,
+                    "scope_correction": {"retired_count": 1},
+                    "extraction_summary": {
+                        "primary": {"pending_display_reason_counts": {"dynamic-display-expression": 1}}
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    def test_unique_summary_computes_cached_counts_and_invalidates_on_fp_change(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = self._make_workspace(Path(tmp))
+            self._write_inventory(work, primary_fp="fp-1")
+
+            self.assertIsNone(load_cached_unique_summary(work, {"primary_fingerprint": "fp-1"}))
+
+            approved = work / "approved.json"
+            approved.write_text(json.dumps([{"id": "seg-1"}, {"id": "seg-4"}]), encoding="utf-8")
+
+            summary = compute_inventory_unique_summary(work, approved_binding=approved)
+            self.assertIsNotNone(summary)
+            assert summary is not None
+            self.assertEqual(summary["schema"], UNIQUE_SUMMARY_SCHEMA)
+            self.assertEqual(summary["active_occurrences"], 3)
+            self.assertEqual(summary["unique_source_strings"], 2)
+            self.assertEqual(summary["retired_occurrences"], 1)
+            self.assertEqual(summary["approved_occurrences_in_active"], 1)
+            self.assertEqual(summary["approved_unique_source_strings"], 1)
+            self.assertEqual(summary["covered_occurrences_by_source_hash"], 2)
+
+            cache_text = (work / ".game-l10n/native/unique-inventory-summary.json").read_text(encoding="utf-8")
+            self.assertNotIn("SYNTH_HELLO_ALPHA", cache_text)
+            self.assertNotIn("SYNTH_WORLD_BETA", cache_text)
+            self.assertNotIn(hashlib.sha256(b"SYNTH_HELLO_ALPHA").hexdigest(), cache_text)
+
+            hit = load_cached_unique_summary(work, {"primary_fingerprint": "fp-1"})
+            self.assertIsNotNone(hit)
+            assert hit is not None
+            self.assertEqual(hit["unique_source_strings"], 2)
+
+            self.assertIsNone(load_cached_unique_summary(work, {"primary_fingerprint": "fp-2"}))
+
+    def test_record_activity_event_rejects_prose_paths_and_bad_counts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = self._make_workspace(Path(tmp))
+            ev = record_activity_event(
+                work, stage="context_analyzer", event="chunk_sealed", status="ok", counts={"completed": 5}
+            )
+            self.assertEqual(ev["stage"], "context_analyzer")
+
+            with self.assertRaises(ConfigurationError):
+                record_activity_event(work, stage="bad stage!", event="ok", status="info")
+            with self.assertRaises(ConfigurationError):
+                record_activity_event(work, stage="core", event="path/with/slash", status="info")
+            with self.assertRaises(ConfigurationError):
+                record_activity_event(work, stage="core", event="\uac00\ub098", status="info")
+            with self.assertRaises(ConfigurationError):
+                record_activity_event(work, stage="core", event="ev", counts={"bad": -1})
+            with self.assertRaises(ConfigurationError):
+                record_activity_event(work, stage="core", event="ev", counts={"bad": True})  # type: ignore[dict-item]
+
+    def test_render_dashboard_and_cli_show_parenthetical_unique_counts_text_free(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = self._make_workspace(Path(tmp))
+            self._write_inventory(work, primary_fp="fp-1")
+            approved = work / "approved.json"
+            approved.write_text(json.dumps([{"id": "seg-1"}]), encoding="utf-8")
+
+            html_out = work / "dash.html"
+            md_out = work / "dash.md"
+            buf = io.StringIO()
+            with patch("sys.stdout", buf):
+                rc = cli_main(
+                    [
+                        "render-progress-dashboard",
+                        "--workspace",
+                        str(work),
+                        "--html-out",
+                        str(html_out),
+                        "--md-out",
+                        str(md_out),
+                        "--refresh-unique-cache",
+                        "--approved-binding",
+                        str(approved),
+                        "--log-stage",
+                        "sdk_test",
+                        "--log-event",
+                        "dashboard_rendered",
+                        "--log-status",
+                        "ok",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            payload = json.loads(buf.getvalue())
+            self.assertEqual(payload["schema"], "parr0t.antigravity-dashboard.v1")
+
+            html_text = html_out.read_text(encoding="utf-8")
+            md_text = md_out.read_text(encoding="utf-8")
+            label = "\uace0\uc720"
+            self.assertIn(f"3 ({label} 2)", html_text)
+            self.assertIn(f"2 / 3 ({label} 1 / 2)", html_text)
+            self.assertIn(f"3 ({label} 2)", md_text)
+            self.assertIn(f"2 / 3 ({label} 1 / 2)", md_text)
+            self.assertIn("dashboard_rendered", html_text)
+            self.assertIn("dashboard_rendered", md_text)
+            for secret in ("SYNTH_HELLO_ALPHA", "SYNTH_WORLD_BETA", "SYNTH_RETIRED_ONLY", "seg-1", "seg-2"):
+                self.assertNotIn(secret, html_text)
+                self.assertNotIn(secret, md_text)
+
+    def test_status_attaches_unique_summary_only_on_cache_hit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = self._make_workspace(Path(tmp))
+            self._write_inventory(work, primary_fp="fp-1")
+            config = json.loads((work / "game-l10n.json").read_text(encoding="utf-8"))
+            config["coverage"] = {"require_independent_inventory": False}
+            (work / "game-l10n.json").write_text(json.dumps(config), encoding="utf-8")
+            inv_att = json.loads((work / ".game-l10n/inventory-attestation.json").read_text(encoding="utf-8"))
+            issue_neon_framework_approval(work, "localization", session_id="neon-test-sess")
+            with patch("sys.stdout", io.StringIO()):
+                cli_main(["framework-mode", "--workspace", str(work), "--mode", "localization", "--user-requested", "--neon-root-session", "neon-test-sess"])
+
+            def run_status() -> dict:
+                out = io.StringIO()
+                with (
+                    patch("sys.stdout", out),
+                    patch(
+                        "game_l10n.cli.require_sdk_activation",
+                        return_value={"mode": "reuse", "target": {"engine": "synthetic", "version": "1.0"}, "runtime": {"kind": "local"}},
+                    ),
+                    patch("game_l10n.cli.require_inventory_attestation", return_value=inv_att),
+                ):
+                    rc = cli_main(["status", "--workspace", str(work)])
+                self.assertEqual(rc, 0)
+                return json.loads(out.getvalue())
+
+            miss_status = run_status()
+            self.assertNotIn("unique_summary", miss_status["inventory_gate"])
+
+            render_progress_dashboard(work, refresh_unique=True)
+            hit_status = run_status()
+            self.assertEqual(hit_status["inventory_gate"]["unique_summary"]["unique_source_strings"], 2)
+
+            (work / ".game-l10n/native/unique-inventory-summary.json").unlink()
+            miss_again = run_status()
+            self.assertNotIn("unique_summary", miss_again["inventory_gate"])
+
+
+if __name__ == "__main__":
+    unittest.main()

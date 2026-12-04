@@ -1,0 +1,30 @@
+# Antigravity (Neon) SDK Integration
+
+Parr0t provides an engine-neutral first-party integration for Antigravity (`neon`)
+sessions so OMP and Codex execution paths remain untouched while supporting:
+
+1. **Neon Root Lifecycle & Localhost OpenCodex Host (`neon_host.py`)**:
+   - `framework-mode --mode <mode> --user-requested --neon-root-session <id>`
+     issues short-lived canonical approval proofs outside OMP.
+   - `configure-native-host --workspace <ws> --host neon --endpoint http://127.0.0.1:10100/v1 --protocol neon-opencodex-proxy`
+     registers an in-process OpenAI-compatible OpenCodex proxy implementing
+     `parr0t.native-host-api.v1`.
+   - `run-neon-pass` advances `native-host-api` passes deterministically across waves.
+
+2. **Progress Dashboard & Cached Unique-String Reporting (`antigravity_sdk.py`)**:
+   - `compute_inventory_unique_summary` computes aggregate unique source counts via
+     in-memory SHA-256 over decoded active segment text (excluding retired
+     `scope_correction` records) and caches only aggregate integer totals in
+     `.game-l10n/native/unique-inventory-summary.json`.
+   - `load_cached_unique_summary` performs an O(1) fingerprint-checked read during
+     `status` and attaches `inventory_gate.unique_summary` only on a cache hit.
+   - `record_activity_event` appends strictly categorical, text-free milestones
+     to `.game-l10n/native/antigravity-activity.jsonl`.
+   - `render-progress-dashboard` renders a self-contained HTML dashboard and
+     Markdown activity report displaying occurrence counts alongside
+     deduplicated unique counts in parentheses (`N (unique M)` /
+     `N / T (unique M / U)`).
+
+All outputs adhere strictly to the text-free privacy boundary: zero source
+text, translations, target IDs, per-string digests, or game file paths are
+written or emitted.

@@ -126,7 +126,7 @@ def _probe_native_host(work_dir: Path, route: str, *, live: bool = False,
         raise ValueError("E_NATIVE_BROKER_NOT_SELECTED")
     profile = native_host_profile(work_dir, runtime["host"])
     model = runtime["models"].get(route)
-    client = NativeHostClient(profile)
+    client = NativeHostClient(profile, work_dir=work_dir)
     capabilities = client.capabilities()
     if model not in capabilities["models"]:
         raise ValueError("E_NATIVE_WORKER_MODEL_UNAVAILABLE")
@@ -141,15 +141,21 @@ def _probe_native_host(work_dir: Path, route: str, *, live: bool = False,
     with exclusive_file_lock(target.with_suffix(".lock"), issue_code="E_NATIVE_BROKER_ALREADY_RUNNING"):
         prior = json.loads(pending.read_text(encoding="utf-8")) if pending.exists() else None
         execution_path = target.with_suffix(".execution.json")
-        if prior and prior.get("identity") != identity:
+        if prior:
             old = json.loads(execution_path.read_text()) if execution_path.is_file() else {}
-            if old.get("status") != "completed" or old.get("identity") != prior.get("identity"):
-                raise ValueError("E_NATIVE_HOST_PROBE_PENDING")
-            from .native_runtime import _archive_metadata
-            _archive_metadata(pending)
-            _archive_metadata(execution_path)
-            execution_path.unlink()
-            prior = None
+            failed_terminal_probe = (
+                old.get("status") == "completed"
+                and old.get("identity") == prior.get("identity")
+                and any(row.get("status") != "completed" for row in old.get("workers", []))
+            )
+            if prior.get("identity") != identity or failed_terminal_probe:
+                if old.get("status") != "completed" or old.get("identity") != prior.get("identity"):
+                    raise ValueError("E_NATIVE_HOST_PROBE_PENDING")
+                from .native_runtime import _archive_metadata
+                _archive_metadata(pending)
+                _archive_metadata(execution_path)
+                execution_path.unlink()
+                prior = None
         canary = prior.get("canary") if prior else secrets.token_hex(24)
         _write(pending, {"identity": identity, "canary": canary})
         driven = _drive(client, target.with_suffix(".execution.json"), identity,
@@ -189,7 +195,7 @@ def _run_native_broker(work_dir: Path, relay_path: Path, *, poll_seconds: float 
         raise ValueError("E_NATIVE_BROKER_BINDING_CHANGED")
     profile = native_host_profile(work_dir, runtime["host"])
     probe = verified_host_probe(work_dir, runtime, contract["route"])
-    client = NativeHostClient(profile)
+    client = NativeHostClient(profile, work_dir=work_dir)
     wave = relay.get("schema") == "parr0t.native-wave-relay.v1"
     if wave:
         from .native_pass import (_load_task_manifest, _native_control_plan_fingerprint,

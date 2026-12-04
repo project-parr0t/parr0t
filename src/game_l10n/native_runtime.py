@@ -169,6 +169,11 @@ def configure_native_runtime(work_dir: Path, host: str, models: dict[str, str],
         bindings.update(previous["models"])
         if transport is None:
             transport = previous.get("transport", "collaboration")
+    elif previous is not None and host == "neon":
+        # Preserve already-approved exact model bindings when switching to Neon routing.
+        bindings.update(previous["models"])
+    if transport is None and host == "neon":
+        transport = "native-host-api"
     transport = transport or "collaboration"
     from .native_host import resolve_native_model
     selector_host = host if transport == "collaboration" else ""
@@ -908,8 +913,9 @@ def _load(work_dir: Path, relay_path: Path) -> tuple[dict, dict, dict]:
     if isinstance(expected, dict):
         # Unrelated routes do not change this launch's locked execution identity.
         expected["runtime_fingerprint"] = contract.get("runtime_fingerprint")
-        if relay.get("schema") == "parr0t.native-wave-relay.v1" and "host_policy_fingerprint" in contract:
-            # Policy fingerprints record retry provenance; the host authorizes each actual dispatch.
+        if (relay.get("schema") == "parr0t.native-wave-relay.v1" or ledger["workers"]) and "host_policy_fingerprint" in contract:
+            # A policy observation cannot rebind started work or strand its finalizer.
+            # Preserve provenance; the live host still authorizes every new admission.
             expected["host_policy_fingerprint"] = contract["host_policy_fingerprint"]
     if contract != expected:
         raise ValueError("E_NATIVE_LAUNCH_INVALID: runtime binding changed")

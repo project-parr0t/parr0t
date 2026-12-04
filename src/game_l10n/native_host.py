@@ -14,6 +14,8 @@ from .store import stable_hash
 
 PROFILE_SCHEMA = "parr0t.native-host-profile.v1"
 HOST_PROTOCOL = "parr0t.native-host-api.v1"
+NEON_OPENCODEX_PROTOCOL = "parr0t.neon-opencodex-proxy.v1"
+SUPPORTED_HOST_PROTOCOLS = (HOST_PROTOCOL, NEON_OPENCODEX_PROTOCOL)
 PROBE_SCHEMA = "parr0t.native-host-probe.v1"
 HOST_ID = re.compile(r"[a-z][a-z0-9_-]{0,47}")
 OPAQUE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,255}")
@@ -200,26 +202,40 @@ def _validate_endpoint(endpoint: str, api_key_env: str | None) -> None:
 
 
 def configure_native_host(work_dir: Path, host: str, endpoint: str,
-                          api_key_env: str | None = None) -> dict:
+                          api_key_env: str | None = None, *,
+                          protocol: str = HOST_PROTOCOL,
+                          max_workers: int | None = None) -> dict:
+    if protocol not in SUPPORTED_HOST_PROTOCOLS:
+        raise ValueError("E_NATIVE_HOST_PROFILE_INVALID")
+    if max_workers is not None and (type(max_workers) is not int or max_workers < 1):
+        raise ValueError("E_NATIVE_HOST_PROFILE_INVALID")
     _validate_endpoint(endpoint, api_key_env)
     payload = {"schema": PROFILE_SCHEMA, "host": host, "endpoint": endpoint.rstrip("/"),
-               "api_key_env": api_key_env, "protocol": HOST_PROTOCOL}
+               "api_key_env": api_key_env, "protocol": protocol}
+    if max_workers is not None:
+        payload["max_workers"] = max_workers
     value = {**payload, "fingerprint": stable_hash(payload)}
     path = _profile_path(work_dir, host)
     if path.exists() and json.loads(path.read_text(encoding="utf-8")) != value:
         raise ValueError("E_NATIVE_HOST_PROFILE_IMMUTABLE: use another host id")
     _write(path, value)
     return {"host": host, "profile": path.relative_to(work_dir).as_posix(),
-            "fingerprint": value["fingerprint"], "ready": False}
+            "protocol": protocol, "fingerprint": value["fingerprint"], "ready": False}
 
 
 def native_host_profile(work_dir: Path, host: str) -> dict:
     try:
         value = json.loads(_profile_path(work_dir, host).read_text(encoding="utf-8"))
         unsigned = {key: item for key, item in value.items() if key != "fingerprint"}
-        if (set(value) != {"schema", "host", "endpoint", "api_key_env", "protocol", "fingerprint"}
+        expected_keys = {"schema", "host", "endpoint", "api_key_env", "protocol", "fingerprint"}
+        if "max_workers" in value:
+            if type(value["max_workers"]) is not int or value["max_workers"] < 1:
+                raise ValueError()
+            expected_keys.add("max_workers")
+        if (set(value) != expected_keys
                 or value["schema"] != PROFILE_SCHEMA or value["host"] != host
-                or value["protocol"] != HOST_PROTOCOL or value["fingerprint"] != stable_hash(unsigned)):
+                or value["protocol"] not in SUPPORTED_HOST_PROTOCOLS
+                or value["fingerprint"] != stable_hash(unsigned)):
             raise ValueError()
         _validate_endpoint(value["endpoint"], value["api_key_env"])
         return value
@@ -233,10 +249,24 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 class NativeHostClient:
-    def __init__(self, profile: dict):
+    def __init__(self, profile: dict, *, work_dir: Path | None = None):
         self.profile = profile
+        self.work_dir = work_dir
+        self._local_host = None
+        if profile.get("protocol") == NEON_OPENCODEX_PROTOCOL:
+            if work_dir is None:
+                raise ValueError("E_NATIVE_HOST_PROFILE_INVALID")
+            from .neon_host import OpenCodexNativeHost
+
+            self._local_host = OpenCodexNativeHost(work_dir, profile)
 
     def request(self, method: str, path: str, payload: dict | None = None) -> dict:
+        if self._local_host is not None:
+            if method == "GET" and path == "/capabilities":
+                return self._local_host.capabilities()
+            if method == "GET" and path.startswith("/waves/by-request/"):
+                return self._local_host.get_wave(path.rsplit("/", 1)[-1])
+            raise ValueError("E_NATIVE_HOST_REPLY_INVALID")
         headers = {"Content-Type": "application/json"}
         variable = self.profile["api_key_env"]
         if variable:
@@ -274,6 +304,8 @@ class NativeHostClient:
     def wave(self, request_id: str, payload: dict, *, reconcile: bool) -> dict:
         if not OPAQUE_ID.fullmatch(request_id):
             raise ValueError("E_NATIVE_HOST_REPLY_INVALID")
+        if self._local_host is not None:
+            return self._local_host.wave(request_id, payload, reconcile=reconcile)
         if reconcile:
             value = self.request("GET", "/waves/by-request/" + request_id)
             if value.get("request_id") != request_id:
