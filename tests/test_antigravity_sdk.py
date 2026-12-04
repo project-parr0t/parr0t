@@ -5,14 +5,19 @@ import io
 import json
 from pathlib import Path
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
+import urllib.error
+import urllib.request
 
 from game_l10n.antigravity_sdk import (
     ACTIVITY_LOG_RELATIVE,
+    DASHBOARD_STATE_RELATIVE,
     DEFAULT_HTML_RELATIVE,
     DEFAULT_MD_RELATIVE,
     UNIQUE_SUMMARY_SCHEMA,
+    _DashboardDataServer,
     build_dashboard_snapshot,
     compute_inventory_unique_summary,
     load_cached_unique_summary,
@@ -283,7 +288,7 @@ class AntigravitySdkTests(unittest.TestCase):
                 self.assertNotIn(secret, html_text)
                 self.assertNotIn(secret, md_text)
 
-    def test_watch_progress_dashboard_cli_updates_outputs_and_dedups_activity_logs(self) -> None:
+    def test_watch_progress_dashboard_cli_updates_state_and_log_without_rewriting_html(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             work = self._make_workspace(Path(tmp))
             self._write_inventory(work, primary_fp="fp-1")
@@ -299,8 +304,8 @@ class AntigravitySdkTests(unittest.TestCase):
                 "issue_codes": {"fallback_required": 1},
             }
 
-            html_out = work / "ext" / "progress.html"
-            md_out = work / "ext" / "progress.md"
+            state_out = work / "ext" / "dashboard_state.json"
+            log_out = work / "ext" / "activity.jsonl"
             buf = io.StringIO()
             with (
                 patch("sys.stdout", buf),
@@ -311,10 +316,10 @@ class AntigravitySdkTests(unittest.TestCase):
                         "watch-progress-dashboard",
                         "--workspace",
                         str(work),
-                        "--html-out",
-                        str(html_out),
-                        "--md-out",
-                        str(md_out),
+                        "--state-out",
+                        str(state_out),
+                        "--log-out",
+                        str(log_out),
                         "--interval-seconds",
                         "0",
                         "--resume-refresh-seconds",
@@ -327,22 +332,109 @@ class AntigravitySdkTests(unittest.TestCase):
             payload = json.loads(buf.getvalue())
             self.assertEqual(payload["schema"], "parr0t.antigravity-dashboard-watch.v1")
             self.assertEqual(payload["ticks"], 2)
-            self.assertTrue(html_out.is_file())
-            self.assertTrue(md_out.is_file())
-            self.assertTrue((work / DEFAULT_HTML_RELATIVE).is_file())
-            self.assertTrue((work / DEFAULT_MD_RELATIVE).is_file())
-            self.assertIn("15 / 100", html_out.read_text(encoding="utf-8"))
-            self.assertIn("15 / 100", (work / DEFAULT_HTML_RELATIVE).read_text(encoding="utf-8"))
+            self.assertTrue(state_out.is_file())
+            self.assertTrue(log_out.is_file())
+            self.assertTrue((work / DASHBOARD_STATE_RELATIVE).is_file())
+            self.assertFalse((work / DEFAULT_HTML_RELATIVE).exists())
+            self.assertFalse((work / DEFAULT_MD_RELATIVE).exists())
+
+            state_payload = json.loads(state_out.read_text(encoding="utf-8"))
+            self.assertEqual(state_payload["context_analyzer"]["counts"]["success"], 15)
 
             log_lines = [
                 json.loads(line)
-                for line in (work / ACTIVITY_LOG_RELATIVE).read_text(encoding="utf-8").splitlines()
+                for line in log_out.read_text(encoding="utf-8").splitlines()
                 if line.strip()
             ]
             ctx_events = [row for row in log_lines if row.get("stage") == "context_analyzer"]
             self.assertEqual(len(ctx_events), 1)
             self.assertEqual(ctx_events[0]["event"], "attempt_7_live_progress")
             self.assertEqual(ctx_events[0]["counts"]["committed"], 15)
+
+    def test_dashboard_data_server_serves_state_and_logs_and_enforces_token(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_path = root / "state.json"
+            log_path = root / "activity.jsonl"
+            state_path.write_text(
+                json.dumps({"schema": "parr0t.antigravity-dashboard.v1", "ok": True}),
+                encoding="utf-8",
+            )
+            log_path.write_text(
+                json.dumps({"schema": "parr0t.antigravity-activity-event.v1", "stage": "core", "event": "tick", "status": "info"}) + "\n",
+                encoding="utf-8",
+            )
+            server = _DashboardDataServer(state_path, log_path, "secret-token-123")
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                port = server.server_address[1]
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/state?token=secret-token-123") as resp:
+                    self.assertEqual(resp.status, 200)
+                    state_body = json.loads(resp.read().decode("utf-8"))
+                    self.assertTrue(state_body["ok"])
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/logs?token=secret-token-123") as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertIn("parr0t.antigravity-activity-event.v1", resp.read().decode("utf-8"))
+                with self.assertRaises(urllib.error.HTTPError) as exc_ctx:
+                    urllib.request.urlopen(f"http://127.0.0.1:{port}/api/state?token=wrong")
+                self.assertEqual(exc_ctx.exception.code, 401)
+                with self.assertRaises(urllib.error.HTTPError) as missing_ctx:
+                    urllib.request.urlopen(f"http://127.0.0.1:{port}/api/logs")
+                self.assertEqual(missing_ctx.exception.code, 401)
+            finally:
+                server.shutdown()
+                server.server_close()
+
+    def test_render_progress_dashboard_static_shell_embeds_config_and_urls(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = self._make_workspace(Path(tmp))
+            self._write_inventory(work, primary_fp="fp-1")
+            html_out = work / "shell.html"
+            md_out = work / "shell.md"
+            state_out = work / "scratch" / "dashboard_state.json"
+            log_out = work / "scratch" / "activity.jsonl"
+            buf = io.StringIO()
+            with patch("sys.stdout", buf):
+                rc = cli_main(
+                    [
+                        "render-progress-dashboard",
+                        "--workspace",
+                        str(work),
+                        "--html-out",
+                        str(html_out),
+                        "--md-out",
+                        str(md_out),
+                        "--state-out",
+                        str(state_out),
+                        "--log-out",
+                        str(log_out),
+                        "--state-url",
+                        "./scratch/dashboard_state.json",
+                        "--log-url",
+                        "./scratch/activity.jsonl",
+                        "--api-url",
+                        "http://127.0.0.1:12345/api/state?token=abc",
+                        "--api-logs-url",
+                        "http://127.0.0.1:12345/api/logs?token=abc",
+                        "--poll-ms",
+                        "15000",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            payload = json.loads(buf.getvalue())
+            self.assertEqual(payload["state_path"], str(state_out.resolve()))
+            self.assertEqual(payload["log_path"], str(log_out.resolve()))
+            html_text = html_out.read_text(encoding="utf-8")
+            self.assertIn('id="initial-snapshot"', html_text)
+            self.assertIn('id="dash-config"', html_text)
+            self.assertIn("parseActivityJsonl", html_text)
+            self.assertIn("pollOnce", html_text)
+            self.assertIn("./scratch/dashboard_state.json", html_text)
+            self.assertIn("./scratch/activity.jsonl", html_text)
+            self.assertIn("http://127.0.0.1:12345/api/state?token=abc", html_text)
+            self.assertIn("http://127.0.0.1:12345/api/logs?token=abc", html_text)
+            self.assertIn("LIVE", html_text)
 
 
 if __name__ == "__main__":

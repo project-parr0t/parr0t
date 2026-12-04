@@ -2640,6 +2640,13 @@ def cmd_render_progress_dashboard(args: argparse.Namespace) -> int:
         work_dir,
         html_out=(Path(args.html_out).resolve() if args.html_out else None),
         md_out=(Path(args.md_out).resolve() if args.md_out else None),
+        state_out=(Path(args.state_out).resolve() if args.state_out else None),
+        log_out=(Path(args.log_out).resolve() if args.log_out else None),
+        state_url=args.state_url,
+        log_url=args.log_url,
+        api_url=args.api_url,
+        api_logs_url=args.api_logs_url,
+        poll_ms=int(args.poll_ms),
         refresh_unique=bool(args.refresh_unique_cache),
         approved_binding=(Path(args.approved_binding) if args.approved_binding else None),
     )
@@ -2651,6 +2658,8 @@ def cmd_watch_progress_dashboard(args: argparse.Namespace) -> int:
     from .antigravity_sdk import watch_progress_dashboard
 
     work_dir = Path(args.workspace).resolve()
+    state_out = Path(args.state_out).resolve() if args.state_out else None
+    log_out = Path(args.log_out).resolve() if args.log_out else None
     html_out = Path(args.html_out).resolve() if args.html_out else None
     md_out = Path(args.md_out).resolve() if args.md_out else None
 
@@ -2660,12 +2669,16 @@ def cmd_watch_progress_dashboard(args: argparse.Namespace) -> int:
 
     result = watch_progress_dashboard(
         work_dir,
+        state_out=state_out,
+        log_out=log_out,
         html_out=html_out,
         md_out=md_out,
         interval_seconds=float(args.interval_seconds),
         resume_refresh_seconds=float(args.resume_refresh_seconds),
         max_ticks=int(args.max_ticks),
-        on_first_tick=_emit_start,
+        serve_http=bool(args.serve_http),
+        http_port=int(args.http_port),
+        on_start=_emit_start,
     )
     print(json.dumps(result, ensure_ascii=False), flush=True)
     return 0
@@ -6322,6 +6335,13 @@ def build_parser() -> argparse.ArgumentParser:
     dashboard.add_argument("--workspace", required=True)
     dashboard.add_argument("--html-out")
     dashboard.add_argument("--md-out")
+    dashboard.add_argument("--state-out")
+    dashboard.add_argument("--log-out")
+    dashboard.add_argument("--state-url")
+    dashboard.add_argument("--log-url")
+    dashboard.add_argument("--api-url")
+    dashboard.add_argument("--api-logs-url")
+    dashboard.add_argument("--poll-ms", type=int, default=15000)
     dashboard.add_argument("--refresh-unique-cache", action="store_true")
     dashboard.add_argument("--approved-binding")
     dashboard.add_argument("--log-stage")
@@ -6331,14 +6351,18 @@ def build_parser() -> argparse.ArgumentParser:
 
     watch_dashboard = sub.add_parser(
         "watch-progress-dashboard",
-        help="Silently watch and refresh Antigravity SDK progress dashboards in-place without chat notifications",
+        help="Silently update dedicated state JSON and JSONL log files in-place without rewriting HTML/MD artifacts",
     )
     watch_dashboard.add_argument("--workspace", required=True)
+    watch_dashboard.add_argument("--state-out")
+    watch_dashboard.add_argument("--log-out")
     watch_dashboard.add_argument("--html-out")
     watch_dashboard.add_argument("--md-out")
     watch_dashboard.add_argument("--interval-seconds", type=float, default=15.0)
     watch_dashboard.add_argument("--resume-refresh-seconds", type=float, default=60.0)
     watch_dashboard.add_argument("--max-ticks", type=int, default=0)
+    watch_dashboard.add_argument("--serve-http", action="store_true")
+    watch_dashboard.add_argument("--http-port", type=int, default=0)
     watch_dashboard.set_defaults(func=cmd_watch_progress_dashboard)
 
     native_launch = sub.add_parser("record-native-launch", help="Record relay preflight or actual worker spawn metadata")

@@ -53,16 +53,23 @@ Parr0t localization progress dashboard for Antigravity:
 
 ## Silent Refresh & Reporting Policy
 
-- Register the `.html` dashboard artifact once via `write_file` (`UserFacing: true`,
-  `RequestFeedback: false`) and emit `<agent-embed>` ONLY on initial presentation,
-  explicit user request, or major milestone/error transitions.
-- **NEVER post chat UI messages or repeat `<agent-embed>` on every periodic
-  refresh tick.** Update ONLY the dashboard artifact files in-place during
-  routine polling.
-- For periodic live updates (e.g., every 15 seconds while background brokers run),
-  launch `game-l10n watch-progress-dashboard --workspace <ws> --html-out <artifact_html> --md-out <artifact_md> --interval-seconds 15`
-  as a silent background daemon (`IsDaemon: true`) so it refreshes the workspace
-  and artifact dashboard files in-place without waking or spamming chat UI.
+- **Static HTML artifact shell**: Write `progress_dashboard.html` ONCE via
+  `write_file` (`UserFacing: true`, `RequestFeedback: false`) and **NEVER
+  overwrite the HTML or Markdown artifact files on periodic refresh ticks.**
+- **Dedicated external log & state files**: Update ONLY non-artifact data/log
+  files (`.game-l10n/native/antigravity-dashboard-state.json`,
+  `.game-l10n/native/antigravity-activity.jsonl`, plus optional
+  `scratch/dashboard_state.json` and `scratch/activity.jsonl`) via
+  `game-l10n watch-progress-dashboard --workspace <ws> --state-out <scratch_state> --log-out <scratch_log> --interval-seconds 15 --serve-http`
+  as a silent background daemon (`IsDaemon: true`).
+- **Client-side fetch without reload**: Configure the static HTML shell with
+  `--state-url`, `--log-url`, `--api-url`, and `--api-logs-url` so JavaScript
+  polls the dedicated state/log files (falling back to loopback `/api/state` and
+  `/api/logs`) and updates DOM regions in-place while preserving the active tab
+  and scroll position.
+- **No per-tick chat UI reports**: Emit `<agent-embed>` ONLY on initial
+  presentation, explicit user request, or major milestone/error transitions.
+  Never post chat messages or overwrite artifacts on routine polling intervals.
 - Append categorical activity log entries only when aggregate counts or stage
   status actually change, and surface live active `context_analyzer` claim
   counts whenever an active relay supersedes `receipt.json`.

@@ -8,13 +8,19 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import hashlib
+import hmac
 import html
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
 import re
+import secrets
+import threading
 import time
 from typing import Any, Callable
+from urllib.parse import parse_qs, urlparse
 
 from .errors import ConfigurationError
 from .framework_session import framework_session_state
@@ -28,6 +34,7 @@ COUNTING_RULE_VERSION = 1
 
 UNIQUE_SUMMARY_RELATIVE = ".game-l10n/native/unique-inventory-summary.json"
 ACTIVITY_LOG_RELATIVE = ".game-l10n/native/antigravity-activity.jsonl"
+DASHBOARD_STATE_RELATIVE = ".game-l10n/native/antigravity-dashboard-state.json"
 DEFAULT_HTML_RELATIVE = ".game-l10n/native/antigravity-progress-dashboard.html"
 DEFAULT_MD_RELATIVE = ".game-l10n/native/antigravity-progress-dashboard.md"
 
@@ -575,7 +582,96 @@ def build_dashboard_snapshot(
     }
 
 
-def _render_html(snapshot: dict[str, Any]) -> str:
+def _write_dashboard_state_and_log(
+    root: Path,
+    snapshot: dict[str, Any],
+    *,
+    state_out: Path | None = None,
+    log_out: Path | None = None,
+) -> tuple[Path, Path]:
+    default_state = root / DASHBOARD_STATE_RELATIVE
+    _atomic_write_json(default_state, snapshot)
+    target_state = state_out.resolve() if state_out is not None else default_state
+    if target_state != default_state:
+        _atomic_write_json(target_state, snapshot)
+
+    default_log = root / ACTIVITY_LOG_RELATIVE
+    default_log.parent.mkdir(parents=True, exist_ok=True)
+    if not default_log.exists():
+        default_log.write_text("", encoding="utf-8")
+    target_log = log_out.resolve() if log_out is not None else default_log
+    if target_log != default_log:
+        _atomic_write_text(target_log, default_log.read_text(encoding="utf-8", errors="replace"))
+    return target_state, target_log
+
+
+class _DashboardDataServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(self, state_path: Path, log_path: Path, token: str, port: int = 0):
+        super().__init__(("127.0.0.1", port), _DashboardDataHandler)
+        self.state_path = state_path
+        self.log_path = log_path
+        self.token = token
+
+
+class _DashboardDataHandler(BaseHTTPRequestHandler):
+    server: _DashboardDataServer
+
+    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+        return
+
+    def _send(self, body: bytes, content_type: str, status: HTTPStatus = HTTPStatus.OK) -> None:
+        self.send_response(status)
+        if status != HTTPStatus.NO_CONTENT:
+            self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "X-Parr0t-Token")
+        self.end_headers()
+        if body:
+            self.wfile.write(body)
+
+    def do_OPTIONS(self) -> None:  # noqa: N802
+        self._send(b"", "text/plain", HTTPStatus.NO_CONTENT)
+
+    def do_GET(self) -> None:  # noqa: N802
+        parsed = urlparse(self.path)
+        query = parse_qs(parsed.query)
+        q_token = (query.get("token") or [""])[0]
+        supplied = self.headers.get("X-Parr0t-Token", "") or q_token
+        if not supplied or not hmac.compare_digest(supplied, self.server.token):
+            self._send(b'{"error":"unauthorized"}', "application/json; charset=utf-8", HTTPStatus.UNAUTHORIZED)
+            return
+        if parsed.path == "/api/state":
+            try:
+                body = self.server.state_path.read_bytes()
+            except OSError:
+                body = b"{}"
+            self._send(body, "application/json; charset=utf-8")
+            return
+        if parsed.path == "/api/logs":
+            try:
+                body = self.server.log_path.read_bytes()
+            except OSError:
+                body = b""
+            self._send(body, "application/x-ndjson; charset=utf-8")
+            return
+        self._send(b'{"error":"not_found"}', "application/json; charset=utf-8", HTTPStatus.NOT_FOUND)
+
+
+def _render_html(
+    snapshot: dict[str, Any],
+    *,
+    state_url: str | None = None,
+    log_url: str | None = None,
+    api_url: str | None = None,
+    api_logs_url: str | None = None,
+    poll_ms: int = 15000,
+) -> str:
     inv = snapshot["inventory"]
     uniq = inv.get("unique_summary") or {}
     u_total = uniq.get("unique_source_strings")
@@ -721,6 +817,348 @@ def _render_html(snapshot: dict[str, Any]) -> str:
         for label, val, border in role_cards
     )
 
+    has_live_source = any(bool(u) for u in (state_url, log_url, api_url, api_logs_url))
+    sync_label = f"LIVE · {max(1, round(poll_ms / 1000))}s" if has_live_source else "STATIC"
+    config_json = json.dumps(
+        {
+            "stateUrl": state_url or "",
+            "logUrl": log_url or "",
+            "apiUrl": api_url or "",
+            "apiLogsUrl": api_logs_url or "",
+            "pollMs": max(1000, int(poll_ms)) if has_live_source else 0,
+        },
+        ensure_ascii=False,
+    ).replace("</", "<\\/")
+    snapshot_json = json.dumps(snapshot, ensure_ascii=False).replace("</", "<\\/")
+
+    client_script = """<script>
+    (function () {
+      const buttons = document.querySelectorAll(".tab-btn");
+      const panels = {
+        overview: document.getElementById("panel-overview"),
+        details: document.getElementById("panel-details"),
+        logs: document.getElementById("panel-logs"),
+      };
+      function activate(name) {
+        Object.keys(panels).forEach((key) => {
+          panels[key].classList.toggle("hidden", key !== name);
+        });
+        buttons.forEach((btn) => {
+          const active = btn.dataset.tab === name;
+          btn.classList.toggle("bg-[var(--primary)]", active);
+          btn.classList.toggle("text-[var(--primary-foreground)]", active);
+          btn.classList.toggle("text-[var(--muted-foreground)]", !active);
+        });
+      }
+      buttons.forEach((btn) => btn.addEventListener("click", () => activate(btn.dataset.tab)));
+      const jump = document.getElementById("jump-logs");
+      if (jump) jump.addEventListener("click", () => activate("logs"));
+
+      let currentSnap = JSON.parse(document.getElementById("initial-snapshot").textContent);
+      const cfg = JSON.parse(document.getElementById("dash-config").textContent);
+      const CAT_RE = /^[a-z0-9_.:-]{1,64}$/;
+
+      function escHtml(val) {
+        return String(val ?? "")
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;")
+          .replace(/"/g, "&quot;")
+          .replace(/'/g, "&#39;");
+      }
+      function fmtNum(n) {
+        return Number(n || 0).toLocaleString("en-US");
+      }
+      function fmtUnique(count, unique, total, uniqueTotal) {
+        const label = "\\uace0\\uc720";
+        if (total !== null && total !== undefined) {
+          if (unique !== null && unique !== undefined && uniqueTotal !== null && uniqueTotal !== undefined) {
+            return `${fmtNum(count)} / ${fmtNum(total)} (${label} ${fmtNum(unique)} / ${fmtNum(uniqueTotal)})`;
+          }
+          return `${fmtNum(count)} / ${fmtNum(total)}`;
+        }
+        if (unique !== null && unique !== undefined) {
+          return `${fmtNum(count)} (${label} ${fmtNum(unique)})`;
+        }
+        return fmtNum(count);
+      }
+      function stageBox(title, stateText, tone) {
+        let border = "border-[var(--card-border)] opacity-75";
+        let tc = "text-[var(--muted-foreground)]";
+        if (tone === "done") {
+          border = "border-[var(--success)]";
+          tc = "text-[var(--success)]";
+        } else if (tone === "active") {
+          border = "border-[var(--warning)]";
+          tc = "text-[var(--warning)]";
+        }
+        return `<div class="px-1.5 py-1 rounded bg-[var(--card)] border ${border}"><div class="${tc} font-semibold truncate">${escHtml(title)}</div><div class="text-[var(--muted-foreground)] truncate">${escHtml(stateText)}</div></div>`;
+      }
+      function badgeVars(st) {
+        if (st === "ok" || st === "success" || st === "complete") {
+          return ["bg-[var(--success)]", "border-[var(--card-border)]", "var(--success)"];
+        }
+        if (st === "warn" || st === "warning" || st === "pending") {
+          return ["bg-[var(--warning)]", "border-[var(--warning)]", "var(--warning)"];
+        }
+        if (st === "error" || st === "failed") {
+          return ["bg-[var(--error)]", "border-[var(--error)]", "var(--error)"];
+        }
+        return ["bg-[var(--primary)]", "border-[var(--card-border)]", "var(--primary)"];
+      }
+      function parseActivityJsonl(text) {
+        const rows = [];
+        for (const rawLine of String(text || "").split(/\\r?\\n/)) {
+          const line = rawLine.trim();
+          if (!line) continue;
+          try {
+            const row = JSON.parse(line);
+            if (!row || row.schema !== "parr0t.antigravity-activity-event.v1") continue;
+            if (!CAT_RE.test(String(row.stage || "")) || !CAT_RE.test(String(row.event || "")) || !CAT_RE.test(String(row.status || ""))) continue;
+            const item = {
+              timestamp_utc: String(row.timestamp_utc || "").slice(0, 40),
+              stage: row.stage,
+              event: row.event,
+              status: row.status,
+            };
+            if (row.counts && typeof row.counts === "object" && !Array.isArray(row.counts)) {
+              const cleanCounts = {};
+              for (const [k, v] of Object.entries(row.counts)) {
+                if (CAT_RE.test(k) && typeof v === "number" && Number.isInteger(v) && v >= 0) {
+                  cleanCounts[k] = v;
+                }
+              }
+              if (Object.keys(cleanCounts).length > 0) item.counts = cleanCounts;
+            }
+            rows.push(item);
+          } catch (_err) {}
+        }
+        return rows.slice(-50).reverse();
+      }
+      function renderSnapshot(snap) {
+        if (!snap || typeof snap !== "object") return;
+        currentSnap = snap;
+        const inv = snap.inventory || {};
+        const uniq = inv.unique_summary || {};
+        const uTotal = uniq.unique_source_strings;
+        const uCov = uniq.approved_unique_source_strings;
+        const covOcc = uniq.covered_occurrences_by_source_hash;
+        const activeOcc = uniq.active_occurrences !== undefined ? uniq.active_occurrences : (inv.agreed_target_count || 0);
+        const agreedDisp = fmtUnique(inv.agreed_target_count || 0, uTotal);
+        let approvedDisp = "-";
+        let covPct = 0.0;
+        if (covOcc !== null && covOcc !== undefined) {
+          approvedDisp = fmtUnique(covOcc, uCov, activeOcc, uTotal);
+          covPct = activeOcc ? Math.round((covOcc * 1000) / activeOcc) / 10 : 0.0;
+        } else if (uniq.approved_occurrences_in_active !== null && uniq.approved_occurrences_in_active !== undefined) {
+          approvedDisp = fmtUnique(uniq.approved_occurrences_in_active, uCov);
+          covPct = activeOcc ? Math.round((uniq.approved_occurrences_in_active * 1000) / activeOcc) / 10 : 0.0;
+        }
+
+        const ctxObj = snap.context_analyzer || {};
+        const ctx = ctxObj.counts || { total: 0, success: 0, error: 0, pending: 0 };
+        const ctxPct = ctx.total ? Math.round((ctx.success * 1000) / ctx.total) / 10 : 0.0;
+        const ctxSub = ctxObj.live
+          ? `(context_analyzer \\u00b7 \\uc2e4\\ud589 \\uc911 \\u00b7 \\uc2ac\\ub86f ${fmtNum(ctx.claimed || 0)} \\u00b7 \\ub300\\uae30 ${fmtNum(ctx.unclaimed !== undefined ? ctx.unclaimed : ctx.pending)} \\u00b7 \\uc624\\ub958 ${fmtNum(ctx.error)})`
+          : `(context_analyzer \\u00b7 \\ub300\\uae30 ${fmtNum(ctx.pending)} \\u00b7 \\uc624\\ub958 ${fmtNum(ctx.error)})`;
+
+        const res = snap.native_resume || { total_manifests: 0, completed_manifests: 0, incomplete_manifests: 0, by_kind: {} };
+        const byKind = res.by_kind || {};
+        const tx = byKind.translation || { total: 0, completed: 0, incomplete: 0 };
+        const rev = byKind.review || { total: 0, completed: 0, incomplete: 0 };
+        const rw = byKind.rewrite || { total: 0, completed: 0, incomplete: 0 };
+        const txPct = tx.total ? Math.round((tx.completed * 1000) / tx.total) / 10 : 0.0;
+        const revRwDone = (rev.completed || 0) + (rw.completed || 0);
+        const revRwTotal = (rev.total || 0) + (rw.total || 0);
+        const revRwPct = revRwTotal ? Math.round((revRwDone * 1000) / revRwTotal) / 10 : 0.0;
+
+        const rt = snap.native_runtime || { host: "unconfigured", transport: "unconfigured", models: {} };
+        const models = rt.models || {};
+        const sess = snap.framework_session || { mode: "unknown", revision: 0, instructions_active: false };
+        const genTs = String(snap.generated_at_utc || "");
+        const tsHhmm = genTs.length >= 16 ? genTs.slice(11, 16) : "--:--";
+        const actList = Array.isArray(snap.activity_log) ? snap.activity_log : [];
+
+        const dot = document.getElementById("dash-status-dot");
+        if (dot) dot.style.background = sess.instructions_active ? "var(--success)" : "var(--warning)";
+        const lbl = document.getElementById("dash-status-label");
+        if (lbl) lbl.textContent = `${sess.mode} \\u00b7 rev.${sess.revision} \\u00b7 ${rt.host}`;
+        const tsEl = document.getElementById("dash-updated-ts");
+        if (tsEl) tsEl.textContent = `${tsHhmm} UTC`;
+        const tabLogEl = document.getElementById("dash-log-count");
+        if (tabLogEl) tabLogEl.textContent = `\\uc791\\uc5c5 \\ub85c\\uadf8 (${actList.length})`;
+
+        const invPct = (inv.agreed_target_count || 0) > 0 ? 100.0 : 0.0;
+        const ctxDone = ctx.total > 0 && ctx.pending === 0 && ctx.error === 0;
+        const txAllDone = res.total_manifests > 0 && res.incomplete_manifests === 0;
+        const hasModels = Object.keys(models).length > 0;
+
+        const stagesGrid = document.getElementById("stages-grid");
+        if (stagesGrid) {
+          stagesGrid.innerHTML = [
+            stageBox("1. \\ubd84\\uc11d", (inv.agreed_target_count || 0) > 0 ? "\\uc644\\ub8cc" : "\\ub300\\uae30", (inv.agreed_target_count || 0) > 0 ? "done" : "pending"),
+            stageBox("2. \\ube0c\\ub9ac\\uc9c0", rt.host !== "unconfigured" ? "\\uac80\\uc99d\\ub428" : "\\ubbf8\\uc124\\uc815", rt.host !== "unconfigured" ? "done" : "pending"),
+            stageBox("3. \\uc7ac\\uac1c\\u00b7\\ub300\\uc870", ctx.total ? `${fmtNum(ctx.success)}/${fmtNum(ctx.total)}` : "\\ub300\\uae30", ctxDone ? "done" : (ctx.total ? "active" : "pending")),
+            stageBox("4. \\ud638\\uc2a4\\ud2b8\\u00b7\\ud504\\ub85c\\ube0c", hasModels ? rt.host : "\\ub300\\uae30", hasModels ? "done" : "pending"),
+            stageBox("5. \\ubc88\\uc5ed\\u00b7\\uac80\\uc218\\u00b7\\ud3f0\\ud2b8", txAllDone ? "\\uc644\\ub8cc" : (sess.instructions_active ? "\\uc9c4\\ud589 \\uc911" : "\\ub300\\uae30"), txAllDone ? "done" : (sess.instructions_active ? "active" : "pending")),
+            stageBox("6. \\uac80\\uc99d\\u00b7\\ud328\\ud0b9", "\\ub300\\uae30", "pending"),
+          ].join("");
+        }
+
+        const wsBars = document.getElementById("workstream-bars");
+        if (wsBars) {
+          wsBars.innerHTML = `
+            <div>
+              <div class="flex justify-between mb-0.5">
+                <span class="font-medium text-[var(--foreground)]">1. \\uc778\\ubca4\\ud1a0\\ub9ac \\uac8c\\uc774\\ud2b8 <span class="text-[var(--muted-foreground)]">(\\uc740\\ud1f4 ${fmtNum(inv.retired_count)} \\u00b7 display_skip ${fmtNum(inv.unresolved_display_dependencies)})</span></span>
+                <span class="font-mono tabular-nums text-[var(--success)]">${escHtml(agreedDisp)} \\u00b7 ${invPct.toFixed(0)}%</span>
+              </div>
+              <div class="w-full h-1.5 rounded-full bg-[var(--card)] border border-[var(--card-border)] overflow-hidden"><div class="h-full bg-[var(--success)]" style="width: ${invPct}%"></div></div>
+            </div>
+            <div>
+              <div class="flex justify-between mb-0.5">
+                <span class="font-medium text-[var(--foreground)]">2. \\uc2b9\\uc778 \\uc6d0\\ubb38 \\ucee4\\ubc84\\ub9ac\\uc9c0 <span class="text-[var(--muted-foreground)]">(\\uc911\\ubcf5 \\uc81c\\uac70 \\uae30\\uc900 \\ubcd1\\uae30)</span></span>
+                <span class="font-mono tabular-nums text-[var(--foreground)]">${escHtml(approvedDisp)} \\u00b7 ${covPct}%</span>
+              </div>
+              <div class="w-full h-1.5 rounded-full bg-[var(--card)] border border-[var(--card-border)] overflow-hidden"><div class="h-full bg-[var(--chart-1)]" style="width: ${covPct}%"></div></div>
+            </div>
+            <div>
+              <div class="flex justify-between mb-0.5">
+                <span class="font-medium text-[var(--foreground)]">3. \\ubb38\\ub9e5 \\ubd84\\uc11d <span class="text-[var(--muted-foreground)]">${escHtml(ctxSub)}</span></span>
+                <span class="font-mono tabular-nums text-[var(--foreground)]">${fmtNum(ctx.success)} / ${fmtNum(ctx.total)} \\uccad\\ud06c \\u00b7 ${ctxPct}%</span>
+              </div>
+              <div class="w-full h-1.5 rounded-full bg-[var(--card)] border border-[var(--card-border)] overflow-hidden"><div class="h-full bg-[var(--chart-2)]" style="width: ${ctxPct}%"></div></div>
+            </div>
+            <div>
+              <div class="flex justify-between mb-0.5">
+                <span class="font-medium text-[var(--foreground)]">4. \\ubc88\\uc5ed \\ub9e4\\ub2c8\\ud398\\uc2a4\\ud2b8 <span class="text-[var(--muted-foreground)]">(\\ubbf8\\uc644\\ub8cc ${fmtNum(tx.incomplete)}\\uac74)</span></span>
+                <span class="font-mono tabular-nums text-[var(--foreground)]">${fmtNum(tx.completed)} / ${fmtNum(tx.total)} \\ub9e4\\ub2c8\\ud398\\uc2a4\\ud2b8 \\u00b7 ${txPct}%</span>
+              </div>
+              <div class="w-full h-1.5 rounded-full bg-[var(--card)] border border-[var(--card-border)] overflow-hidden"><div class="h-full bg-[var(--chart-3)]" style="width: ${txPct}%"></div></div>
+            </div>
+            <div>
+              <div class="flex justify-between mb-0.5">
+                <span class="font-medium text-[var(--foreground)]">5. \\uac80\\uc218 \\u00b7 \\uc7ac\\uc791\\uc131 \\ub204\\uc801 <span class="text-[var(--muted-foreground)]">(review ${fmtNum(rev.completed)}/${fmtNum(rev.total)} \\u00b7 rewrite ${fmtNum(rw.completed)}/${fmtNum(rw.total)})</span></span>
+                <span class="font-mono tabular-nums text-[var(--foreground)]">${fmtNum(revRwDone)} / ${fmtNum(revRwTotal)} \\ub9e4\\ub2c8\\ud398\\uc2a4\\ud2b8 \\u00b7 ${revRwPct}%</span>
+              </div>
+              <div class="w-full h-1.5 rounded-full bg-[var(--card)] border border-[var(--card-border)] overflow-hidden"><div class="h-full bg-[var(--chart-4)]" style="width: ${revRwPct}%"></div></div>
+            </div>
+            <div class="grid grid-cols-2 gap-2 pt-0.5">
+              <div>
+                <div class="flex justify-between mb-0.5"><span class="font-medium text-[var(--foreground)]">6. \\ud3f0\\ud2b8 \\u00b7 \\uae00\\ub9ac\\ud504</span><span class="font-mono tabular-nums text-[var(--muted-foreground)]">\\ub300\\uae30</span></div>
+                <div class="w-full h-1.5 rounded-full bg-[var(--card)] border border-[var(--card-border)] overflow-hidden"><div class="h-full bg-[var(--chart-5)]" style="width: 0%"></div></div>
+              </div>
+              <div>
+                <div class="flex justify-between mb-0.5"><span class="font-medium text-[var(--foreground)]">7. \\uac80\\uc99d \\u00b7 \\ub85c\\uceec \\ud328\\ud0b9</span><span class="font-mono tabular-nums text-[var(--muted-foreground)]">\\ub300\\uae30</span></div>
+                <div class="w-full h-1.5 rounded-full bg-[var(--card)] border border-[var(--card-border)] overflow-hidden"><div class="h-full bg-[var(--chart-6)]" style="width: 0%"></div></div>
+              </div>
+            </div>`;
+        }
+
+        const recentEl = document.getElementById("recent-logs-strip");
+        if (recentEl) {
+          recentEl.innerHTML = actList.slice(0, 3).map((ev) => {
+            const [, , cVar] = badgeVars(ev.status);
+            const cnt = ev.counts ? ` ${escHtml(JSON.stringify(ev.counts))}` : "";
+            const hhmm = String(ev.timestamp_utc || "").slice(11, 16);
+            return `<div class="flex items-center gap-2 truncate"><span class="text-[${cVar}]">[${escHtml(hhmm)}]</span><span>${escHtml(String(ev.stage || "").toUpperCase())}</span><span class="text-[var(--foreground)] truncate">${escHtml(ev.event)}${cnt}</span></div>`;
+          }).join("") || '<div class="text-[var(--muted-foreground)]">\\uae30\\ub85d\\ub41c \\uc791\\uc5c5 \\ub85c\\uadf8\\uac00 \\uc5c6\\uc2b5\\ub2c8\\ub2e4.</div>';
+        }
+
+        const dHdr = document.getElementById("details-pass-header");
+        if (dHdr) dHdr.textContent = `\\ud328\\uc2a4 \\uc720\\ud615\\ubcc4 \\uc9c4\\ud589 \\ud604\\ud669 (\\ucd1d ${fmtNum(res.completed_manifests)} / ${fmtNum(res.total_manifests)} \\ub9e4\\ub2c8\\ud398\\uc2a4\\ud2b8 \\uc644\\ub8cc)`;
+        const dSum = document.getElementById("details-pass-summary");
+        if (dSum) dSum.textContent = `tx ${tx.completed}/${tx.total} \\u00b7 rev ${rev.completed}/${rev.total} \\u00b7 rw ${rw.completed}/${rw.total}`;
+        const dBars = document.getElementById("details-kind-bars");
+        if (dBars) {
+          const kindColors = { translation: "var(--chart-1)", review: "var(--chart-2)", rewrite: "var(--chart-3)" };
+          dBars.innerHTML = Object.keys(byKind).sort().map((kind) => {
+            const b = byKind[kind];
+            const p = b.total ? Math.round((b.completed * 1000) / b.total) / 10 : 0.0;
+            return `<div><div class="flex justify-between mb-0.5"><span class="text-[var(--foreground)] truncate">${escHtml(kind)}</span><span class="font-mono tabular-nums text-[var(--foreground)]">${fmtNum(b.completed)} / ${fmtNum(b.total)} (${p}%) \\u00b7 \\uc794\\uc5ec ${fmtNum(b.incomplete)}</span></div><div class="w-full h-1.5 rounded-full bg-[var(--card)] border border-[var(--card-border)] overflow-hidden"><div class="h-full" style="width: ${p}%; background: ${kindColors[kind] || "var(--chart-4)"}"></div></div></div>`;
+          }).join("") || '<div class="text-[var(--muted-foreground)]">\\uc9c4\\ud589 \\uc911\\uc778 \\ub124\\uc774\\ud2f0\\ube0c \\ubc30\\uce58\\uac00 \\uc5c6\\uc2b5\\ub2c8\\ub2e4.</div>';
+        }
+
+        const logsCountEl = document.getElementById("logs-total-count");
+        if (logsCountEl) logsCountEl.textContent = `\\ucd1d ${actList.length}\\uac74`;
+        const fullLogsEl = document.getElementById("full-logs-list");
+        if (fullLogsEl) {
+          const prevScroll = fullLogsEl.scrollTop;
+          fullLogsEl.innerHTML = actList.map((ev) => {
+            const [bgCls, bdrCls] = badgeVars(ev.status);
+            const cnt = ev.counts ? ` \\u00b7 ${escHtml(JSON.stringify(ev.counts))}` : "";
+            const hhmm = String(ev.timestamp_utc || "").slice(11, 16);
+            return `<div class="px-2 py-1 rounded bg-[var(--card)] border ${bdrCls} flex items-start gap-2"><span class="text-[var(--muted-foreground)] shrink-0">${escHtml(hhmm)}</span><span class="px-1 rounded ${bgCls} text-[var(--primary-foreground)] shrink-0">${escHtml(String(ev.status || "").toUpperCase())}</span><span class="text-[var(--foreground)]">${escHtml(ev.stage)} \\u00b7 ${escHtml(ev.event)}${cnt}</span></div>`;
+          }).join("") || '<div class="px-2 py-1 rounded bg-[var(--card)] border border-[var(--card-border)] text-[var(--muted-foreground)]">\\uae30\\ub85d\\ub41c \\uc791\\uc5c5 \\ub85c\\uadf8\\uac00 \\uc5c6\\uc2b5\\ub2c8\\ub2e4.</div>';
+          fullLogsEl.scrollTop = prevScroll;
+        }
+      }
+
+      function bust(u) {
+        return u + (u.indexOf("?") >= 0 ? "&" : "?") + "_t=" + Date.now();
+      }
+      async function fetchFirstText(urls) {
+        for (const url of urls) {
+          if (!url) continue;
+          try {
+            const res = await fetch(bust(url), { cache: "no-store" });
+            if (res.ok) return await res.text();
+          } catch (_err) {}
+        }
+        return null;
+      }
+      let polling = false;
+      async function pollOnce() {
+        if (polling) return;
+        polling = true;
+        try {
+          const [stateText, logText] = await Promise.all([
+            fetchFirstText([cfg.stateUrl, cfg.apiUrl]),
+            fetchFirstText([cfg.logUrl, cfg.apiLogsUrl]),
+          ]);
+          let updated = false;
+          let nextSnap = Object.assign({}, currentSnap);
+          if (stateText) {
+            try {
+              const parsed = JSON.parse(stateText);
+              if (parsed && parsed.schema === "parr0t.antigravity-dashboard.v1") {
+                nextSnap = parsed;
+                updated = true;
+              }
+            } catch (_err) {}
+          }
+          if (logText !== null) {
+            const parsedLogs = parseActivityJsonl(logText);
+            if (parsedLogs.length > 0) {
+              nextSnap.activity_log = parsedLogs;
+              updated = true;
+            }
+          }
+          const badge = document.getElementById("dash-sync-badge");
+          if (updated) {
+            renderSnapshot(nextSnap);
+            if (badge && cfg.pollMs > 0) {
+              badge.textContent = `LIVE \\u00b7 ${Math.max(1, Math.round(cfg.pollMs / 1000))}s`;
+              badge.style.color = "var(--success)";
+            }
+          } else if (badge && cfg.pollMs > 0) {
+            badge.textContent = "OFFLINE";
+            badge.style.color = "var(--muted-foreground)";
+          }
+        } finally {
+          polling = false;
+        }
+      }
+
+      const refBtn = document.getElementById("btn-refresh");
+      if (refBtn) refBtn.addEventListener("click", pollOnce);
+      if (cfg.pollMs > 0) {
+        pollOnce();
+        setInterval(pollOnce, cfg.pollMs);
+      }
+    })();
+  </script>"""
+
     return f"""<!DOCTYPE html>
 <html lang="ko">
 <head>
@@ -731,26 +1169,28 @@ def _render_html(snapshot: dict[str, Any]) -> str:
   <div class="py-2 space-y-2.5 text-xs">
     <div class="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[var(--card-border)]">
       <div class="flex items-center gap-2">
-        <span class="inline-block w-2 h-2 rounded-full" style="background: {status_color}"></span>
+        <span id="dash-status-dot" class="inline-block w-2 h-2 rounded-full" style="background: {status_color}"></span>
         <span class="font-semibold text-sm text-[var(--foreground)]">Parr0t 현지화 대시보드</span>
-        <span class="px-2 py-0.5 rounded bg-[var(--card)] border border-[var(--card-border)] text-[var(--muted-foreground)] font-medium">{html.escape(status_label)} · {html.escape(rt['host'])}</span>
+        <span id="dash-status-label" class="px-2 py-0.5 rounded bg-[var(--card)] border border-[var(--card-border)] text-[var(--muted-foreground)] font-medium">{html.escape(status_label)} · {html.escape(rt['host'])}</span>
       </div>
       <div class="flex items-center gap-2">
-        <span class="font-mono tabular-nums text-[var(--muted-foreground)]">{html.escape(ts_hhmm)} UTC</span>
+        <span id="dash-sync-badge" class="px-1.5 py-0.5 rounded bg-[var(--card)] border border-[var(--card-border)] font-mono tabular-nums text-[var(--muted-foreground)]">{html.escape(sync_label)}</span>
+        <button type="button" id="btn-refresh" title="지금 새로고침" class="px-1.5 py-0.5 rounded bg-[var(--card)] border border-[var(--card-border)] text-[var(--muted-foreground)] hover:text-[var(--foreground)]">↻</button>
+        <span id="dash-updated-ts" class="font-mono tabular-nums text-[var(--muted-foreground)]">{html.escape(ts_hhmm)} UTC</span>
         <div class="inline-flex rounded bg-[var(--card)] border border-[var(--card-border)] p-0.5 gap-0.5" role="tablist">
           <button type="button" data-tab="overview" class="tab-btn px-2 py-0.5 rounded font-medium bg-[var(--primary)] text-[var(--primary-foreground)]">전체 진행도</button>
           <button type="button" data-tab="details" class="tab-btn px-2 py-0.5 rounded font-medium text-[var(--muted-foreground)]">상세 · 모델</button>
-          <button type="button" data-tab="logs" class="tab-btn px-2 py-0.5 rounded font-medium text-[var(--muted-foreground)]">작업 로그 ({len(act_list)})</button>
+          <button type="button" id="dash-log-count" data-tab="logs" class="tab-btn px-2 py-0.5 rounded font-medium text-[var(--muted-foreground)]">작업 로그 ({len(act_list)})</button>
         </div>
       </div>
     </div>
 
     <div id="panel-overview" class="space-y-2.5">
-      <div class="grid grid-cols-6 gap-1">
+      <div id="stages-grid" class="grid grid-cols-6 gap-1">
         {stages_html}
       </div>
 
-      <div class="space-y-1.5 pt-1 border-t border-[var(--card-border)]">
+      <div id="workstream-bars" class="space-y-1.5 pt-1 border-t border-[var(--card-border)]">
         <div>
           <div class="flex justify-between mb-0.5">
             <span class="font-medium text-[var(--foreground)]">1. 인벤토리 게이트 <span class="text-[var(--muted-foreground)]">(은퇴 {inv['retired_count']:,} · display_skip {inv['unresolved_display_dependencies']:,})</span></span>
@@ -828,7 +1268,7 @@ def _render_html(snapshot: dict[str, Any]) -> str:
           <span class="font-semibold text-[var(--foreground)]">최근 작업 로그</span>
           <button type="button" id="jump-logs" class="text-[var(--link)] hover:underline">전체 로그 보기 →</button>
         </div>
-        <div class="space-y-0.5 font-mono text-[var(--muted-foreground)]">
+        <div id="recent-logs-strip" class="space-y-0.5 font-mono text-[var(--muted-foreground)]">
           {recent_strip_html}
         </div>
       </div>
@@ -837,15 +1277,17 @@ def _render_html(snapshot: dict[str, Any]) -> str:
     <div id="panel-details" class="hidden space-y-2.5">
       <div class="space-y-1.5">
         <div class="flex items-center justify-between">
-          <span class="font-semibold text-[var(--foreground)]">패스 유형별 진행 현황 (총 {res['completed_manifests']:,} / {res['total_manifests']:,} 매니페스트 완료)</span>
-          <span class="font-mono tabular-nums text-[var(--muted-foreground)]">tx {tx['completed']}/{tx['total']} · rev {rev['completed']}/{rev['total']} · rw {rw['completed']}/{rw['total']}</span>
+          <span id="details-pass-header" class="font-semibold text-[var(--foreground)]">패스 유형별 진행 현황 (총 {res['completed_manifests']:,} / {res['total_manifests']:,} 매니페스트 완료)</span>
+          <span id="details-pass-summary" class="font-mono tabular-nums text-[var(--muted-foreground)]">tx {tx['completed']}/{tx['total']} · rev {rev['completed']}/{rev['total']} · rw {rw['completed']}/{rw['total']}</span>
         </div>
+        <div id="details-kind-bars" class="space-y-1.5">
         {kind_bars_html}
+        </div>
       </div>
 
       <div class="pt-2 border-t border-[var(--card-border)] space-y-1">
-        <div class="font-semibold text-[var(--foreground)]">역할별 모델 매핑 ({html.escape(rt['host'])} · {html.escape(rt['transport'])})</div>
-        <div class="grid grid-cols-2 gap-1.5">
+        <div id="details-models-title" class="font-semibold text-[var(--foreground)]">역할별 모델 매핑 ({html.escape(rt['host'])} · {html.escape(rt['transport'])})</div>
+        <div id="details-model-grid" class="grid grid-cols-2 gap-1.5">
           {model_grid_html}
         </div>
       </div>
@@ -854,38 +1296,17 @@ def _render_html(snapshot: dict[str, Any]) -> str:
     <div id="panel-logs" class="hidden space-y-1.5">
       <div class="flex items-center justify-between">
         <span class="font-semibold text-[var(--foreground)]">제어 평면 작업 로그 (메타데이터 전용 · 최신순)</span>
-        <span class="font-mono tabular-nums text-[var(--muted-foreground)]">총 {len(act_list)}건</span>
+        <span id="logs-total-count" class="font-mono tabular-nums text-[var(--muted-foreground)]">총 {len(act_list)}건</span>
       </div>
-      <div class="max-h-64 overflow-y-auto pr-1 space-y-1 font-mono">
+      <div id="full-logs-list" class="max-h-64 overflow-y-auto pr-1 space-y-1 font-mono">
         {full_logs_html}
       </div>
     </div>
   </div>
 
-  <script>
-    (function () {{
-      const buttons = document.querySelectorAll(".tab-btn");
-      const panels = {{
-        overview: document.getElementById("panel-overview"),
-        details: document.getElementById("panel-details"),
-        logs: document.getElementById("panel-logs"),
-      }};
-      function activate(name) {{
-        Object.keys(panels).forEach((key) => {{
-          panels[key].classList.toggle("hidden", key !== name);
-        }});
-        buttons.forEach((btn) => {{
-          const active = btn.dataset.tab === name;
-          btn.classList.toggle("bg-[var(--primary)]", active);
-          btn.classList.toggle("text-[var(--primary-foreground)]", active);
-          btn.classList.toggle("text-[var(--muted-foreground)]", !active);
-        }});
-      }}
-      buttons.forEach((btn) => btn.addEventListener("click", () => activate(btn.dataset.tab)));
-      const jump = document.getElementById("jump-logs");
-      if (jump) jump.addEventListener("click", () => activate("logs"));
-    }})();
-  </script>
+  <script id="initial-snapshot" type="application/json">{snapshot_json}</script>
+  <script id="dash-config" type="application/json">{config_json}</script>
+  {client_script}
 </body>
 </html>
 """
@@ -956,6 +1377,13 @@ def render_progress_dashboard(
     *,
     html_out: Path | None = None,
     md_out: Path | None = None,
+    state_out: Path | None = None,
+    log_out: Path | None = None,
+    state_url: str | None = None,
+    log_url: str | None = None,
+    api_url: str | None = None,
+    api_logs_url: str | None = None,
+    poll_ms: int = 15000,
     refresh_unique: bool = False,
     approved_binding: Path | None = None,
     resume_override: dict[str, Any] | None = None,
@@ -969,11 +1397,21 @@ def render_progress_dashboard(
         approved_binding=approved_binding,
         resume_override=resume_override,
     )
+    target_state, target_log = _write_dashboard_state_and_log(
+        root, snapshot, state_out=state_out, log_out=log_out
+    )
     default_html = root / DEFAULT_HTML_RELATIVE
     default_md = root / DEFAULT_MD_RELATIVE
     target_html = html_out.resolve() if html_out is not None else default_html
     target_md = md_out.resolve() if md_out is not None else default_md
-    rendered_html = _render_html(snapshot)
+    rendered_html = _render_html(
+        snapshot,
+        state_url=state_url,
+        log_url=log_url,
+        api_url=api_url,
+        api_logs_url=api_logs_url,
+        poll_ms=poll_ms,
+    )
     rendered_md = _render_markdown(snapshot)
     _atomic_write_text(target_html, rendered_html)
     _atomic_write_text(target_md, rendered_md)
@@ -987,6 +1425,8 @@ def render_progress_dashboard(
         "snapshot": snapshot,
         "html_path": str(target_html),
         "markdown_path": str(target_md),
+        "state_path": str(target_state),
+        "log_path": str(target_log),
     }
 
 
@@ -1018,80 +1458,152 @@ def _context_receipt_task_id(root: Path) -> str | None:
 def watch_progress_dashboard(
     work_dir: Path,
     *,
+    state_out: Path | None = None,
+    log_out: Path | None = None,
     html_out: Path | None = None,
     md_out: Path | None = None,
     interval_seconds: float = 15.0,
     resume_refresh_seconds: float = 60.0,
     max_ticks: int = 0,
+    serve_http: bool = False,
+    http_port: int = 0,
+    on_start: Callable[[dict[str, Any]], None] | None = None,
     on_first_tick: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
-    """Silently refresh workspace/artifact dashboards in-place without chat notifications."""
-    if interval_seconds < 0 or resume_refresh_seconds < 0 or max_ticks < 0:
+    """Silently refresh dedicated state/log files in-place without rewriting HTML/MD artifacts."""
+    if interval_seconds < 0 or resume_refresh_seconds < 0 or max_ticks < 0 or http_port < 0:
         raise ConfigurationError("E_ANTIGRAVITY_WATCH_ARGS_INVALID")
     root = work_dir.resolve()
+    default_state = root / DASHBOARD_STATE_RELATIVE
+    default_log = root / ACTIVITY_LOG_RELATIVE
+    target_state = state_out.resolve() if state_out is not None else default_state
+    target_log = log_out.resolve() if log_out is not None else default_log
+
+    if not default_state.is_file():
+        _atomic_write_json(default_state, {"schema": DASHBOARD_SCHEMA, "status": "initializing"})
+    if target_state != default_state and not target_state.is_file():
+        _atomic_write_text(target_state, default_state.read_text(encoding="utf-8", errors="replace"))
+    default_log.parent.mkdir(parents=True, exist_ok=True)
+    if not default_log.exists():
+        default_log.write_text("", encoding="utf-8")
+    if target_log != default_log and not target_log.exists():
+        _atomic_write_text(target_log, default_log.read_text(encoding="utf-8", errors="replace"))
+
+    server: _DashboardDataServer | None = None
+    api_url = ""
+    logs_url = ""
+    if serve_http:
+        token = secrets.token_urlsafe(24)
+        server = _DashboardDataServer(target_state, target_log, token, port=http_port)
+        port = int(server.server_address[1])
+        api_url = f"http://127.0.0.1:{port}/api/state?token={token}"
+        logs_url = f"http://127.0.0.1:{port}/api/logs?token={token}"
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+    if on_start is not None:
+        start_payload: dict[str, Any] = {
+            "schema": DASHBOARD_WATCH_SCHEMA,
+            "status": "watching",
+            "state_path": str(target_state),
+            "log_path": str(target_log),
+        }
+        if serve_http:
+            start_payload["api_url"] = api_url
+            start_payload["logs_url"] = logs_url
+        on_start(start_payload)
+
     last_logged_counts = _latest_live_context_counts(root)
     cached_resume: dict[str, Any] | None = None
     last_resume_ts = 0.0
     tick = 0
-    rendered: dict[str, Any] = {}
+    rendered_paths: dict[str, str] = {}
 
-    while True:
-        tick_start = time.monotonic()
-        tick += 1
-        if cached_resume is None or (tick_start - last_resume_ts) >= resume_refresh_seconds:
-            cached_resume = _native_resume_aggregates(root)
-            last_resume_ts = tick_start
+    try:
+        while True:
+            tick_start = time.monotonic()
+            tick += 1
+            if cached_resume is None or (tick_start - last_resume_ts) >= resume_refresh_seconds:
+                cached_resume = _native_resume_aggregates(root)
+                last_resume_ts = tick_start
 
-        live_ctx = _live_context_analyzer_section(root, _context_receipt_task_id(root))
-        if live_ctx is not None:
-            ctx_counts = live_ctx["counts"]
-            live_counts = {
-                "committed": int(ctx_counts.get("success", 0)),
-                "claimed": int(ctx_counts.get("claimed", 0)),
-                "failed": int(ctx_counts.get("failed", 0)),
-                "unclaimed": int(ctx_counts.get("unclaimed", 0)),
-                "total": int(ctx_counts.get("total", 0)),
-            }
-            if live_counts != last_logged_counts:
-                attempt_num = live_ctx.get("attempt", 0)
-                event_name = f"attempt_{attempt_num}_live_progress" if attempt_num else "live_progress"
-                record_activity_event(
-                    root,
-                    stage="context_analyzer",
-                    event=event_name,
-                    status="info",
-                    counts=live_counts,
-                )
-                last_logged_counts = live_counts
+            live_ctx = _live_context_analyzer_section(root, _context_receipt_task_id(root))
+            if live_ctx is not None:
+                ctx_counts = live_ctx["counts"]
+                live_counts = {
+                    "committed": int(ctx_counts.get("success", 0)),
+                    "claimed": int(ctx_counts.get("claimed", 0)),
+                    "failed": int(ctx_counts.get("failed", 0)),
+                    "unclaimed": int(ctx_counts.get("unclaimed", 0)),
+                    "total": int(ctx_counts.get("total", 0)),
+                }
+                if live_counts != last_logged_counts:
+                    attempt_num = live_ctx.get("attempt", 0)
+                    event_name = f"attempt_{attempt_num}_live_progress" if attempt_num else "live_progress"
+                    record_activity_event(
+                        root,
+                        stage="context_analyzer",
+                        event=event_name,
+                        status="info",
+                        counts=live_counts,
+                    )
+                    last_logged_counts = live_counts
 
-        rendered = render_progress_dashboard(
-            root,
-            html_out=html_out,
-            md_out=md_out,
-            resume_override=cached_resume,
-            also_write_default=True,
-        )
-        if tick == 1 and on_first_tick is not None:
-            on_first_tick(
-                {
+            snapshot = build_dashboard_snapshot(root, resume_override=cached_resume)
+            target_state, target_log = _write_dashboard_state_and_log(
+                root, snapshot, state_out=state_out, log_out=log_out
+            )
+            if html_out is not None or md_out is not None:
+                if html_out is not None:
+                    t_html = html_out.resolve()
+                    _atomic_write_text(
+                        t_html,
+                        _render_html(
+                            snapshot,
+                            api_url=api_url or None,
+                            api_logs_url=logs_url or None,
+                            poll_ms=max(1000, int(round(interval_seconds * 1000))),
+                        ),
+                    )
+                    rendered_paths["html_path"] = str(t_html)
+                if md_out is not None:
+                    t_md = md_out.resolve()
+                    _atomic_write_text(t_md, _render_markdown(snapshot))
+                    rendered_paths["markdown_path"] = str(t_md)
+
+            if tick == 1 and on_first_tick is not None:
+                first_payload: dict[str, Any] = {
                     "schema": DASHBOARD_WATCH_SCHEMA,
                     "status": "watching",
                     "ticks": tick,
-                    "html_path": rendered["html_path"],
-                    "markdown_path": rendered["markdown_path"],
+                    "state_path": str(target_state),
+                    "log_path": str(target_log),
                 }
-            )
-        if max_ticks > 0 and tick >= max_ticks:
-            break
-        elapsed = time.monotonic() - tick_start
-        sleep_for = max(0.0, interval_seconds - elapsed)
-        if sleep_for > 0:
-            time.sleep(sleep_for)
+                if api_url:
+                    first_payload["api_url"] = api_url
+                    first_payload["logs_url"] = logs_url
+                on_first_tick(first_payload)
 
-    return {
+            if max_ticks > 0 and tick >= max_ticks:
+                break
+            elapsed = time.monotonic() - tick_start
+            sleep_for = max(0.0, interval_seconds - elapsed)
+            if sleep_for > 0:
+                time.sleep(sleep_for)
+    finally:
+        if server is not None:
+            server.shutdown()
+            server.server_close()
+
+    out: dict[str, Any] = {
         "schema": DASHBOARD_WATCH_SCHEMA,
         "status": "complete",
         "ticks": tick,
-        "html_path": rendered.get("html_path", ""),
-        "markdown_path": rendered.get("markdown_path", ""),
+        "state_path": str(target_state),
+        "log_path": str(target_log),
     }
+    if api_url:
+        out["api_url"] = api_url
+        out["logs_url"] = logs_url
+    out.update(rendered_paths)
+    return out

@@ -20,14 +20,16 @@ sessions so OMP and Codex execution paths remain untouched while supporting:
      `status` and attaches `inventory_gate.unique_summary` only on a cache hit.
    - `record_activity_event` appends strictly categorical, text-free milestones
      to `.game-l10n/native/antigravity-activity.jsonl`.
-   - `render-progress-dashboard` renders a self-contained HTML dashboard and
-     Markdown activity report displaying occurrence counts alongside
-     deduplicated unique counts in parentheses (`N (unique M)` /
+   - `render-progress-dashboard` renders a static HTML dashboard shell (which
+     can poll external state JSON and JSONL log files client-side without
+     artifact rewrites) and Markdown summary displaying occurrence counts
+     alongside deduplicated unique counts in parentheses (`N (unique M)` /
      `N / T (unique M / U)`), surfacing live active `context_analyzer` claim
      counts whenever an active relay supersedes `receipt.json`.
-   - `watch-progress-dashboard` runs a silent in-place background loop (default
-     15s interval) that logs changed aggregate milestones and overwrites target
-     dashboard artifacts atomically without posting chat UI messages per tick.
+   - `watch-progress-dashboard` runs a silent background loop (default 15s
+     interval, optional loopback `/api/state` & `/api/logs` HTTP server) that
+     updates ONLY dedicated state JSON and JSONL activity log files without
+     overwriting HTML/Markdown artifacts or posting chat UI notifications.
 
 All outputs adhere strictly to the text-free privacy boundary: zero source
 text, translations, target IDs, per-string digests, or game file paths are
