@@ -216,3 +216,68 @@ class HeldApprovalTests(unittest.TestCase):
                 target_language="en", engine_controls=re.compile(r"\\!"), glossary=[])
             self.assertEqual(rejected["targets_without_validated_alternative"], 1)
             self.assertEqual({path: path.read_bytes() for path in originals}, originals)
+
+    def test_cli_accepts_attested_context_workset_subset_and_rejects_mismatched_source(self):
+        import argparse
+        import contextlib
+        import io
+        from unittest.mock import patch
+        from game_l10n.cli import cmd_prepare_held_approval_confirmation
+        from game_l10n.coverage import save_inventory_attestation
+        from game_l10n.errors import ConfigurationError
+        from tests.test_coverage import write_inventory
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            config, segment, row, accepted, source, _ = self.fixture(root)
+            config["coverage"] = {"require_independent_inventory": True}
+            (root / "game-l10n.json").write_text(json.dumps(config), encoding="utf-8")
+            (root / "context").mkdir(parents=True, exist_ok=True)
+            (root / "context/glossary.json").write_text("[]", encoding="utf-8")
+            extra = Segment("synthetic-extra", "Other inventory entry")
+            primary, independent = root / "primary.json", root / "independent.json"
+            for path, method in ((primary, "primary"), (independent, "independent")):
+                write_inventory(path, method, [asdict(segment), asdict(extra)], declared_complete=True)
+            save_inventory_attestation(root, primary, independent)
+
+            args = argparse.Namespace(
+                workspace=str(root),
+                input="source.json",
+                accepted="batches/legacy/accepted.json",
+                records=1,
+                lineage_manifest=[],
+                user_requested=True,
+            )
+            with patch("game_l10n.cli.load_config", return_value=config), \
+                    patch("game_l10n.cli.require_sdk_activation", return_value={"status": "selected"}), \
+                    patch("game_l10n.cli.language_binding", return_value={"target_language": "en"}), \
+                    patch("game_l10n.cli._reviewed_text_engine_controls", return_value=re.compile(r"\\!")):
+                stdout = io.StringIO()
+                with contextlib.redirect_stdout(stdout):
+                    code = cmd_prepare_held_approval_confirmation(args)
+                self.assertEqual(code, 0)
+                payload = json.loads(stdout.getvalue())
+                self.assertEqual(payload["queued"], 1)
+
+                bad_source = root / "bad-source.json"
+                bad_seg = replace(segment, source="Tampered source text")
+                bad_source.write_text(json.dumps({
+                    "schema": "parr0t.context-qualified-workset.v1",
+                    "adjacency": "bound",
+                    "segments": [asdict(bad_seg)],
+                }), encoding="utf-8")
+                bad_args = argparse.Namespace(**{**vars(args), "input": "bad-source.json"})
+                with self.assertRaisesRegex(ConfigurationError, "E_HELD_APPROVAL_CONFIRMATION_SCOPE"):
+                    cmd_prepare_held_approval_confirmation(bad_args)
+
+                unknown_source = root / "unknown-source.json"
+                unknown_seg = Segment("not-in-primary", segment.source)
+                unknown_source.write_text(json.dumps({
+                    "schema": "parr0t.context-qualified-workset.v1",
+                    "adjacency": "bound",
+                    "segments": [asdict(unknown_seg)],
+                }), encoding="utf-8")
+                unknown_args = argparse.Namespace(**{**vars(args), "input": "unknown-source.json"})
+                with self.assertRaisesRegex(ConfigurationError, "E_HELD_APPROVAL_CONFIRMATION_SCOPE"):
+                    cmd_prepare_held_approval_confirmation(unknown_args)
+

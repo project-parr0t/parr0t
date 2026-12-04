@@ -4075,7 +4075,28 @@ def cmd_prepare_held_approval_confirmation(args: argparse.Namespace) -> int:
     config = load_config(work_dir)
     activation = require_sdk_activation(work_dir, config)
     source = _path_in_workspace(work_dir, args.input, must_exist=True)
-    require_inventory_attestation(work_dir, source, config=config)
+    try:
+        payload = json.loads(source.read_bytes())
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        payload = None
+    state_path = work_dir / ".game-l10n" / "inventory-attestation.json"
+    if (isinstance(payload, dict) and payload.get("schema") == "parr0t.context-qualified-workset.v1"
+            and payload.get("adjacency") == "bound" and state_path.is_file()):
+        try:
+            primary_value = json.loads(state_path.read_text(encoding="utf-8")).get("primary_path")
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            primary_value = None
+        if not isinstance(primary_value, str) or not primary_value:
+            require_inventory_attestation(work_dir, source, config=config)
+        else:
+            primary = Path(primary_value)
+            require_inventory_attestation(work_dir, primary, config=config)
+            primary_sources = {segment.id: segment.source for segment in read_segments(primary)}
+            for segment in read_segments(source):
+                if primary_sources.get(segment.id) != segment.source:
+                    raise ConfigurationError("E_HELD_APPROVAL_CONFIRMATION_SCOPE")
+    else:
+        require_inventory_attestation(work_dir, source, config=config)
     result = prepare_held_approval_confirmation(
         work_dir, source, _path_in_workspace(work_dir, args.accepted, must_exist=True),
         expected_records=args.records, config=config, user_requested=True,
