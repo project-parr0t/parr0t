@@ -587,7 +587,7 @@ class OpenCodexNativeHost:
         for attempt in range(retries + 1):
             req = urllib.request.Request(url, data=body, headers=self._headers(), method=method)
             try:
-                with urllib.request.urlopen(req, timeout=None) as resp:
+                with urllib.request.urlopen(req, timeout=420.0) as resp:
                     raw = resp.read().decode("utf-8")
                 data = json.loads(raw)
                 if not isinstance(data, dict):
@@ -651,6 +651,7 @@ class OpenCodexNativeHost:
         *,
         on_delta: Callable[[str, str], None] | None = None,
         retries: int = 3,
+        max_stream_seconds: float = 420.0,
     ) -> dict[str, Any]:
         url = self.endpoint + "/responses"
         stream_payload = {**payload, "stream": True}
@@ -661,7 +662,8 @@ class OpenCodexNativeHost:
             req = urllib.request.Request(url, data=body, headers=headers, method="POST")
             received_any_event = False
             try:
-                with urllib.request.urlopen(req, timeout=300.0) as resp:
+                stream_started = time.monotonic()
+                with urllib.request.urlopen(req, timeout=180.0) as resp:
                     ctype = str(resp.headers.get("Content-Type", "")).lower()
                     if "text/event-stream" not in ctype:
                         raw = resp.read().decode("utf-8")
@@ -727,6 +729,8 @@ class OpenCodexNativeHost:
 
                     data_lines: list[str] = []
                     for raw_line in resp:
+                        if (time.monotonic() - stream_started) > max_stream_seconds:
+                            raise ValueError("E_NATIVE_HOST_TIMEOUT")
                         line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
                         if not line:
                             if data_lines:
@@ -780,7 +784,11 @@ class OpenCodexNativeHost:
                     continue
                 raise ValueError("E_NATIVE_HOST_TRANSPORT_ERROR") from None
             except ValueError as exc:
-                if str(exc) in {"E_NATIVE_HOST_TRANSPORT_ERROR", "E_NATIVE_HOST_REPLY_INVALID"}:
+                if str(exc) in {
+                    "E_NATIVE_HOST_TIMEOUT",
+                    "E_NATIVE_HOST_TRANSPORT_ERROR",
+                    "E_NATIVE_HOST_REPLY_INVALID",
+                }:
                     raise
                 raise ValueError("E_NATIVE_HOST_REPLY_INVALID") from None
         raise ValueError("E_NATIVE_HOST_TRANSPORT_ERROR")
