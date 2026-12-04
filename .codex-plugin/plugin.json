@@ -1,0 +1,6 @@
+{
+  "name": "parr0t",
+  "version": "0.1.0",
+  "description": "Parr0t context-first, fallback-routed game localization workflow for Codex and ChatGPT Work.",
+  "skills": "./skills/"
+}
