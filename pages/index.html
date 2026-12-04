@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self' http://localhost:10100; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>Parr0t · 프롬프트 조합기</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="./style.css">
+  <script type="module" src="./app.mjs"></script>
+</head>
+<body>
+  <main>
+    <header><h1>Parr0t</h1><p>프롬프트 조합기</p></header>
+    <form id="composer">
+      <div class="fields">
+        <label class="wide">실행 호스트<select name="host"><option value="codex">Codex · 프롬프트</option><option value="omp">OMP · PowerShell 실행 명령</option></select></label>
+        <label class="wide" id="core-path-field" hidden>현재 Parr0t Core 폴더 <span class="optional">선택 · 기본 $HOME/parr0t</span><input name="corePath" type="text" placeholder="C:\Users\사용자\parr0t · 현재 공식 체크아웃의 절대 경로" autocomplete="off" spellcheck="false" disabled></label>
+        <p class="optional wide" id="omp-help" hidden>생성된 실행 명령을 PowerShell에 붙여 넣으세요. 현재 공식 Core 체크아웃과 OMP가 필요합니다. 명령은 명시적 전체 부트스트랩에서 parr0t_session을 먼저 호출한 뒤 요청에 따라 공식 컨트롤러를 시작합니다. 전역 확장 등록·설치는 하지 않으며, 역할별 모델 선택은 이 실행의 --config에만 적용해 전역 기본값을 유지합니다. 생성만으로 실행되거나 모델 권한이 확인되지는 않습니다. 브라우저는 게임 파일을 읽지 않으며 명령 생성에는 네트워크 조회가 없습니다. localhost 모델 목록 조회는 별도 선택입니다.</p>
+        <label class="wide">작업<select name="operation"><option value="localize">한국어 패치 제작</option><option value="migrate">프로젝트 업데이트·마이그레이션</option></select></label>
+        <label class="wide" id="repository-field" hidden>이전 레포지토리 URL<input name="repositoryUrl" type="url" placeholder="https://github.com/owner/project" autocomplete="off" spellcheck="false" disabled></label>
+        <label data-localization>게임 유형<select name="gameType"><option value="dialogue">대사와 UI</option><option value="logic">UI와 게임 로직</option></select></label>
+        <label data-localization>기존 한국어<select name="koreanPolicy"><option value="check">있으면 확인 후 중단</option><option value="skip">존재 여부 검사 생략</option><option value="rewrite">원어부터 재번역</option></select></label>
+        <label data-localization>제작 방식<select name="delivery"><option value="patch">복원 가능한 패치</option><option value="mod">모드</option></select></label>
+        <label class="toggle" data-localization><input type="checkbox" name="fonts">게임에 맞는 한국어 폰트 설정</label>
+        <label class="toggle wide" data-localization><input type="checkbox" name="images">플레이어 노출 이미지 속 글자 번역</label>
+        <label class="wide">게임 폴더 <span class="optional">선택</span><input name="gamePath" type="text" placeholder="경로를 입력하거나, 요청할 때 게임 폴더 첨부" autocomplete="off" spellcheck="false"></label>
+      </div>
+      <details class="settings" id="model-settings">
+        <summary>모델·문맥</summary>
+        <div class="fields">
+          <label>기초 사용 모델<input name="baseModel" type="text" placeholder="번역 모델 ID · 기존 설정 유지" autocomplete="off" spellcheck="false"></label>
+          <label>약검수 모델<input name="triageModel" type="text" placeholder="정확한 모델 ID · 기존 설정 유지" autocomplete="off" spellcheck="false"></label>
+          <label>강검수 모델<input name="strongModel" type="text" placeholder="정확한 모델 ID · 기존 설정 유지" autocomplete="off" spellcheck="false"></label>
+          <label>수정 모델<input name="rewriteModel" type="text" placeholder="미지정 시 공통 폴백 사용" autocomplete="off" spellcheck="false"></label>
+          <label class="toggle"><input type="checkbox" name="analyzeContext" checked>문맥 파악</label>
+          <label id="context-model-field" class="wide">문맥 파악 모델<input name="contextModel" type="text" placeholder="정확한 모델 ID · 기존 설정 유지" autocomplete="off" spellcheck="false"></label>
+        </div>
+      </details>
+      <fieldset>
+        <legend>폴백·검수 <span class="optional">검수 상한은 최초 호출 포함</span></legend>
+        <div class="fields">
+          <label>공통 폴백 모델<select id="fallback-preset"></select></label>
+          <label>폴백 검수 최대 횟수<input name="fallbackAttempts" type="number" min="1" step="1" placeholder="기존 상한 유지 · 없으면 3회"></label>
+          <label class="wide" id="fallback-model-field" hidden>직접 입력한 공통 폴백 모델 ID<input name="fallbackModel" type="text" placeholder="정확한 모델 ID" autocomplete="off" spellcheck="false"></label>
+          <label class="wide">별도 폴백 검수 모델<input name="reviewFallbackModel" type="text" placeholder="미지정 시 공통 폴백 사용" autocomplete="off" spellcheck="false"></label>
+          <p class="optional wide">공통 모델은 번역 폴백에 쓰이며, 별도 지정이 없는 폴백 검수와 수정에도 쓰입니다.</p>
+        </div>
+        <div class="catalog-control"><label class="toggle"><input type="checkbox" id="use-proxy" aria-describedby="local-access-help">localhost 연결 요청</label><span id="catalog-status" role="status" aria-live="polite"></span></div>
+        <p class="optional" id="local-access-help">켜면 OpenCodex 모델 목록을 읽기 위해 http://localhost:10100에 연결합니다. 필요한 경우 브라우저의 로컬 네트워크 접근 권한을 허용하세요. 이미 차단했다면 사이트 설정에서 변경하세요. 이 권한은 CORS를 해제하지 않으며, 서버가 현재 사이트의 origin을 허용하지 않으면 모델 목록을 읽을 수 없습니다.</p>
+        <details class="settings" id="review-settings">
+          <summary>검수 제한</summary>
+          <div class="fields">
+            <label>최대 약검수<input name="triageMaxCalls" type="number" min="1" step="1" placeholder="횟수 · 기존 설정 유지"></label>
+            <label>최대 강검수<input name="strongMaxCalls" type="number" min="1" step="1" placeholder="횟수 · 기존 설정 유지"></label>
+            <label class="wide">검수 최대 동시 실행 서브에이전트<input name="reviewMaxWorkers" type="number" min="1" step="1" placeholder="기존 설정 유지"></label>
+            <label>약검수 최대 동시 실행 서브에이전트<input name="triageMaxWorkers" type="number" min="1" step="1" placeholder="기존 설정 유지"></label>
+            <label>강검수 최대 동시 실행 서브에이전트<input name="strongMaxWorkers" type="number" min="1" step="1" placeholder="기존 설정 유지"></label>
+          </div>
+        </details>
+      </fieldset>
+    </form>
+    <section id="output-section" aria-label="생성된 프롬프트">
+      <div class="output-heading"><label for="prompt" id="output-title">프롬프트</label><div class="actions"><button id="copy" type="button">복사</button><button id="download" type="button">저장</button></div></div>
+      <textarea id="prompt" readonly spellcheck="false" aria-describedby="status"></textarea>
+      <p id="status" role="status" aria-live="polite"></p>
+    </section>
+    <footer><span>입력은 브라우저 안에서만 처리합니다.</span><a href="https://github.com/project-parr0t/parr0t">GitHub</a></footer>
+    <noscript>프롬프트를 조합하려면 JavaScript를 켜세요.</noscript>
+  </main>
+</body>
+</html>

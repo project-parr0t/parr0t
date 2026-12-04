@@ -1,0 +1,7 @@
+{
+  "schema": "parr0t.sdk-operations.v1",
+  "runner": "tools/mz_operation.py",
+  "operations": ["mz-task"],
+  "metadata_categories": ["verified", "pending", "staged", "common_events", "other_files", "residual_japanese", "static_font_stack_only_real_runtime_not_executed", "windows_typography_fixture_canvas_only_runtime_not_executed"],
+  "control_pattern": "\\\\(?:[A-Za-z]+\\[[^\\]\\r\\n]*\\]|[.!|^{}$<>\\\\]|[A-Za-z]+)|%[1-9][0-9]*"
+}
