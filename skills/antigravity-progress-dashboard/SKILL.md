@@ -1,0 +1,52 @@
+---
+name: antigravity-progress-dashboard
+description: Visual style and structure specification for Antigravity SDK progress dashboards in Parr0t.
+---
+
+# Antigravity Progress Dashboard Style
+
+Follow this visual and privacy contract whenever generating or updating a
+Parr0t localization progress dashboard for Antigravity:
+
+## Styling & Theming
+
+- Include the allowlisted Antigravity Tailwind dependency in `<head>`:
+  `<script src="https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js"></script>`
+- Use flush container styling on `<body>`:
+  `class="bg-transparent text-[var(--foreground)] antialiased p-0 m-0"`
+- Use Antigravity semantic CSS variables only (`var(--card)`,
+  `var(--card-border)`, `var(--foreground)`, `var(--muted-foreground)`,
+  `var(--primary)`, `var(--primary-foreground)`, `var(--success)`,
+  `var(--warning)`, `var(--error)`, `var(--link)`, `var(--chart-1)` through
+  `var(--chart-6)`). Never add `:root` color overrides or hardcoded dark/light
+  background classes such as `bg-slate-900` or `text-white`.
+
+## 3-Tab Layout (`text-xs`)
+
+1. **Header**: status indicator dot (`w-2 h-2 rounded-full`), dashboard title,
+   categorical status pill badge, UTC timestamp, and pill tab switcher
+   (`data-tab="overview"`, `data-tab="details"`, `data-tab="logs"`).
+2. **Overview Tab (`id="panel-overview"`)**:
+   - 6-stage pipeline strip (`grid grid-cols-6 gap-1`) showing each milestone
+     with semantic status border colors.
+   - 7 workstream progress bars (`h-1.5 rounded-full`) using `--success` and
+     `--chart-1`..`--chart-6`, always formatting active targets and coverage with
+     deduplicated unique counts in parentheses (`N (unique M)` /
+     `N / T (unique M / U)`, using the localized label in top-level Python UI
+     generators).
+   - Recent activity log strip (latest 3 categorical lines) with a
+     `button#jump-logs` shortcut to the full log tab.
+3. **Details & Models Tab (`id="panel-details"`)**:
+   - Per-kind progress bars (`translation`, `review`, `rewrite`) and a 6-role
+     model routing card grid (`grid grid-cols-2 gap-1.5`).
+4. **Activity Log Tab (`id="panel-logs"`)**:
+   - Scrollable (`max-h-64 overflow-y-auto`) categorical log entries showing
+     timestamp, severity badge, stage, event, and optional integer counts.
+
+## Privacy & Artifact Workflow
+
+- Keep all rendered outputs strictly text-free: zero raw source strings,
+  translations, target IDs, per-string hashes, or game file paths.
+- Render via `game-l10n render-progress-dashboard`, save the `.html` artifact with
+  `UserFacing: true` and `RequestFeedback: false`, and embed it with
+  `<agent-embed src="file:///.../progress_dashboard.html"></agent-embed>`.

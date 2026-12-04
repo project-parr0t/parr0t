@@ -529,108 +529,287 @@ def _render_html(snapshot: dict[str, Any]) -> str:
     ctx = snapshot["context_analyzer"]["counts"]
     ctx_pct = round(ctx["success"] * 100.0 / ctx["total"], 1) if ctx["total"] else 0.0
     res = snapshot["native_resume"]
-    res_pct = round(res["completed_manifests"] * 100.0 / res["total_manifests"], 1) if res["total_manifests"] else 0.0
+    by_kind = res.get("by_kind") or {}
+    tx = by_kind.get("translation") or {"total": 0, "completed": 0, "incomplete": 0}
+    rev = by_kind.get("review") or {"total": 0, "completed": 0, "incomplete": 0}
+    rw = by_kind.get("rewrite") or {"total": 0, "completed": 0, "incomplete": 0}
+    tx_pct = round(tx["completed"] * 100.0 / tx["total"], 1) if tx["total"] else 0.0
+    rev_rw_done = rev["completed"] + rw["completed"]
+    rev_rw_total = rev["total"] + rw["total"]
+    rev_rw_pct = round(rev_rw_done * 100.0 / rev_rw_total, 1) if rev_rw_total else 0.0
 
     rt = snapshot["native_runtime"]
-    model_rows = "\n".join(
-        f"<tr><td class='mono'>{html.escape(k)}</td><td class='mono'>{html.escape(v)}</td></tr>"
-        for k, v in rt["models"].items()
-    ) or "<tr><td colspan='2'>미설정</td></tr>"
+    models = rt.get("models") or {}
+    ts_hhmm = snapshot["generated_at_utc"][11:16] if len(snapshot["generated_at_utc"]) >= 16 else "--:--"
+    mode = snapshot["framework_session"]["mode"]
+    rev_num = snapshot["framework_session"]["revision"]
+    is_active = snapshot["framework_session"].get("instructions_active", False)
+    status_color = "var(--success)" if is_active else "var(--warning)"
+    status_label = f"{mode} · rev.{rev_num}"
+    inv_pct = 100.0 if inv["agreed_target_count"] > 0 else 0.0
+    ctx_done = ctx["total"] > 0 and ctx["pending"] == 0 and ctx["error"] == 0
+    tx_all_done = res["total_manifests"] > 0 and res["incomplete_manifests"] == 0
 
-    kind_rows = "\n".join(
-        f"<tr><td class='mono'>{html.escape(kind)}</td>"
-        f"<td>{b['completed']:,} / {b['total']:,}</td>"
-        f"<td>{b['incomplete']:,}</td></tr>"
-        for kind, b in res.get("by_kind", {}).items()
-    ) or "<tr><td colspan='3'>매니페스트 없음</td></tr>"
+    def _stage_box(title: str, state_text: str, tone: str) -> str:
+        if tone == "done":
+            border = "border-[var(--success)]"
+            tc = "text-[var(--success)]"
+            op = ""
+        elif tone == "active":
+            border = "border-[var(--warning)]"
+            tc = "text-[var(--warning)]"
+            op = ""
+        else:
+            border = "border-[var(--card-border)]"
+            tc = "text-[var(--muted-foreground)]"
+            op = " opacity-75"
+        return (
+            f'<div class="px-1.5 py-1 rounded bg-[var(--card)] border {border}{op}">'
+            f'<div class="{tc} font-semibold truncate">{html.escape(title)}</div>'
+            f'<div class="text-[var(--muted-foreground)] truncate">{html.escape(state_text)}</div>'
+            f"</div>"
+        )
 
-    act_rows = "\n".join(
-        f"<tr><td class='mono'>{html.escape(ev['timestamp_utc'][:19].replace('T', ' '))}</td>"
-        f"<td class='mono'>{html.escape(ev['stage'])}</td>"
-        f"<td class='mono'>{html.escape(ev['event'])}</td>"
-        f"<td><span class='badge badge-{html.escape(ev['status'])}'>{html.escape(ev['status'])}</span></td>"
-        f"<td class='mono'>{html.escape(json.dumps(ev.get('counts') or {}, ensure_ascii=False))}</td></tr>"
-        for ev in snapshot["activity_log"]
-    ) or "<tr><td colspan='5'>기록된 활동 로그가 없습니다.</td></tr>"
+    stages_html = "\n        ".join([
+        _stage_box("1. 분석", "완료" if inv["agreed_target_count"] > 0 else "대기", "done" if inv["agreed_target_count"] > 0 else "pending"),
+        _stage_box("2. 브리지", "검증됨" if rt["host"] != "unconfigured" else "미설정", "done" if rt["host"] != "unconfigured" else "pending"),
+        _stage_box("3. 재개·대조", f"{ctx['success']:,}/{ctx['total']:,}" if ctx["total"] else "대기", "done" if ctx_done else ("active" if ctx["total"] else "pending")),
+        _stage_box("4. 호스트·프로브", rt["host"] if models else "대기", "done" if models else "pending"),
+        _stage_box("5. 번역·검수·폰트", "완료" if tx_all_done else ("진행 중" if is_active else "대기"), "done" if tx_all_done else ("active" if is_active else "pending")),
+        _stage_box("6. 검증·패킹", "대기", "pending"),
+    ])
 
-    return f"""<!doctype html>
+    act_list = snapshot.get("activity_log") or []
+
+    def _badge_vars(st: str) -> tuple[str, str]:
+        if st in {"ok", "success", "complete"}:
+            return "bg-[var(--success)]", "border-[var(--card-border)]"
+        if st in {"warn", "warning", "pending"}:
+            return "bg-[var(--warning)]", "border-[var(--warning)]"
+        if st in {"error", "failed"}:
+            return "bg-[var(--error)]", "border-[var(--error)]"
+        return "bg-[var(--primary)]", "border-[var(--card-border)]"
+
+    recent_strip_html = "\n          ".join(
+        (
+            f'<div class="flex items-center gap-2 truncate">'
+            f'<span class="text-[var(--{"success" if ev["status"] in {"ok", "success", "complete"} else "warning" if ev["status"] in {"warn", "warning", "pending"} else "error" if ev["status"] in {"error", "failed"} else "primary"})]">[{html.escape(ev["timestamp_utc"][11:16])}]</span>'
+            f'<span>{html.escape(ev["stage"].upper())}</span>'
+            f'<span class="text-[var(--foreground)] truncate">{html.escape(ev["event"])}'
+            + (f' {html.escape(json.dumps(ev["counts"], ensure_ascii=False))}' if ev.get("counts") else "")
+            + "</span></div>"
+        )
+        for ev in act_list[:3]
+    ) or '<div class="text-[var(--muted-foreground)]">기록된 작업 로그가 없습니다.</div>'
+
+    full_logs_html = "\n        ".join(
+        (
+            f'<div class="px-2 py-1 rounded bg-[var(--card)] border {_badge_vars(ev["status"])[1]} flex items-start gap-2">'
+            f'<span class="text-[var(--muted-foreground)] shrink-0">{html.escape(ev["timestamp_utc"][11:16])}</span>'
+            f'<span class="px-1 rounded {_badge_vars(ev["status"])[0]} text-[var(--primary-foreground)] shrink-0">{html.escape(ev["status"].upper())}</span>'
+            f'<span class="text-[var(--foreground)]">{html.escape(ev["stage"])} · {html.escape(ev["event"])}'
+            + (f' · {html.escape(json.dumps(ev["counts"], ensure_ascii=False))}' if ev.get("counts") else "")
+            + "</span></div>"
+        )
+        for ev in act_list
+    ) or '<div class="px-2 py-1 rounded bg-[var(--card)] border border-[var(--card-border)] text-[var(--muted-foreground)]">기록된 작업 로그가 없습니다.</div>'
+
+    kind_colors = {"translation": "var(--chart-1)", "review": "var(--chart-2)", "rewrite": "var(--chart-3)"}
+    kind_bars_html = "\n        ".join(
+        (
+            f'<div>'
+            f'<div class="flex justify-between mb-0.5">'
+            f'<span class="text-[var(--foreground)] truncate">{html.escape(kind)}</span>'
+            f'<span class="font-mono tabular-nums text-[var(--foreground)]">{b["completed"]:,} / {b["total"]:,} ({round(b["completed"] * 100.0 / b["total"], 1) if b["total"] else 0.0}%) · 잔여 {b["incomplete"]:,}</span>'
+            f'</div>'
+            f'<div class="w-full h-1.5 rounded-full bg-[var(--card)] border border-[var(--card-border)] overflow-hidden">'
+            f'<div class="h-full" style="width: {round(b["completed"] * 100.0 / b["total"], 1) if b["total"] else 0.0}%; background: {kind_colors.get(kind, "var(--chart-4)")}"></div>'
+            f'</div></div>'
+        )
+        for kind, b in sorted(by_kind.items())
+    ) or '<div class="text-[var(--muted-foreground)]">진행 중인 네이티브 배치가 없습니다.</div>'
+
+    role_cards = [
+        ("로직 · 구조 (logic)", models.get("native-logic", "미지정"), "var(--success)" if models.get("native-logic") else "var(--card-border)"),
+        ("초벌 번역 (luna)", models.get("native-luna", "미지정"), "var(--success)" if models.get("native-luna") else "var(--card-border)"),
+        ("초벌 검수 (triage)", models.get("native-triage", "미지정"), "var(--success)" if models.get("native-triage") else "var(--card-border)"),
+        ("강검수 · 재작성 (sol)", models.get("native-strong-review") or models.get("native-sol") or "미지정", "var(--success)" if (models.get("native-strong-review") or models.get("native-sol")) else "var(--card-border)"),
+        ("재작성 슬롯 (rewrite)", models.get("native-rewrite", "미지정"), "var(--chart-2)" if models.get("native-rewrite") else "var(--card-border)"),
+        ("폴백 (번역·검수·문맥)", models.get("native-translation-fallback") or models.get("native-review-fallback") or "미지정", "var(--primary)" if models.get("native-translation-fallback") else "var(--card-border)"),
+    ]
+    model_grid_html = "\n          ".join(
+        f'<div class="px-2 py-1 rounded bg-[var(--card)] border border-[{border}] flex justify-between gap-1">'
+        f'<span class="text-[var(--muted-foreground)] shrink-0">{html.escape(label)}</span>'
+        f'<span class="font-medium text-[var(--foreground)] truncate">{html.escape(val)}</span>'
+        f"</div>"
+        for label, val, border in role_cards
+    )
+
+    return f"""<!DOCTYPE html>
 <html lang="ko">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Parr0t Antigravity SDK Progress Dashboard</title>
-<style>
-  :root {{ --bg:#0f172a; --card:#1e293b; --muted:#94a3b8; --text:#f8fafc; --border:#334155; --accent:#38bdf8; --ok:#22c55e; --warn:#f59e0b; --err:#ef4444; }}
-  * {{ box-sizing:border-box; }}
-  body {{ margin:0; padding:24px; background:var(--bg); color:var(--text); font-family:system-ui,-apple-system,sans-serif; line-height:1.5; }}
-  main {{ max-width:1100px; margin:0 auto; }}
-  h1 {{ margin:0 0 6px; font-size:1.5rem; }}
-  .sub {{ color:var(--muted); font-size:0.9rem; margin-bottom:20px; }}
-  .tabs {{ display:flex; gap:8px; margin-bottom:18px; border-bottom:1px solid var(--border); padding-bottom:10px; }}
-  .tab {{ background:var(--card); color:var(--muted); border:1px solid var(--border); border-radius:8px; padding:8px 14px; cursor:pointer; font-weight:600; }}
-  .tab.active {{ color:var(--text); border-color:var(--accent); background:#0c4a6e; }}
-  .panel {{ display:none; }}
-  .panel.active {{ display:block; }}
-  .grid {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(230px,1fr)); gap:14px; margin-bottom:18px; }}
-  .card {{ background:var(--card); border:1px solid var(--border); border-radius:12px; padding:16px; }}
-  .label {{ color:var(--muted); font-size:0.82rem; margin-bottom:6px; }}
-  .val {{ font-size:1.25rem; font-weight:700; }}
-  .bar {{ height:10px; background:#334155; border-radius:6px; overflow:hidden; margin-top:8px; }}
-  .fill {{ height:100%; background:linear-gradient(90deg,var(--accent),var(--ok)); }}
-  table {{ width:100%; border-collapse:collapse; font-size:0.9rem; }}
-  th,td {{ text-align:left; padding:10px 12px; border-bottom:1px solid var(--border); }}
-  th {{ color:var(--muted); font-weight:600; }}
-  .mono {{ font-family:ui-monospace,Consolas,monospace; font-size:0.85rem; }}
-  .badge {{ padding:2px 8px; border-radius:999px; font-size:0.78rem; font-weight:600; background:#334155; }}
-  .badge-ok,.badge-success,.badge-complete {{ background:#14532d; color:#86efac; }}
-  .badge-info {{ background:#1e3a8a; color:#93c5fd; }}
-  .badge-warn,.badge-pending {{ background:#78350f; color:#fde68a; }}
-  .badge-error,.badge-failed {{ background:#7f1d1d; color:#fca5a5; }}
-  .note {{ color:var(--muted); font-size:0.82rem; margin-top:16px; }}
-</style>
+  <meta charset="UTF-8" />
+  <script src="https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js"></script>
 </head>
-<body>
-<main>
-  <h1>Parr0t Antigravity SDK 통합 대시보드</h1>
-  <div class="sub">갱신(UTC): {html.escape(snapshot['generated_at_utc'][:19].replace('T', ' '))} · 모드: {html.escape(snapshot['framework_session']['mode'])} (rev {snapshot['framework_session']['revision']}) · 호스트: {html.escape(rt['host'])} ({html.escape(rt['transport'])})</div>
-  <div class="tabs">
-    <button class="tab active" onclick="showTab(0,this)">전체 진척도</button>
-    <button class="tab" onclick="showTab(1,this)">파이프라인 및 모델</button>
-    <button class="tab" onclick="showTab(2,this)">활동 로그 ({len(snapshot['activity_log'])})</button>
+<body class="bg-transparent text-[var(--foreground)] antialiased p-0 m-0">
+  <div class="py-2 space-y-2.5 text-xs">
+    <div class="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[var(--card-border)]">
+      <div class="flex items-center gap-2">
+        <span class="inline-block w-2 h-2 rounded-full" style="background: {status_color}"></span>
+        <span class="font-semibold text-sm text-[var(--foreground)]">Parr0t 현지화 대시보드</span>
+        <span class="px-2 py-0.5 rounded bg-[var(--card)] border border-[var(--card-border)] text-[var(--muted-foreground)] font-medium">{html.escape(status_label)} · {html.escape(rt['host'])}</span>
+      </div>
+      <div class="flex items-center gap-2">
+        <span class="font-mono tabular-nums text-[var(--muted-foreground)]">{html.escape(ts_hhmm)} UTC</span>
+        <div class="inline-flex rounded bg-[var(--card)] border border-[var(--card-border)] p-0.5 gap-0.5" role="tablist">
+          <button type="button" data-tab="overview" class="tab-btn px-2 py-0.5 rounded font-medium bg-[var(--primary)] text-[var(--primary-foreground)]">전체 진행도</button>
+          <button type="button" data-tab="details" class="tab-btn px-2 py-0.5 rounded font-medium text-[var(--muted-foreground)]">상세 · 모델</button>
+          <button type="button" data-tab="logs" class="tab-btn px-2 py-0.5 rounded font-medium text-[var(--muted-foreground)]">작업 로그 ({len(act_list)})</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="panel-overview" class="space-y-2.5">
+      <div class="grid grid-cols-6 gap-1">
+        {stages_html}
+      </div>
+
+      <div class="space-y-1.5 pt-1 border-t border-[var(--card-border)]">
+        <div>
+          <div class="flex justify-between mb-0.5">
+            <span class="font-medium text-[var(--foreground)]">1. 인벤토리 게이트 <span class="text-[var(--muted-foreground)]">(은퇴 {inv['retired_count']:,} · display_skip {inv['unresolved_display_dependencies']:,})</span></span>
+            <span class="font-mono tabular-nums text-[var(--success)]">{html.escape(agreed_disp)} · {inv_pct:.0f}%</span>
+          </div>
+          <div class="w-full h-1.5 rounded-full bg-[var(--card)] border border-[var(--card-border)] overflow-hidden">
+            <div class="h-full bg-[var(--success)]" style="width: {inv_pct}%"></div>
+          </div>
+        </div>
+
+        <div>
+          <div class="flex justify-between mb-0.5">
+            <span class="font-medium text-[var(--foreground)]">2. 승인 원문 커버리지 <span class="text-[var(--muted-foreground)]">(중복 제거 기준 병기)</span></span>
+            <span class="font-mono tabular-nums text-[var(--foreground)]">{html.escape(approved_disp)} · {cov_pct}%</span>
+          </div>
+          <div class="w-full h-1.5 rounded-full bg-[var(--card)] border border-[var(--card-border)] overflow-hidden">
+            <div class="h-full bg-[var(--chart-1)]" style="width: {cov_pct}%"></div>
+          </div>
+        </div>
+
+        <div>
+          <div class="flex justify-between mb-0.5">
+            <span class="font-medium text-[var(--foreground)]">3. 문맥 분석 <span class="text-[var(--muted-foreground)]">(context_analyzer · 대기 {ctx['pending']:,} · 오류 {ctx['error']:,})</span></span>
+            <span class="font-mono tabular-nums text-[var(--foreground)]">{ctx['success']:,} / {ctx['total']:,} 청크 · {ctx_pct}%</span>
+          </div>
+          <div class="w-full h-1.5 rounded-full bg-[var(--card)] border border-[var(--card-border)] overflow-hidden">
+            <div class="h-full bg-[var(--chart-2)]" style="width: {ctx_pct}%"></div>
+          </div>
+        </div>
+
+        <div>
+          <div class="flex justify-between mb-0.5">
+            <span class="font-medium text-[var(--foreground)]">4. 번역 매니페스트 <span class="text-[var(--muted-foreground)]">(미완료 {tx['incomplete']:,}건)</span></span>
+            <span class="font-mono tabular-nums text-[var(--foreground)]">{tx['completed']:,} / {tx['total']:,} 매니페스트 · {tx_pct}%</span>
+          </div>
+          <div class="w-full h-1.5 rounded-full bg-[var(--card)] border border-[var(--card-border)] overflow-hidden">
+            <div class="h-full bg-[var(--chart-3)]" style="width: {tx_pct}%"></div>
+          </div>
+        </div>
+
+        <div>
+          <div class="flex justify-between mb-0.5">
+            <span class="font-medium text-[var(--foreground)]">5. 검수 · 재작성 누적 <span class="text-[var(--muted-foreground)]">(review {rev['completed']:,}/{rev['total']:,} · rewrite {rw['completed']:,}/{rw['total']:,})</span></span>
+            <span class="font-mono tabular-nums text-[var(--foreground)]">{rev_rw_done:,} / {rev_rw_total:,} 매니페스트 · {rev_rw_pct}%</span>
+          </div>
+          <div class="w-full h-1.5 rounded-full bg-[var(--card)] border border-[var(--card-border)] overflow-hidden">
+            <div class="h-full bg-[var(--chart-4)]" style="width: {rev_rw_pct}%"></div>
+          </div>
+        </div>
+
+        <div class="grid grid-cols-2 gap-2 pt-0.5">
+          <div>
+            <div class="flex justify-between mb-0.5">
+              <span class="font-medium text-[var(--foreground)]">6. 폰트 · 글리프</span>
+              <span class="font-mono tabular-nums text-[var(--muted-foreground)]">대기</span>
+            </div>
+            <div class="w-full h-1.5 rounded-full bg-[var(--card)] border border-[var(--card-border)] overflow-hidden">
+              <div class="h-full bg-[var(--chart-5)]" style="width: 0%"></div>
+            </div>
+          </div>
+          <div>
+            <div class="flex justify-between mb-0.5">
+              <span class="font-medium text-[var(--foreground)]">7. 검증 · 로컬 패킹</span>
+              <span class="font-mono tabular-nums text-[var(--muted-foreground)]">대기</span>
+            </div>
+            <div class="w-full h-1.5 rounded-full bg-[var(--card)] border border-[var(--card-border)] overflow-hidden">
+              <div class="h-full bg-[var(--chart-6)]" style="width: 0%"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="pt-2 border-t border-[var(--card-border)] space-y-1">
+        <div class="flex items-center justify-between">
+          <span class="font-semibold text-[var(--foreground)]">최근 작업 로그</span>
+          <button type="button" id="jump-logs" class="text-[var(--link)] hover:underline">전체 로그 보기 →</button>
+        </div>
+        <div class="space-y-0.5 font-mono text-[var(--muted-foreground)]">
+          {recent_strip_html}
+        </div>
+      </div>
+    </div>
+
+    <div id="panel-details" class="hidden space-y-2.5">
+      <div class="space-y-1.5">
+        <div class="flex items-center justify-between">
+          <span class="font-semibold text-[var(--foreground)]">패스 유형별 진행 현황 (총 {res['completed_manifests']:,} / {res['total_manifests']:,} 매니페스트 완료)</span>
+          <span class="font-mono tabular-nums text-[var(--muted-foreground)]">tx {tx['completed']}/{tx['total']} · rev {rev['completed']}/{rev['total']} · rw {rw['completed']}/{rw['total']}</span>
+        </div>
+        {kind_bars_html}
+      </div>
+
+      <div class="pt-2 border-t border-[var(--card-border)] space-y-1">
+        <div class="font-semibold text-[var(--foreground)]">역할별 모델 매핑 ({html.escape(rt['host'])} · {html.escape(rt['transport'])})</div>
+        <div class="grid grid-cols-2 gap-1.5">
+          {model_grid_html}
+        </div>
+      </div>
+    </div>
+
+    <div id="panel-logs" class="hidden space-y-1.5">
+      <div class="flex items-center justify-between">
+        <span class="font-semibold text-[var(--foreground)]">제어 평면 작업 로그 (메타데이터 전용 · 최신순)</span>
+        <span class="font-mono tabular-nums text-[var(--muted-foreground)]">총 {len(act_list)}건</span>
+      </div>
+      <div class="max-h-64 overflow-y-auto pr-1 space-y-1 font-mono">
+        {full_logs_html}
+      </div>
+    </div>
   </div>
-  <section class="panel active" id="panel-0">
-    <div class="grid">
-      <div class="card"><div class="label">활성 표시 대상 (출현 / 고유)</div><div class="val">{html.escape(agreed_disp)}</div><div class="note">은퇴/비표시 {inv['retired_count']:,} · 동적 보류 {inv['unresolved_display_dependencies']:,}</div></div>
-      <div class="card"><div class="label">승인 자산 커버리지 (동일 원문 기준)</div><div class="val">{html.escape(approved_disp)}</div><div class="bar"><div class="fill" style="width:{cov_pct}%"></div></div><div class="note">{cov_pct}%</div></div>
-      <div class="card"><div class="label">문맥 분석 청크 (context_analyzer)</div><div class="val">{ctx['success']:,} / {ctx['total']:,}</div><div class="bar"><div class="fill" style="width:{ctx_pct}%"></div></div><div class="note">대기 {ctx['pending']:,} · 오류 {ctx['error']:,} ({ctx_pct}%)</div></div>
-      <div class="card"><div class="label">네이티브 패스 매니페스트</div><div class="val">{res['completed_manifests']:,} / {res['total_manifests']:,}</div><div class="bar"><div class="fill" style="width:{res_pct}%"></div></div><div class="note">미완료 {res['incomplete_manifests']:,} ({res_pct}%)</div></div>
-    </div>
-  </section>
-  <section class="panel" id="panel-1">
-    <div class="card" style="margin-bottom:16px">
-      <div class="label">패스 유형별 완료 현황</div>
-      <table><thead><tr><th>패스 유형</th><th>완료 / 전체</th><th>미완료</th></tr></thead><tbody>{kind_rows}</tbody></table>
-    </div>
-    <div class="card">
-      <div class="label">바인딩된 모델 라우팅</div>
-      <table><thead><tr><th>라우트</th><th>모델</th></tr></thead><tbody>{model_rows}</tbody></table>
-    </div>
-  </section>
-  <section class="panel" id="panel-2">
-    <div class="card">
-      <div class="label">최근 활동 로그 (텍스트 비노출 집계 전용)</div>
-      <table><thead><tr><th>시각(UTC)</th><th>단계</th><th>이벤트</th><th>상태</th><th>집계</th></tr></thead><tbody>{act_rows}</tbody></table>
-    </div>
-  </section>
-  <div class="note">보안 정책: 이 대시보드는 범주형 상태와 건수(및 중복 제거 고유 건수)만 표시하며 원문·번역문·식별자·게임 경로를 절대 포함하지 않습니다.</div>
-</main>
-<script>
-function showTab(i,btn){{
-  document.querySelectorAll('.panel').forEach((p,idx)=>p.classList.toggle('active',idx===i));
-  document.querySelectorAll('.tab').forEach(b=>b.classList.remove('active'));
-  btn.classList.add('active');
-}}
-</script>
+
+  <script>
+    (function () {{
+      const buttons = document.querySelectorAll(".tab-btn");
+      const panels = {{
+        overview: document.getElementById("panel-overview"),
+        details: document.getElementById("panel-details"),
+        logs: document.getElementById("panel-logs"),
+      }};
+      function activate(name) {{
+        Object.keys(panels).forEach((key) => {{
+          panels[key].classList.toggle("hidden", key !== name);
+        }});
+        buttons.forEach((btn) => {{
+          const active = btn.dataset.tab === name;
+          btn.classList.toggle("bg-[var(--primary)]", active);
+          btn.classList.toggle("text-[var(--primary-foreground)]", active);
+          btn.classList.toggle("text-[var(--muted-foreground)]", !active);
+        }});
+      }}
+      buttons.forEach((btn) => btn.addEventListener("click", () => activate(btn.dataset.tab)));
+      const jump = document.getElementById("jump-logs");
+      if (jump) jump.addEventListener("click", () => activate("logs"));
+    }})();
+  </script>
 </body>
 </html>
 """

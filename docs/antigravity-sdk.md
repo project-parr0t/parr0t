@@ -27,4 +27,5 @@ sessions so OMP and Codex execution paths remain untouched while supporting:
 
 All outputs adhere strictly to the text-free privacy boundary: zero source
 text, translations, target IDs, per-string digests, or game file paths are
-written or emitted.
+written or emitted. See `skills/antigravity-progress-dashboard/SKILL.md` for
+the required Tailwind and semantic-token HTML layout contract.
