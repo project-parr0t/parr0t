@@ -488,6 +488,42 @@ class NativeReviewTests(unittest.TestCase):
                 ), self.assertRaisesRegex(ValueError, "E_NATIVE_TRIAGE_FALLBACK_BINDING"):
                     _prepare_failed_triage_same_model(root, manifest, dispatch, root / "blocked", config)
 
+    def test_completed_triage_keeps_historical_route_after_policy_change(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            config_path = root / "game-l10n.json"
+            config_path.write_text(json.dumps({
+                "routing": {"review_triagers": ["native-old"]},
+            }), encoding="utf-8")
+            source = root / "source.jsonl"
+            source.write_text(json.dumps(asdict(review_segment("ready"))) + "\n",
+                              encoding="utf-8")
+            tasks, results = root / "tasks", root / "results"
+            prepare_native_tasks(
+                root, source, read_segments(source), tasks, pass_kind="review",
+                review_tier="triage",
+                route_binding={"provider": "native-old", "model": "fixture/old", "attempt": 1},
+            )
+            results.mkdir()
+            write_semantic_result_rows(results / "task-0001.jsonl", [{
+                "target_id": "ready", "status": "success", "text": "OK",
+                "provider": "native-old",
+            }])
+            manifest = tasks / "manifest.json"
+            import_native_wave(root, manifest, results, 1)
+            manifest_bytes = manifest.read_bytes()
+            config_path.write_text(json.dumps({
+                "routing": {"review_triagers": ["native-current"]},
+            }), encoding="utf-8")
+            output = root / "collected"
+            summary = collect_native_review(root, source, manifest, output,
+                                            tier="triage", sample_percent=0)
+            self.assertEqual(summary["accepted"], 1)
+            approved, = read_translation_results(output / "accepted.json")
+            self.assertEqual(approved.reviewer, "native-old")
+            self.assertEqual(approved.attempts[0].model, "fixture/old")
+            self.assertEqual(manifest.read_bytes(), manifest_bytes)
+
     def test_completed_review_cohort_progresses_while_sibling_wave_is_pending(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

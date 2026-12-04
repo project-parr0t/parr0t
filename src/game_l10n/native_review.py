@@ -3165,13 +3165,324 @@ def _compact_verdict(text: str) -> Any:
     return LocalizationOrchestrator._review_verdict_envelope(raw)
 
 
+def _qualified_packaged_review_contexts(work_dir, worksets, shipped, config, *, selection_mode="strict"):
+    """Validate every qualified row before applying the explicit package selection."""
+    from .context_analysis import CONTEXT_DISPOSITION_DETERMINISTIC_UI, build_context_preflight, merge_context_parts
+    from .data_plane_task import (
+        _chunk_localization, _context_binding, _context_fragment_index, _context_localization, _find_context_fragment,
+        _load_context_manifest, _load_one_context_chunk, _segment_from_context_row, context_contract_fingerprints,
+    )
+    from .prompts import _shared_context
+
+    references = {}
+
+    def document(path):
+        _delivery_catalog_path(work_dir, path.relative_to(work_dir))
+        body = path.read_bytes()
+        references[path.relative_to(work_dir).as_posix()] = hashlib.sha256(body).hexdigest()
+        return json.loads(body)
+
+    def unfocused(row):
+        return replace(row, metadata={key: value for key, value in row.metadata.items()
+                                     if key not in _CONTEXT_REVIEW_ENRICHMENT_FIELDS})
+
+    for name in ("game-l10n.json", config.get("files", {}).get("glossary", "context/glossary.json"),
+                 config.get("files", {}).get("characters", "context/characters.json")):
+        if (work_dir / name).is_file():
+            document(work_dir / name)
+
+    attestation = document(work_dir / ".game-l10n/inventory-attestation.json")
+    source = Path(attestation["primary_path"])
+    state = require_inventory_attestation(work_dir, source, config=config, allow_agreed_work_cohort=True)
+    document(source)
+    if state.get("independent_path"):
+        document(Path(state["independent_path"]))
+    current = {row.id: row for row in read_segments(source)}
+    deterministic = {row["target_id"] for row in build_context_preflight(list(current.values()))["overrides"]
+                     if row["disposition"] == CONTEXT_DISPOSITION_DETERMINISTIC_UI}
+    localization = _context_localization(work_dir, config)
+    characters = {item.name: item for item in localization["characters"]}
+    fragments = _context_fragment_index(work_dir)
+    fragment_bindings = {}
+    for binding_id, candidates in fragments.items():
+        for _, fragment in candidates:
+            if isinstance(fragment.get("result_id"), str):
+                fragment_bindings.setdefault(fragment["result_id"], set()).add(binding_id)
+    qualified, wanted, inputs_by_path = {}, {}, []
+    for path in worksets:
+        payload = document(path)
+        manifest_id = payload.get("context_manifest_id")
+        if (payload.get("schema") != "parr0t.context-qualified-workset.v1"
+                or payload.get("adjacency") != "bound"
+                or not isinstance(manifest_id, str) or len(manifest_id) != 64
+                or any(c not in "0123456789abcdef" for c in manifest_id)):
+            raise ValueError("E_PACKAGED_DRAFT_CURRENT_CONTEXT_INVALID")
+        rows = read_segments(path)
+        for row in rows:
+            if row.id in qualified or (selection_mode == "strict" and row.id not in shipped):
+                raise ValueError("E_PACKAGED_DRAFT_CURRENT_CONTEXT_INVALID")
+            qualified[row.id] = row
+        wanted.setdefault(manifest_id, set()).update(row.id for row in rows)
+        inputs_by_path.append((manifest_id, rows))
+    if not qualified:
+        raise ValueError("E_PACKAGED_DRAFT_CURRENT_CONTEXT_INVALID")
+    projections = {}
+    for manifest_id, targets in wanted.items():
+        manifest_path = work_dir / ".game-l10n/context-progress/manifests" / (manifest_id + ".json")
+        manifest = document(manifest_path)
+        _, manifest = _load_context_manifest(work_dir, {
+            "input_context_manifest": manifest_path.relative_to(work_dir).as_posix(),
+            "context_manifest_id": manifest_id,
+            "context_source_policies": manifest.get("content_source_policies"),
+            "content_source_policy": manifest.get("content_source_policy"),
+        }, expand_chunks=False)
+        if manifest["context_contract_fingerprints"] != context_contract_fingerprints():
+            raise ValueError("E_PACKAGED_DRAFT_CURRENT_CONTEXT_INVALID")
+        projected = {}
+        bound_chunks = {binding_id for target in targets
+                        if isinstance(fragment_id := qualified[target].metadata.get("parr0t_context_fragment_id"), str)
+                        for binding_id in fragment_bindings.get(fragment_id, ())}
+        for entry in manifest["chunks"]:
+            if entry["binding_id"] not in bound_chunks:
+                continue
+            chunk = _load_one_context_chunk(work_dir, entry)
+            rows = [_segment_from_context_row(row) for row in chunk["rows"]]
+            if not any(row.id in targets for row in rows):
+                continue
+            if "payload_sha256" in entry:
+                document(work_dir / ".game-l10n/context-progress/chunks" / (entry["payload_sha256"] + ".json"))
+            if any(row.id not in current or unfocused(row) != unfocused(current[row.id]) for row in rows):
+                raise ValueError("E_PACKAGED_DRAFT_CURRENT_CONTEXT_INVALID")
+            inputs = _chunk_localization(rows, localization).get("localization_inputs")
+            if (chunk["binding"].get("source_digest") != stable_hash([asdict(row) for row in rows])
+                    or (stable_hash(inputs) if inputs else None) != chunk["binding"].get("localization_inputs_digest")):
+                raise ValueError("E_PACKAGED_DRAFT_CURRENT_CONTEXT_INVALID")
+            policy = next((item for item in manifest.get("content_source_policies", [])
+                           if item["policy_digest"] == chunk["binding"].get("content_source_policy_digest")),
+                          manifest.get("content_source_policy"))
+            if (chunk["binding"].get("content_source_policy_digest") is not None and policy is None
+                    or _context_binding(rows,
+                        source_inventory_fingerprint=chunk["binding"]["source_inventory_fingerprint"],
+                        resolved_context_mode=manifest["resolved_context_mode"],
+                        contract_fingerprints=context_contract_fingerprints(), localization=localization,
+                        content_source_policy=policy, semantic_route=chunk["binding"].get("semantic_route", ""),
+                        runtime_model=chunk["binding"].get("runtime_model", "")) != chunk["binding"]):
+                raise ValueError("E_PACKAGED_DRAFT_CURRENT_CONTEXT_INVALID")
+            found = _find_context_fragment(fragments, binding=chunk["binding"], rows=chunk["rows"],
+                                           content_source_policy=policy)
+            if found is None:
+                continue
+            fragment_path, fragment = found
+            document(fragment_path)
+            pack = merge_context_parts([fragment["context_part"]], manifest["resolved_context_mode"])
+            for row in rows:
+                if row.id not in targets:
+                    continue
+                if row.id in projected:
+                    raise ValueError("E_PACKAGED_DRAFT_CURRENT_CONTEXT_INVALID")
+                focus = _shared_context(localization["project"], row, localization["glossary"],
+                                        characters.get(row.speaker), pack, focused=True)
+                evidence = {key: focus[key] for key in _CONTEXT_FOCUS_FIELDS if focus[key]}
+                projected[row.id] = replace(row, metadata={**row.metadata,
+                    "parr0t_focused_context": evidence, "parr0t_context_fragment_id": fragment["result_id"]})
+        projections[manifest_id] = projected
+    for manifest_id, rows in inputs_by_path:
+        for row in rows:
+            original = current.get(row.id)
+            raw = replace(row, metadata={key: value for key, value in row.metadata.items()
+                                        if key not in _CONTEXT_REVIEW_ENRICHMENT_FIELDS})
+            baseline = (replace(original, metadata={key: value for key, value in original.metadata.items()
+                                                    if key not in _CONTEXT_REVIEW_ENRICHMENT_FIELDS})
+                        if original is not None else None)
+            if (raw != baseline
+                    or not _reviewed_display_operand(row)
+                    or (row != projections[manifest_id].get(row.id)
+                        and not (row.id in deterministic and row == original))):
+                raise ValueError("E_PACKAGED_DRAFT_CURRENT_CONTEXT_INVALID")
+    selected = {key: qualified[key] for key in current if key in qualified and key in shipped}
+    return selected, {
+        "selection_mode": selection_mode, "total_qualified": len(qualified),
+        "selected": len(selected), "nonpackage_pending": len(qualified) - len(selected),
+        "qualified_targets_digest": stable_hash(sorted(qualified)),
+        "selected_targets_digest": stable_hash(sorted(selected)),
+        "inventory_fingerprint": state["primary_fingerprint"], "files": references}
+
+
+def _prepare_current_context_draft_review(work_dir, archive, binding, *, archive_sha256, shipped, prior,
+                                          worksets, provider, model, max_calls, config, target_language,
+                                          engine_controls, integrity, models, selection_mode):
+    from .data_plane_task import _package_user_approval_rows
+    from .store import exclusive_file_lock
+
+    def digest(path):
+        with path.open("rb") as handle:
+            return hashlib.file_digest(handle, "sha256").hexdigest()
+
+    result_path = _delivery_catalog_path(work_dir, binding["result"])
+    if digest(result_path) != binding["result_sha256"] or digest(archive) != archive_sha256:
+        raise ValueError("E_PACKAGED_DRAFT_REVIEW_SCOPE")
+    acceptance = _package_user_approval_rows(work_dir, binding)
+    contexts, context_proof = _qualified_packaged_review_contexts(
+        work_dir, worksets, shipped, config, selection_mode=selection_mode)
+    proof = {"kind": "new_current_context_first_review", "archive_sha256": archive_sha256,
+             "result": binding["result"], "result_sha256": binding["result_sha256"],
+             "acceptance_receipt": binding["acceptance_receipt"], "current_context": context_proof,
+             "selection_mode": selection_mode, "original_authored_context_claimed": False}
+    selection = {key: context_proof[key] for key in
+                 ("selection_mode", "total_qualified", "selected", "nonpackage_pending")}
+    counts = Counter()
+    held = set()
+    approved = {row.segment_id for row, is_approved, _ in _bound_delivery_snapshots(
+        work_dir, Counter(), approval_contexts=contexts, on_held_approval=lambda row, state: held.add(row.segment_id))
+                if is_approved} if contexts else set()
+    prepared, keys, scopes, existing = [], [], {}, set()
+    root = work_dir / ".game-l10n/native/current-context-first-review"
+    root.mkdir(parents=True, exist_ok=True)
+    with exclusive_file_lock(root / "preparation.lock", issue_code="E_PACKAGED_DRAFT_FIRST_REVIEW_BUSY"):
+        registry_path = root / "bindings.json"
+        registry = json.loads(registry_path.read_bytes()) if registry_path.exists() else {}
+        checked_queues = set()
+        proof_path = root / "authorities" / (stable_hash(proof) + ".json")
+        if not proof_path.exists():
+            _atomic_json(proof_path, proof)
+        elif json.loads(proof_path.read_bytes()) != proof:
+            raise ValueError("E_PACKAGED_DRAFT_FIRST_REVIEW_BINDING_CHANGED")
+        proof_reference = {"authority": proof_path.relative_to(work_dir).as_posix(), "sha256": digest(proof_path)}
+        for target, segment in contexts.items():
+            row = prior[target]
+            if row.source != segment.source or row.candidate_digest != stable_hash(row.text):
+                raise ValueError("E_PACKAGED_DRAFT_REVIEW_SCOPE")
+            if (row.status != "accepted_unreviewed" or row.acceptance_authority != "user_policy"
+                    or not _approved_package_row(work_dir, row, acceptance)):
+                raise ValueError("E_PACKAGED_DRAFT_REVIEW_SCOPE")
+            approval_state, _ = _review_approval_state(work_dir, row, segment=segment, match_result=False)
+            if approval_state != "missing" or target in approved or target in held or any(
+                    item.stage in JUDGE_STAGES and item.status in {"approved", "advisory_ok"}
+                    and item.operational is not True for item in row.attempts):
+                counts["already_reviewed_or_held"] += 1
+                continue
+            key = stable_hash([target, row.source, row.candidate_generation, row.candidate_digest])
+            scope = stable_hash([stable_hash(row.to_dict()), asdict(segment), provider, model, max_calls, selection_mode])
+            if key in registry:
+                previous = registry[key]
+                if previous["scope_sha256"] != scope:
+                    raise ValueError("E_PACKAGED_DRAFT_FIRST_REVIEW_ALREADY_BOUND")
+                if previous["input"] not in checked_queues:
+                    queue = _delivery_catalog_path(work_dir, previous["input"])
+                    if digest(queue) != previous["input_sha256"]:
+                        raise ValueError("E_PACKAGED_DRAFT_FIRST_REVIEW_BINDING_CHANGED")
+                    checked_queues.add(previous["input"])
+                existing.add(previous["input"])
+                counts["already_queued"] += 1
+                continue
+            if _review_model_call_counts(row, model, models)[0] >= max_calls:
+                counts["model_limit"] += 1
+                continue
+            if (target_language_review_reasons(row.text, target_language, segment.metadata)
+                    or engine_controls.findall(row.source) != engine_controls.findall(row.text)
+                    or validate_integrity(segment, row.text, **integrity)):
+                counts["unsafe_candidate"] += 1
+                continue
+            candidate = {"text": row.text, "generation": row.candidate_generation,
+                         "digest": row.candidate_digest, "provider": row.translator,
+                         **{name: row.metadata[name] for name in ("content_provenance", "content_provenance_lineage")
+                            if name in row.metadata}}
+            saved = replace(row, metadata={**row.metadata, _PACKAGED_DRAFT_REVIEW: {
+                "archive_sha256": archive_sha256, "provider": provider, "model": model, "max_calls": max_calls,
+                "current_context_first_review": proof_reference}})
+            saved.metadata.pop(_SAME_MODEL_FALLBACK, None)
+            bound = replace(segment, metadata={**segment.metadata, CANDIDATE_METADATA_KEY: candidate})
+            prepared.append(_pending_segment(bound, saved))
+            keys.append(key)
+            scopes[key] = scope
+        # Fence every original input before publishing any new review authority.
+        for name, expected in context_proof["files"].items():
+            if digest(_delivery_catalog_path(work_dir, name)) != expected:
+                raise ValueError("E_PACKAGED_DRAFT_CURRENT_CONTEXT_CHANGED")
+        if (digest(result_path) != binding["result_sha256"] or digest(archive) != archive_sha256
+                or _package_user_approval_rows(work_dir, binding) != acceptance):
+            raise ValueError("E_PACKAGED_DRAFT_REVIEW_SCOPE")
+        input_path = None
+        if prepared:
+            destination = root / "queues" / stable_hash([selection_mode, sorted(keys)])
+            input_path = destination / "strong-input.json"
+            _issue_review_queue(work_dir, prepared, "escalation", stable_hash(proof), {})
+            _atomic_json(input_path, {"schema": "parr0t.native-review-queue.v1", "adjacency": "bound",
+                                      "segments": [asdict(row) for row in prepared]})
+            write_results(destination / "accepted.json", [])
+            queue_digest = digest(input_path)
+            for key in keys:
+                registry[key] = {"scope_sha256": scopes[key], "input": input_path.relative_to(work_dir).as_posix(),
+                                 "input_sha256": queue_digest}
+            _atomic_json(registry_path, registry)
+    return {"records": len(shipped), **selection, "queued": len(prepared), "prior_approved": 0,
+            "status": ("no_package_overlap" if not contexts else "review_queued" if prepared
+                       else "already_queued" if existing else "no_review_queued"),
+            **counts, "model": model, "max_calls": max_calls,
+            "input": input_path.relative_to(work_dir).as_posix() if input_path else None,
+            "existing_review_inputs": sorted(existing), "original_authored_context_claimed": False,
+            "current_context_bound": True}
+
+
+def _current_context_first_review_task_output(work_dir, source, segments):
+    """Keep an initial first-review receipt on one canonical native manifest."""
+    initial, authorities, receipts = [], {}, {}
+    for segment in segments:
+        state = segment.metadata.get(REVIEW_STATE_KEY, {})
+        scope = state.get("metadata", {}).get(_PACKAGED_DRAFT_REVIEW, {})
+        reference = scope.get("current_context_first_review")
+        if reference is None:
+            initial.append(False)
+            continue
+        name = reference["authority"]
+        if name not in authorities:
+            body = _delivery_catalog_path(work_dir, name).read_bytes()
+            proof = json.loads(body)
+            authorities[name] = (hashlib.sha256(body).hexdigest(), stable_hash(proof), proof)
+        if authorities[name][0] != reference["sha256"]:
+            raise ValueError("E_PACKAGED_DRAFT_FIRST_REVIEW_BINDING_CHANGED")
+        key = state["queue_receipt"]
+        if key not in receipts:
+            receipts[key] = json.loads(_review_receipt_path(work_dir, key).read_bytes())
+        receipt = receipts[key]
+        initial.append(receipt["route"] == "escalation" and receipt["predecessor"] == authorities[name][1])
+    if not any(initial):
+        return None
+    if not all(initial):
+        raise ValueError("E_PACKAGED_DRAFT_FIRST_REVIEW_BINDING_CHANGED")
+    checked = set()
+    for _, _, proof in authorities.values():
+        for name, expected_digest in proof["current_context"]["files"].items():
+            if name in checked:
+                continue
+            with _delivery_catalog_path(work_dir, name).open("rb") as handle:
+                if hashlib.file_digest(handle, "sha256").hexdigest() != expected_digest:
+                    raise ValueError("E_PACKAGED_DRAFT_CURRENT_CONTEXT_CHANGED")
+            checked.add(name)
+    registry = json.loads((work_dir / ".game-l10n/native/current-context-first-review/bindings.json").read_bytes())
+    expected = set()
+    source_digest = hashlib.sha256(source.read_bytes()).hexdigest()
+    for segment in segments:
+        candidate = segment.metadata[CANDIDATE_METADATA_KEY]
+        entry = registry[stable_hash([segment.id, segment.source, candidate["generation"], candidate["digest"]])]
+        if (source != _delivery_catalog_path(work_dir, entry["input"])
+                or source_digest != entry["input_sha256"]):
+            raise ValueError("E_PACKAGED_DRAFT_FIRST_REVIEW_BINDING_CHANGED")
+        expected.add(entry["input"])
+    if len(expected) != 1:
+        raise ValueError("E_PACKAGED_DRAFT_FIRST_REVIEW_BINDING_CHANGED")
+    return source.parent / "tasks"
+
+
 def _prepare_packaged_draft_review(
     work_dir: Path, archive: Path, binding: dict, output: Path, *, archive_sha256: str,
     expected_records: int, max_calls: int, config: dict, target_language: str, engine_controls: Any,
+    worksets: Iterable[Path] = (), current_context_selection: str = "strict",
     **integrity: Any,
 ) -> dict[str, Any]:
     from zipfile import ZipFile
 
+    from .data_plane_task import _check_reviewed_text_archive_integrity
     from .model_policy import NATIVE_ROLE_ROUTES, native_role_bindings
     from .native_runtime import native_runtime
     from .release_checkpoint import CHECKPOINT_NAME
@@ -3180,12 +3491,20 @@ def _prepare_packaged_draft_review(
     provider = NATIVE_ROLE_ROUTES["review-fallback"]
     models = native_runtime(work_dir, required=True)["models"]
     model = models.get(provider)
-    if (output.exists() or expected_records < 1 or max_calls < 1 or not model
+    worksets = tuple(worksets)
+    if (current_context_selection not in {"strict", "intersect-package"}
+            or (current_context_selection != "strict" and not worksets)):
+        raise ValueError("E_PACKAGED_DRAFT_REVIEW_SCOPE")
+    if ((output.exists() and not worksets) or expected_records < 1 or max_calls < 1 or not model
             or native_role_bindings(config).get(provider) != model
             or provider not in routing["reviewers"]
             or not routing.get("review_triagers")
             or max_calls > routing.get("review_model_call_limits", {}).get(model, 0)):
         raise ValueError("E_PACKAGED_DRAFT_REVIEW_SCOPE")
+    if worksets:
+        # First review admits an immutable archive, not its legacy review authority.
+        # Each selected draft still needs its exact acceptance and current context below.
+        _check_reviewed_text_archive_integrity(work_dir, archive, binding)
     with ZipFile(archive) as source:
         entries = json.loads(source.read(CHECKPOINT_NAME))["entries"]
     shipped = {row["id"] for row in entries if row["status"] == "accepted_unreviewed"}
@@ -3195,6 +3514,12 @@ def _prepare_packaged_draft_review(
              if row.segment_id in shipped}
     if set(prior) != shipped:
         raise ValueError("E_PACKAGED_DRAFT_REVIEW_SCOPE")
+    if worksets:
+        return _prepare_current_context_draft_review(
+            work_dir, archive, binding, archive_sha256=archive_sha256, shipped=shipped, prior=prior,
+            worksets=worksets, provider=provider, model=model, max_calls=max_calls, config=config,
+            target_language=target_language, engine_controls=engine_controls, integrity=integrity, models=models,
+            selection_mode=current_context_selection)
     picked = []
     counts: Counter[str] = Counter()
     for segment in read_segments(work_dir / binding["inventory"]):
@@ -3565,8 +3890,8 @@ def collect_native_review(
     if routing.get("review_triagers"):
         if tier == "triage" and bound_tier != "triage":
             raise ValueError("E_NATIVE_REVIEW_TIER_INVALID")
-        if tier == "triage" and (manifest.get("route_binding") or {}).get("provider") != routing["review_triagers"][0]:
-            raise ValueError("E_NATIVE_REVIEW_TRIAGE_ROUTE_INVALID")
+        # New dispatch validates the current route; collection preserves the
+        # immutable manifest's historical provider/model provenance.
         _review_admission(work_dir, segments, routing,
                           stage="review-triage" if tier == "triage" else "review")
     if user_requested_model_replan:

@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from uuid import uuid4
 
@@ -152,6 +153,16 @@ def _guarded_selection(workspace: Path, guarded: bool | None) -> bool:
     )
 
 
+def _control_runtime_root(workspace: Path) -> Path:
+    """Keep mutable controller/child sessions outside immutable job snapshots."""
+    workspace = workspace.resolve()
+    root = (Path(tempfile.gettempdir()).resolve() / "parr0t-omp-control"
+            / sha256(str(workspace).encode("utf-8")).hexdigest())
+    if root.is_relative_to(workspace) or root.resolve() != root:
+        raise ValueError("E_OMP_CONTROL_RUNTIME_OUTSIDE_WORKSPACE_REQUIRED")
+    return root
+
+
 def _plan_command(
     workspace: Path, model: str, mode: str = "auto", *, guarded: bool | None = None,
     thinking: str | None = None,
@@ -175,7 +186,7 @@ def _plan_command(
     if not extension.is_file():
         raise ValueError("E_OMP_CONTROL_GUARD_REQUIRED" if guarded else "E_OMP_CONTROL_PROMPT_HELPER_REQUIRED")
     guard = extension if guarded else None
-    launch_dir = workspace / ".game-l10n" / "omp-control" / uuid4().hex
+    launch_dir = _control_runtime_root(workspace) / uuid4().hex
     session_dir = launch_dir / "sessions"
     command = [
         executable, "--cwd", str(workspace), "--model", model,
@@ -228,7 +239,8 @@ def _launch(
         workspace, model, mode, guarded=guarded, thinking=thinking,
     )
     session_dir = launch_dir / "sessions"
-    session_dir.mkdir(parents=True)
+    launch_dir.mkdir(parents=True, mode=0o700)
+    session_dir.mkdir(mode=0o700)
     record = {
         "schema": "parr0t.omp-control-launch.v1", "status": "starting",
         "model": command[command.index("--model") + 1], "requested_model": model,

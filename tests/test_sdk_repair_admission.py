@@ -14,7 +14,8 @@ from game_l10n.data_plane_task import _load_bound_data_plane_relay
 from game_l10n.errors import ConfigurationError
 from game_l10n.native_runtime import configure_native_runtime
 from game_l10n.sdk_operations import prepare_operation, seal_operation
-from game_l10n.sdk_repair import check_repair, diagnose_repair_failure, prepare_repair, validate_repair
+from game_l10n.sdk_repair import (check_repair, diagnose_repair_failure, prepare_repair,
+                                  validate_repair, prepare_recovery_request, repair_scope_status)
 from game_l10n.extractor_preparation import check_extractor_preparation
 from game_l10n.workspace import load_config, record_sdk_activation, require_sdk_activation
 from tests import test_sdk_operations as operation_tests
@@ -620,6 +621,629 @@ class SdkRepairAdmissionTests(unittest.TestCase):
         with self.assertRaises(ConfigurationError):
             validate_repair(self.work, fresh_task)
         self.assertEqual(originals, {path: path.read_bytes() for path in originals})
+
+    def scope_status(self, task, prior, relay):
+        with (patch('game_l10n.data_plane_task._load_bound_data_plane_relay', return_value=(relay, task)),
+              patch('game_l10n.native_runtime.require_native_workers_ended'),
+              patch('game_l10n.native_runtime.native_launch_evidence', return_value={'issue_codes': []})):
+            return repair_scope_status(self.work, prior)
+
+    def test_scope_counts_distinguish_original_protection_from_new_control_request(self):
+        task, prior, relay, receipt = self.ended_repair()
+        original = deepcopy(task['sdk_repair'])
+        protected = self.work / 'input.bin'
+        contents = protected.read_bytes()
+        protected.write_bytes(contents + b'changed')
+        generated = prior.parent / 'unrelated.json'
+        generated.write_text('{}', encoding='utf-8')
+        canonical = self.work / '.game-l10n/canonical-recovery-request.json'
+        canonical.write_text(json.dumps(self.request_for({'recovery_relay': prior.relative_to(self.work).as_posix()})),
+                             encoding='utf-8')
+        gates = self.scope_status(task, prior, relay)
+        self.assertEqual(gates['protected_existing_changed'], 1)
+        self.assertEqual(gates['protected_existing_removed'], 0)
+        self.assertEqual(gates['unallowed_new'], 2)
+        with self.assertRaisesRegex(ConfigurationError, '^E_SDK_REPAIR_SCOPE_INVALID$'):
+            self.recover(task, prior, relay)
+        protected.unlink()
+        gates = self.scope_status(task, prior, relay)
+        self.assertEqual(gates['protected_existing_changed'], 0)
+        self.assertEqual(gates['protected_existing_removed'], 1)
+        protected.write_bytes(contents)
+        generated.unlink()
+        canonical.unlink()
+        # Even task-generated names cannot waive original protected snapshots.
+        protected_name = 'receipt.json'
+        protected_path = prior.parent / protected_name
+        task['sdk_repair']['protected_workspace'][protected_path.relative_to(self.work).as_posix()] = sha256(
+            protected_path.read_bytes()).hexdigest()
+        protected_path.write_bytes(protected_path.read_bytes() + b'\n')
+        self.assertEqual(self.scope_status(task, prior, relay)['protected_existing_changed'], 1)
+        self.assertEqual(original['protected_workspace'], {
+            name: digest for name, digest in task['sdk_repair']['protected_workspace'].items()
+            if name != protected_path.relative_to(self.work).as_posix()})
+
+    def test_core_recovery_request_requires_exact_immutable_payload_free_binding(self):
+        task, prior, relay, receipt = self.ended_repair()
+        original = {path: path.read_bytes() for path in (prior, prior.with_name('task.json'), receipt)}
+        original_grant = deepcopy(task['sdk_repair'])
+        output = '.game-l10n/core-recovery-request.json'
+        with (patch('game_l10n.data_plane_task._load_bound_data_plane_relay', return_value=(relay, task)),
+              patch('game_l10n.native_runtime.require_native_workers_ended'),
+              patch('game_l10n.native_runtime.native_launch_evidence', return_value={'issue_codes': []})):
+            prepare_recovery_request(self.work, prior, output=output)
+            first = (self.work / output).read_bytes()
+            prepare_recovery_request(self.work, prior, output=output)
+            self.assertEqual((self.work / output).read_bytes(), first)
+            self.assertEqual(repair_scope_status(self.work, prior)['unallowed_new'], 0)
+            request = json.loads(first)
+            request['payload'] = {'private': 'forbidden'}
+            (self.work / output).write_text(json.dumps(request), encoding='utf-8')
+            self.assertFalse(repair_scope_status(self.work, prior)['generated_bindings_valid'])
+            with self.assertRaises(ConfigurationError):
+                prepare_recovery_request(self.work, prior, output=output)
+            (self.work / output).write_bytes(first)
+            for protected in original:
+                before = protected.read_bytes()
+                protected.write_bytes(before + b'\n')
+                with self.subTest(protected=protected.name), self.assertRaises(ConfigurationError):
+                    validate_repair(self.work, task)
+                protected.write_bytes(before)
+        self.assertEqual(task['sdk_repair'], original_grant)
+        self.assertEqual(original, {path: path.read_bytes() for path in original})
+
+    def test_caller_created_canonical_request_is_not_retroactively_adopted(self):
+        task, prior, relay, _ = self.ended_repair()
+        output = '.game-l10n/caller-recovery-request.json'
+        path = self.work / output
+        path.write_text(json.dumps(self.request_for({'recovery_relay': prior.relative_to(self.work).as_posix()})),
+                        encoding='utf-8')
+        with (patch('game_l10n.data_plane_task._load_bound_data_plane_relay', return_value=(relay, task)),
+              patch('game_l10n.native_runtime.require_native_workers_ended'),
+              patch('game_l10n.native_runtime.native_launch_evidence', return_value={'issue_codes': []})):
+            self.assertEqual(repair_scope_status(self.work, prior)['unallowed_new'], 1)
+            with self.assertRaises(ConfigurationError):
+                prepare_recovery_request(self.work, prior, output=output)
+        self.assertFalse((prior.parent / 'sdk-repair-recovery-control.json').exists())
+
+    def test_scope_metadata_cli_rejects_invalid_receipt_without_private_output(self):
+        task, prior, relay, receipt = self.ended_repair()
+        receipt.write_text(json.dumps({'task_id': 'private-wrong-task', 'status': 'error',
+                                       'execution': {'complete': True}}), encoding='utf-8')
+        output = io.StringIO()
+        with (patch('game_l10n.data_plane_task._load_bound_data_plane_relay', return_value=(relay, task)),
+              patch('game_l10n.native_runtime.require_native_workers_ended'),
+              patch('game_l10n.native_runtime.native_launch_evidence', return_value={'issue_codes': []}),
+              redirect_stdout(output)):
+            self.assertEqual(main(['sdk-repair-scope-status', '--workspace', str(self.work),
+                                   '--relay', prior.relative_to(self.work).as_posix()]), 1)
+        gates = json.loads(output.getvalue())
+        self.assertEqual(set(gates), {'grant_schema', 'activation', 'selection', 'protected_existing_changed',
+                                     'protected_existing_removed', 'unallowed_new', 'authority_digest',
+                                     'ungranted_sdk', 'unsafe_writable', 'recovery_fence',
+                                     'grant_inspected', 'task_sdk_repair_missing', 'grant_mapping',
+                                     'grant_schema_supported', 'grant_protected_workspace_mapping',
+                                     'grant_authorities_list', 'grant_sdk_baseline_list',
+                                     'grant_writable_paths_list', 'grant_tests_list',
+                                     'relay_path_valid', 'relay_task_binding', 'task_role_valid',
+                                     'launch_contract_present', 'workers_ended', 'launch_evidence_valid',
+                                     'repair_artifact_absent', 'receipt_valid', 'immutable_bindings',
+                                     'scope_predicates_evaluated', 'generated_bindings_valid',
+                                     'completed_checks_valid', 'completed_report_valid',
+                                     'completed_metadata_present', 'completed_metadata_valid',
+                                     'completed_envelope_missing', 'completed_envelope_matches',
+                                     'completed_receipt_success', 'completed_error_receipt_valid',
+                                     'completed_recovery_marker_valid', 'completed_recovery_eligible',
+                                     'completed_recovery_sealed'} | {
+            f'scope_{change}_{category}' for change in ('changed', 'removed', 'new')
+            for category in ('core_task_output', 'core_other_control', 'sdk_authority', 'source_inventory',
+                             'private_other', 'core_task_bound', 'core_task_unbound',
+                             'control_host_policy_evidence', 'control_host_launch_evidence',
+                             'control_host_timing_evidence', 'control_host_runtime_metadata',
+                             'control_host_session_history', 'control_host_launch_bookkeeping', 'control_other')})
+        self.assertTrue(gates['grant_schema'])
+        self.assertTrue(gates['grant_inspected'])
+        self.assertTrue(gates['relay_task_binding'])
+        self.assertFalse(gates['receipt_valid'])
+        self.assertFalse(gates['scope_predicates_evaluated'])
+        self.assertTrue(all(type(value) in {bool, int} for value in gates.values()))
+
+    def test_real_prepare_end_metadata_and_recovery_route_preserves_original_grant(self):
+        from game_l10n.native_runtime import record_native_launch
+
+        def cli(command, *args):
+            stream = io.StringIO()
+            with redirect_stdout(stream):
+                self.assertEqual(main([command, '--workspace', str(self.work), *args]), 0)
+            return json.loads(stream.getvalue())
+
+        request = self.work / 'repair-request.json'
+        request.write_text(json.dumps(self.request_for()), encoding='utf-8')
+        prepared = cli('prepare-data-plane-task', '--worker-role', 'source_probe', '--purpose',
+                       'extractor_preparation', '--sdk-request', str(request), '--output', self.arguments['output'])
+        prior = self.work / prepared['relay_path']
+        relay, task = _load_bound_data_plane_relay(self.work, prior)
+        original_task, original_relay = (self.work / relay['task_path']).read_bytes(), prior.read_bytes()
+        self.write_repair_scripts()
+        record_native_launch(self.work, prior, event='capability-available')
+        record_native_launch(self.work, prior, event='worker-started', task='worker-0',
+                             worker_id='synthetic-worker', model=relay['launch_contract']['model'])
+        (self.work / relay['expected_envelope']).write_text('{malformed', encoding='utf-8')
+        sealed = cli('seal-data-plane-task', '--relay', prepared['relay_path'], '--worker-ended')
+        self.assertEqual(sealed['status'], 'error')
+        self.assertIn('malformed_response', sealed['issue_codes'])
+        gates = cli('sdk-repair-scope-status', '--relay', prepared['relay_path'])
+        self.assertTrue(gates['grant_schema'])
+        self.assertTrue(gates['grant_inspected'])
+        self.assertFalse(gates['task_sdk_repair_missing'])
+        self.assertTrue(gates['grant_mapping'])
+        for field in ('schema_supported', 'protected_workspace_mapping', 'authorities_list',
+                      'sdk_baseline_list', 'writable_paths_list', 'tests_list'):
+            self.assertTrue(gates['grant_' + field])
+        self.assertTrue(gates['receipt_valid'])
+        self.assertTrue(gates['immutable_bindings'])
+        self.assertTrue(gates['scope_predicates_evaluated'])
+        self.assertTrue(gates['generated_bindings_valid'])
+        self.assertEqual(gates['protected_existing_changed'], 0)
+        self.assertEqual(gates['unallowed_new'], 0)
+        protected = self.work / 'input.bin'
+        before = protected.read_bytes()
+        protected.write_bytes(before + b'original-snapshot-drift')
+        self.assertEqual(cli('sdk-repair-scope-status', '--relay', prepared['relay_path'])[
+            'protected_existing_changed'], 1)
+        with self.assertRaisesRegex(ConfigurationError, '^E_SDK_REPAIR_SCOPE_INVALID$'):
+            prepare_repair(self.work, self.activation, {'recovery_relay': prepared['relay_path']},
+                           output='.game-l10n/data-plane/blocked-recovery')
+        protected.write_bytes(before)
+        caller_request = self.work / '.game-l10n/caller-canonical.json'
+        caller_request.write_text(json.dumps(self.request_for({'recovery_relay': prepared['relay_path']})),
+                                  encoding='utf-8')
+        self.assertEqual(cli('sdk-repair-scope-status', '--relay', prepared['relay_path'])['unallowed_new'], 1)
+        self.assertEqual(main(['prepare-data-plane-task', '--workspace', str(self.work),
+            '--worker-role', 'source_probe', '--purpose', 'extractor_preparation',
+            '--sdk-request', caller_request.relative_to(self.work).as_posix(),
+            '--output', '.game-l10n/data-plane/blocked-recovery']), 2)
+        caller_request.unlink()
+        recovery_request = '.game-l10n/core-recovery-request.json'
+        cli('prepare-sdk-repair-recovery-request', '--relay', prepared['relay_path'], '--output', recovery_request)
+        fresh = cli('prepare-data-plane-task', '--worker-role', 'source_probe', '--purpose',
+                    'extractor_preparation', '--sdk-request', recovery_request,
+                    '--output', '.game-l10n/data-plane/synthetic-recovery')
+        _, fresh_task = _load_bound_data_plane_relay(self.work, self.work / fresh['relay_path'])
+        self.assertEqual(fresh_task['sdk_repair']['writable_paths'], task['sdk_repair']['writable_paths'])
+        self.assertEqual(fresh_task['sdk_repair']['tests'], task['sdk_repair']['tests'])
+        self.assertEqual((self.work / relay['task_path']).read_bytes(), original_task)
+        self.assertEqual(prior.read_bytes(), original_relay)
+
+    def test_scope_type_gates_identify_each_missing_or_malformed_grant_field(self):
+        task, prior, relay, _ = self.ended_repair()
+        cases = [('missing', None, 'task_sdk_repair_missing'),
+                 ('null', None, 'grant_mapping'), ('scalar', 'private-value', 'grant_mapping'),
+                 ('schema', 'unsupported-private-schema', 'grant_schema_supported'),
+                 ('protected_workspace', [], 'grant_protected_workspace_mapping'),
+                 ('authorities', {}, 'grant_authorities_list'),
+                 ('sdk_baseline', {}, 'grant_sdk_baseline_list'),
+                 ('writable_paths', {}, 'grant_writable_paths_list'),
+                 ('tests', {}, 'grant_tests_list')]
+        for field, value, failed_gate in cases:
+            candidate = deepcopy(task)
+            if field == 'missing':
+                candidate.pop('sdk_repair')
+            elif field in {'null', 'scalar'}:
+                candidate['sdk_repair'] = value
+            else:
+                candidate['sdk_repair'][field] = value
+            with self.subTest(field=field):
+                gates = self.scope_status(candidate, prior, relay)
+                self.assertTrue(gates['relay_task_binding'])
+                self.assertTrue(gates['grant_inspected'])
+                self.assertEqual(gates['task_sdk_repair_missing'], field == 'missing')
+                self.assertEqual(gates[failed_gate], field == 'missing')
+                self.assertFalse(gates['grant_schema'])
+                self.assertFalse(gates['scope_predicates_evaluated'])
+                self.assertTrue(gates['receipt_valid'])
+                self.assertTrue(gates['immutable_bindings'])
+                self.assertTrue(all(type(child) in {bool, int} for child in gates.values()))
+
+    def test_official_nonrepair_source_evidence_task_is_identified_without_private_output(self):
+        output = io.StringIO()
+        with redirect_stdout(output):
+            self.assertEqual(main(['sdk-repair-scope-status', '--workspace', str(self.work),
+                                   '--relay', self.prior]), 1)
+        gates = json.loads(output.getvalue())
+        self.assertTrue(gates['relay_task_binding'])
+        self.assertTrue(gates['grant_inspected'])
+        self.assertTrue(gates['task_sdk_repair_missing'])
+        self.assertFalse(gates['grant_mapping'])
+        self.assertFalse(gates['grant_schema'])
+        self.assertFalse(gates['scope_predicates_evaluated'])
+        self.assertTrue(all(type(child) in {bool, int} for child in gates.values()))
+
+    def repair_cli(self, command, *args, expected=0):
+        stream = io.StringIO()
+        with redirect_stdout(stream):
+            code = main([command, '--workspace', str(self.work), *args])
+        self.assertEqual(code, expected, stream.getvalue())
+        return json.loads(stream.getvalue())
+
+    def completed_missing_delivery(self):
+        from game_l10n.native_runtime import record_native_launch
+
+        request = self.work / 'repair-request.json'
+        request.write_text(json.dumps(self.request_for()), encoding='utf-8')
+        prepared = self.repair_cli('prepare-data-plane-task', '--worker-role', 'source_probe',
+                                  '--purpose', 'extractor_preparation', '--sdk-request', str(request),
+                                  '--output', self.arguments['output'])
+        prior = self.work / prepared['relay_path']
+        relay, task = _load_bound_data_plane_relay(self.work, prior)
+        self.write_repair_scripts()
+        record_native_launch(self.work, prior, event='capability-available')
+        record_native_launch(self.work, prior, event='worker-started', task='worker-0',
+                             worker_id='synthetic-completed-worker', model=relay['launch_contract']['model'])
+        check_repair(self.work, task, prior)
+        envelope = self.work / relay['expected_envelope']
+        envelope.write_text('{malformed', encoding='utf-8')
+        failed = self.repair_cli('seal-data-plane-task', '--relay', prepared['relay_path'], '--worker-ended')
+        self.assertEqual(failed['status'], 'error')
+        self.assertIn('malformed_response', failed['issue_codes'])
+        # Model a worker whose artifact was completed but control delivery was
+        # absent at hand-off. Only the synthetic fixture removes its bad envelope.
+        envelope.unlink()
+        return task, relay, prior, self.work / failed['receipt_path']
+
+    def test_completed_repair_recovery_seals_without_rerunning_and_preserves_ended_evidence(self):
+        from game_l10n.sdk_operations import operation_metadata
+
+        task, relay, prior, receipt = self.completed_missing_delivery()
+        original_receipt = receipt.read_bytes()
+        immutable_paths = [prior, self.work / relay['task_path'], self.work / task['output_artifact'],
+                           *(prior.parent / 'sdk-repair-checks' / ('0.' + suffix)
+                             for suffix in ('success.json', 'task.json', 'log')),
+                           self.work / '.game-l10n/sdk-activation.json']
+        immutable = {path: path.read_bytes() for path in immutable_paths}
+        gates = self.repair_cli('sdk-repair-scope-status', '--relay', str(prior))
+        self.assertFalse(gates['repair_artifact_absent'])
+        self.assertTrue(gates['receipt_valid'])
+        self.assertTrue(gates['scope_predicates_evaluated'])
+        self.assertTrue(gates['completed_checks_valid'])
+        self.assertTrue(gates['completed_report_valid'])
+        self.assertTrue(gates['completed_error_receipt_valid'])
+        self.assertTrue(gates['completed_envelope_missing'])
+        self.assertTrue(gates['completed_recovery_eligible'])
+        with (patch('game_l10n.sdk_repair.subprocess.run', side_effect=AssertionError('must not rerun')),
+              patch('game_l10n.sdk_operations.invoke_operation', side_effect=AssertionError('must not invoke SDK'))):
+            recovered = self.repair_cli('recover-completed-sdk-repair-seal', '--relay', str(prior))
+            self.assertTrue(recovered['completed_recovery_sealed'])
+            self.assertTrue(recovered['completed_receipt_success'])
+            self.assertTrue(recovered['completed_metadata_valid'])
+            self.assertTrue(recovered['completed_envelope_matches'])
+            first = receipt.read_bytes()
+            self.assertTrue(self.repair_cli('recover-completed-sdk-repair-seal', '--relay', str(prior))[
+                'completed_recovery_sealed'])
+            self.assertEqual(receipt.read_bytes(), first)
+        self.assertEqual((prior.parent / 'sdk-repair-ended-error-receipt.json').read_bytes(), original_receipt)
+        self.assertEqual(immutable, {path: path.read_bytes() for path in immutable})
+        self.assertEqual(operation_metadata(self.work, task), {
+            'checks': 1, 'changed_files': 2, 'owner_activation_required': True, 'source_acceptance_granted': False})
+        artifact = self.work / task['output_artifact']
+        self.assertEqual(artifact.with_suffix('.sha256.txt').read_bytes(), sha256(artifact.read_bytes()).hexdigest().encode())
+        self.assertTrue(all(type(value) in {bool, int} for value in recovered.values()))
+
+    def test_completed_recovery_rejects_tampering_and_unrelated_writes_without_rechecking(self):
+        task, relay, prior, receipt = self.completed_missing_delivery()
+        root = prior.parent
+        artifact = self.work / task['output_artifact']
+        mutations = [artifact, root / 'sdk-repair-checks/0.success.json',
+                     root / 'sdk-repair-checks/0.task.json', root / 'sdk-repair-checks/0.log',
+                     self.work / 'tools/synthetic_adapter.py', receipt, self.work / 'input.bin']
+        with (patch('game_l10n.sdk_repair.subprocess.run', side_effect=AssertionError('must not rerun')),
+              patch('game_l10n.sdk_operations.invoke_operation', side_effect=AssertionError('must not invoke SDK'))):
+            for path in mutations:
+                original = path.read_bytes()
+                path.write_bytes(original + b'\n# tampered synthetic evidence')
+                with self.subTest(path=path.name):
+                    failed = self.repair_cli('recover-completed-sdk-repair-seal', '--relay', str(prior), expected=1)
+                    self.assertFalse(failed['completed_recovery_sealed'])
+                    self.assertFalse((root / 'sdk-repair-ended-error-receipt.json').exists())
+                path.write_bytes(original)
+            additions = [(artifact.with_suffix('.sdk-metadata.json'), '{}'),
+                         (artifact.with_suffix('.sha256.txt'), 'not-the-artifact-digest'),
+                         (self.work / task['output_envelope'], '{}'),
+                         (self.work / '.game-l10n/unrelated-control.json', '{}')]
+            for path, body in additions:
+                path.write_text(body, encoding='utf-8')
+                with self.subTest(addition=path.name):
+                    failed = self.repair_cli('recover-completed-sdk-repair-seal', '--relay', str(prior), expected=1)
+                    self.assertFalse(failed['completed_recovery_sealed'])
+                    self.assertFalse((root / 'sdk-repair-completed-seal-recovery.json').exists())
+                path.unlink()
+        final = self.repair_cli('sdk-repair-scope-status', '--relay', str(prior))
+        self.assertTrue(final['completed_recovery_eligible'])
+        self.assertFalse(final['completed_recovery_sealed'])
+
+    def test_drift_classification_partitions_one_changed_four_new_without_admitting_reports(self):
+        policy = self.work / '.game-l10n/native/omp-isolation-events.jsonl'
+        policy.write_text('', encoding='utf-8')
+        task, prior, relay, _ = self.ended_repair()
+        policy.write_text('{"role":"worker","issue_code":"isolation_policy_denied"}\n', encoding='utf-8')
+        additions = [prior.parent / 'worker-extra-report.json',
+                     self.work / '.game-l10n/unbound-control.json',
+                     self.work / 'segments.jsonl', self.work / 'unbound-private.txt']
+        for path in additions:
+            path.write_text('{}', encoding='utf-8')
+        gates = self.scope_status(task, prior, relay)
+        self.assertEqual(gates['protected_existing_changed'], 1)
+        self.assertEqual(gates['unallowed_new'], 4)
+        self.assertEqual(gates['scope_changed_core_other_control'], 1)
+        self.assertEqual(gates['scope_changed_control_host_policy_evidence'], 1)
+        self.assertEqual(gates['scope_new_core_task_output'], 1)
+        self.assertEqual(gates['scope_new_core_task_unbound'], 1)
+        self.assertEqual(gates['scope_new_core_task_bound'], 0)
+        self.assertEqual(gates['scope_new_core_other_control'], 1)
+        self.assertEqual(gates['scope_new_source_inventory'], 1)
+        self.assertEqual(gates['scope_new_private_other'], 1)
+        for change, total in [('changed', 'protected_existing_changed'), ('removed', 'protected_existing_removed'),
+                              ('new', 'unallowed_new')]:
+            self.assertEqual(sum(gates[f'scope_{change}_{category}'] for category in (
+                'core_task_output', 'core_other_control', 'sdk_authority', 'source_inventory', 'private_other')), gates[total])
+        with self.assertRaisesRegex(ConfigurationError, '^E_SDK_REPAIR_SCOPE_INVALID$'):
+            validate_repair(self.work, task)
+        policy.unlink()
+        removed = self.scope_status(task, prior, relay)
+        self.assertEqual(removed['scope_removed_core_other_control'], 1)
+        self.assertEqual(removed['scope_removed_control_host_policy_evidence'], 1)
+        self.assertTrue(all(type(value) in {bool, int} for value in removed.values()))
+
+    def test_drift_authority_precedence_and_source_inventory_changes_remain_protected(self):
+        task, prior, relay, _ = self.ended_repair()
+        for name, category in [('.game-l10n/sdk-activation.json', 'sdk_authority'),
+                               ('input.bin', 'source_inventory')]:
+            path = self.work / name
+            original = path.read_bytes()
+            path.write_bytes(original + b'\n')
+            with self.subTest(category=category):
+                gates = self.scope_status(task, prior, relay)
+                self.assertEqual(gates['protected_existing_changed'], 1)
+                self.assertEqual(gates['scope_changed_' + category], 1)
+                self.assertEqual(gates['scope_changed_core_other_control'], 0)
+                with self.assertRaises(ConfigurationError):
+                    validate_repair(self.work, task)
+            path.write_bytes(original)
+
+    def test_real_host_source_worker_hooks_checker_and_sealer_stay_in_exact_generated_scope(self):
+        import os
+        import shutil
+        import game_l10n.sdk_repair as repair_module
+        from game_l10n.native_runtime import native_runtime
+        from game_l10n.omp_session import _control_runtime_root
+
+        runtime = shutil.which('node') or shutil.which('bun')
+        if runtime is None:
+            self.skipTest('Node-compatible runtime is required for the production lifecycle hook')
+        launch = _control_runtime_root(self.work) / ('a' * 32)
+        launch.mkdir(parents=True)
+        self.addCleanup(shutil.rmtree, launch.parent)
+        (launch / 'sessions').mkdir()
+        operator = launch / 'operator.json'
+        operator.write_text(json.dumps({'task': {'perCallModelAllow': []}}), encoding='utf-8')
+        selectors = sorted(set(native_runtime(self.work, required=True)['models'].values()))
+        models = [{'provider': value.partition('/')[0], 'id': value.partition('/')[2]} for value in selectors]
+        options = {'workspace': str(self.work), 'python': sys.executable, 'directory': str(launch),
+                   'operator': str(operator), 'models': models,
+                   'source': str(Path(repair_module.__file__).resolve().parents[1]),
+                   'template': Path(repair_module.__file__).with_name('templates').joinpath('omp-prompt-isolation.mjs').as_uri(),
+                   'policy': Path(repair_module.__file__).with_name('templates').joinpath('omp-host-policy.mjs').as_uri()}
+        script = 'const options = ' + json.dumps(options) + ';\n' + r'''
+const {readFileSync, writeFileSync, appendFileSync, writeSync} = require('node:fs');
+const {spawnSync} = require('node:child_process');
+const path = require('node:path');
+(async () => {
+  const {default: bootstrap} = await import(options.template);
+  const {captureOperatorConfigs} = await import(options.policy);
+  let catalog = options.models;
+  const executeCore = async argv => {
+    const result = spawnSync(argv[0], argv.slice(1), {encoding: 'utf8',
+      env: {...process.env, PYTHONPATH: options.source}});
+    if (result.status !== 0) throw new Error(result.stderr || result.stdout || 'Core hook command failed');
+    return {code: result.status, killed: Boolean(result.signal), stdout: result.stdout};
+  };
+  const create = () => {
+    const handlers = new Map();
+    const tools = new Map();
+    const chain = new Proxy(function() {}, {get: () => chain, apply: () => chain});
+    const pi = {zod: chain, registerFlag() {}, getFlag: () => options.workspace,
+      registerTool: definition => tools.set(definition.name, definition),
+      getAllTools: () => [...tools.values()], getActiveTools: () => [...tools.keys()],
+      on(name, callback) { const callbacks = handlers.get(name) ?? []; callbacks.push(callback); handlers.set(name, callbacks); },
+      exec: (executable, argv) => executeCore([executable, ...argv])};
+    bootstrap(pi);
+    return {tools, async emit(name, event, ctx) {
+      let decision;
+      for (const callback of handlers.get(name) ?? []) decision = await callback(event, ctx) ?? decision;
+      return decision;
+    }};
+  };
+  const context = (agent, model = catalog[0]) => ({agent, model, cwd: options.workspace,
+    sessionManager: {getSessionId: () => agent.kind === 'main' ? 'FixtureRoot:1' : agent.id + ':session'},
+    modelRegistry: {getAll: () => catalog}});
+  const root = create();
+  const rootContext = context({kind: 'main', depth: 0, id: 'FixtureRoot'});
+  process.env.PARR0T_OMP_CONTROL_DIRECTORY = options.directory;
+  captureOperatorConfigs(rootContext, ['bun', 'fixture', '--config', options.operator]);
+  await root.emit('session_start', {}, rootContext);
+  const policyRead = {toolName: 'read', input: {path: 'cfg://modelRoles'},
+    content: [{type: 'text', text: JSON.stringify({selected: catalog[0].provider + '/' + catalog[0].id})}]};
+  await root.emit('tool_result', policyRead, rootContext);
+  for (let index = 0; index < 3; index++) writeFileSync(path.join(options.directory, 'sessions', `root-${index}.jsonl`), 'registered\n');
+  writeSync(1, JSON.stringify({ready: true, policy: process.env.PARR0T_OMP_MODEL_POLICY_FINGERPRINT}) + '\n');
+  const next = JSON.parse(readFileSync(0, 'utf8'));
+  const relay = JSON.parse(readFileSync(next.relay, 'utf8'));
+  const selected = catalog.find(model => model.provider + '/' + model.id === relay.launch_contract.model);
+  if (!selected) throw new Error('worker model is not an exact host catalog identity');
+  const policy = process.env.PARR0T_OMP_MODEL_POLICY_FINGERPRINT;
+  catalog = [...catalog].reverse();
+  await root.emit('session_start', {}, rootContext);
+  await root.emit('tool_result', policyRead, rootContext);
+  for (let depth = 1; depth <= 3; depth++) {
+    const repeated = create();
+    const ctx = context({kind: 'sub', depth, id: `FixtureNested${depth}`}, selected);
+    await repeated.emit('session_start', {}, ctx);
+    await repeated.emit('tool_result', {...policyRead, content: [{type: 'text', text: 'child must not replace root policy'}]}, ctx);
+  }
+  if (policy !== process.env.PARR0T_OMP_MODEL_POLICY_FINGERPRINT) throw new Error('child replaced root policy identity');
+  const parent = create();
+  const child = create();
+  const parentContext = context({kind: 'sub', depth: 1, id: 'FixtureRelay'}, selected);
+  const childContext = context({kind: 'sub', depth: 2, id: 'FixtureRelay.worker', parentId: 'FixtureRelay'}, selected);
+  await parent.emit('session_start', {}, parentContext);
+  await child.emit('session_start', {}, childContext);
+  const marker = 'PARR0T_OMP_RELAY=' + path.relative(options.workspace, next.relay).split(path.sep).join('/');
+  await parent.emit('before_agent_start', {prompt: marker, systemPrompt: []}, parentContext);
+  const reservation = await parent.emit('tool_call', {toolName: 'task', toolCallId: 'fixture',
+    input: {tasks: [{task: 'PARR0T_OMP_TASK=worker-0', model: relay.launch_contract.model}]}}, parentContext);
+  if (reservation?.block) throw new Error(reservation.reason);
+  await child.emit('before_agent_start', {prompt: marker + '\nPARR0T_OMP_TASK=worker-0', systemPrompt: []}, childContext);
+  const check = [options.python, '-B', '-m', 'game_l10n.cli', 'check-extractor-preparation',
+    '--workspace', options.workspace, '--relay', next.relay];
+  const decision = await child.emit('tool_call', {toolName: 'parr0t_process', input: {argv: check}}, childContext);
+  if (decision?.block) throw new Error(decision.reason);
+  const checked = await child.tools.get('parr0t_process').execute('check', {argv: check}, undefined, undefined, childContext);
+  if (checked.isError) throw new Error('registered checker process failed');
+  await child.emit('agent_end', {}, childContext);
+  await parent.emit('agent_end', {}, parentContext);
+  for (let index = 0; index < 3; index++) appendFileSync(path.join(options.directory, 'sessions', `root-${index}.jsonl`), 'child registered\n');
+  for (let index = 0; index < 6; index++) writeFileSync(path.join(options.directory, 'sessions', `child-${index}.jsonl`), 'child finished\n');
+})().catch(error => { console.error(error.message); process.exitCode = 1; });
+'''
+        request = self.work / 'repair-request.json'
+        request.write_text(json.dumps(self.request_for()), encoding='utf-8')
+        environment = {**os.environ, 'PARR0T_OMP_OPERATOR_CONFIGS': json.dumps([str(operator)])}
+        process = subprocess.Popen([runtime, '--eval', script], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, text=True, env=environment)
+        try:
+            line = process.stdout.readline()
+            if not line:
+                self.fail(process.stderr.read())
+            ready = json.loads(line)
+            self.assertTrue(ready['ready'])
+            with patch.dict(os.environ, {'PARR0T_OMP_OPERATOR_CONFIGS': json.dumps([str(operator)]),
+                                         'PARR0T_OMP_MODEL_POLICY_FINGERPRINT': ready['policy']}):
+                configure_native_runtime(self.work, 'omp', {}, omp_isolation='prompt')
+                prepared = self.repair_cli('prepare-data-plane-task', '--worker-role', 'source_probe',
+                                          '--purpose', 'extractor_preparation', '--sdk-request', str(request),
+                                          '--output', self.arguments['output'])
+                prior = self.work / prepared['relay_path']
+                relay, task = _load_bound_data_plane_relay(self.work, prior)
+                original_task = (self.work / relay['task_path']).read_bytes()
+                original_models = (self.work / '.game-l10n/native/host-models.json').read_bytes()
+                original_models_mtime = (self.work / '.game-l10n/native/host-models.json').stat().st_mtime_ns
+                self.write_repair_scripts()
+                stdout, stderr = process.communicate(json.dumps({'relay': str(prior)}), timeout=20)
+                self.assertEqual(process.returncode, 0, stdout + stderr)
+                sealed = self.repair_cli('seal-data-plane-task', '--relay', str(prior), '--worker-ended')
+                self.assertEqual(sealed['status'], 'success')
+                self.assertEqual(sealed['issue_codes'], [])
+                gates = self.repair_cli('sdk-repair-scope-status', '--relay', str(prior))
+                self.assertTrue(gates['generated_bindings_valid'])
+                self.assertTrue(gates['completed_checks_valid'])
+                self.assertTrue(gates['completed_report_valid'])
+                self.assertTrue(gates['completed_receipt_success'])
+                self.assertEqual(gates['protected_existing_changed'], 0)
+                self.assertEqual(gates['protected_existing_removed'], 0)
+                self.assertEqual(gates['unallowed_new'], 0)
+                self.assertEqual((self.work / relay['task_path']).read_bytes(), original_task)
+                self.assertEqual((self.work / '.game-l10n/native/host-models.json').read_bytes(), original_models)
+                self.assertEqual((self.work / '.game-l10n/native/host-models.json').stat().st_mtime_ns, original_models_mtime)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.communicate()
+
+    def test_guard_registration_reuses_exact_bytes_and_rejects_conflicting_existing_proof(self):
+        import shutil
+        import game_l10n.sdk_repair as repair_module
+        from game_l10n.omp_session import _control_runtime_root
+
+        runtime = shutil.which('node') or shutil.which('bun')
+        if runtime is None:
+            self.skipTest('Node-compatible runtime is required for the production guard producer')
+        directory = _control_runtime_root(self.work)
+        first, second = directory / ('b' * 32), directory / ('c' * 32)
+        first.mkdir(parents=True)
+        second.mkdir()
+        self.addCleanup(shutil.rmtree, directory)
+        options = {'workspace': str(self.work), 'first': str(first), 'second': str(second),
+                   'template': Path(repair_module.__file__).with_name('templates').joinpath('omp-isolation-guard.mjs').as_uri()}
+        script = 'const options = ' + json.dumps(options) + ';\n' + r'''
+const {readFileSync, writeFileSync} = require('node:fs');
+const {createHash} = require('node:crypto');
+const path = require('node:path');
+(async () => {
+  const {default: bootstrap} = await import(options.template);
+  const callbacks = new Map();
+  const tools = new Map();
+  const chain = new Proxy(function() {}, {get: () => chain, apply: () => chain});
+  const pi = {zod: chain, registerFlag() {}, getFlag: () => options.workspace,
+    registerTool: definition => tools.set(definition.name, definition),
+    getAllTools: () => [...tools.values()], getActiveTools: () => [...tools.keys()],
+    on: (name, callback) => callbacks.set(name, callback), exec: async () => ({code: 0, stdout: '{}'})};
+  bootstrap(pi);
+  const context = session => ({cwd: options.workspace, agent: {kind: 'main', depth: 0, id: session},
+    sessionManager: {getSessionId: () => session}, shutdown: async () => {},
+    model: {provider: 'fixture', id: 'guard-model'},
+    modelRegistry: {getAll: () => [{provider: 'fixture', id: 'guard-model'}]}});
+  const proofPath = session => path.join(options.workspace, '.game-l10n/native/omp-isolation',
+    createHash('sha256').update(session).digest('hex') + '.json');
+  const firstContext = context('FixtureGuard:1');
+  process.env.PARR0T_OMP_CONTROL_DIRECTORY = options.first;
+  await callbacks.get('session_start')({}, firstContext);
+  const proof = proofPath('FixtureGuard:1');
+  const original = readFileSync(proof, 'utf8');
+  await callbacks.get('session_start')({}, firstContext);
+  const same = readFileSync(proof, 'utf8') === original;
+  const conflict = JSON.parse(original);
+  conflict.process_id += 1;
+  const frozen = JSON.stringify(conflict) + '\n';
+  writeFileSync(proof, frozen);
+  let rejected = false;
+  try { await callbacks.get('session_start')({}, firstContext); } catch { rejected = true; }
+  const immutable = readFileSync(proof, 'utf8') === frozen;
+  process.env.PARR0T_OMP_CONTROL_DIRECTORY = options.second;
+  await callbacks.get('session_start')({}, context('FixtureGuard:2'));
+  const fresh = JSON.parse(readFileSync(proofPath('FixtureGuard:2'), 'utf8'));
+  console.log(JSON.stringify({same_bytes_reused: same, conflict_rejected: rejected,
+    old_binding_preserved: immutable && readFileSync(proof, 'utf8') === frozen,
+    independent_root_registered: fresh.session_id === 'FixtureGuard:2' && fresh.process_id === process.pid}));
+})().catch(error => { console.error(error.message); process.exitCode = 1; });
+'''
+        process = subprocess.run([runtime, '--eval', script], capture_output=True, text=True, timeout=10)
+        self.assertEqual(process.returncode, 0, process.stdout + process.stderr)
+        self.assertEqual(json.loads(process.stdout), {'same_bytes_reused': True, 'conflict_rejected': True,
+                                                     'old_binding_preserved': True, 'independent_root_registered': True})
+
+    def test_legacy_host_session_history_and_registration_drift_are_not_retroactively_exempted(self):
+        directory = self.work / '.game-l10n/omp-control' / ('d' * 32)
+        sessions = directory / 'sessions'
+        sessions.mkdir(parents=True)
+        history = sessions / 'root.jsonl'
+        ready, launch = directory / 'ready.json', directory / 'launch.json'
+        for path in (history, ready, launch):
+            path.write_text('{}\n', encoding='utf-8')
+        task, prior, relay, _ = self.ended_repair()
+        for path in (history, ready, launch):
+            with path.open('a', encoding='utf-8') as stream:
+                stream.write('{}\n')
+        (sessions / 'new-child.jsonl').write_text('{}\n', encoding='utf-8')
+        gates = self.scope_status(task, prior, relay)
+        self.assertEqual(gates['protected_existing_changed'], 3)
+        self.assertEqual(gates['unallowed_new'], 1)
+        self.assertEqual(gates['scope_changed_control_host_session_history'], 1)
+        self.assertEqual(gates['scope_changed_control_host_policy_evidence'], 1)
+        self.assertEqual(gates['scope_changed_control_host_launch_bookkeeping'], 1)
+        self.assertEqual(gates['scope_new_control_host_session_history'], 1)
+        with self.assertRaisesRegex(ConfigurationError, '^E_SDK_REPAIR_SCOPE_INVALID$'):
+            validate_repair(self.work, task)
+
 
 
 if __name__ == '__main__':

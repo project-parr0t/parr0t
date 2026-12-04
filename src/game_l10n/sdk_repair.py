@@ -5,6 +5,8 @@ successful synthetic checks require owner activation before ordinary SDK use.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
+import os
 import json
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
@@ -97,6 +99,23 @@ def _generated_files(work: Path, task: dict) -> set[str]:
         if path.parent != root:
             _fail()
         paths.add(path)
+    sidecar = artifact.with_suffix(".sha256.txt")
+    if sidecar.exists():
+        if _path(work, sidecar.relative_to(work).as_posix()).read_bytes() != _digest(_path(
+                work, task["output_artifact"])).encode("ascii"):
+            _fail()
+        paths.add(sidecar)
+    recovery_lock = root / "sdk-repair-completed-seal.lock"
+    if recovery_lock.exists():
+        if _path(work, recovery_lock.relative_to(work).as_posix()).read_bytes() != b"0":
+            _fail()
+        paths.add(recovery_lock)
+    completed = root / "sdk-repair-completed-seal-recovery.json"
+    if completed.exists():
+        record = json.loads(_path(work, completed.relative_to(work).as_posix()).read_bytes())
+        if record != _completed_recovery_record(work, task, root / "relay.json"):
+            _fail()
+        paths.update((completed, root / "sdk-repair-ended-error-receipt.json"))
     checks = root / "sdk-repair-checks"
     paths.add(checks / "failure.json")
     # Synthetic checks may create fixtures only in their Core-bound scratch root.
@@ -150,6 +169,17 @@ def _generated_files(work: Path, task: dict) -> set[str]:
                 or json.loads(request.read_bytes()) != expected_request):
             _fail()
         paths.update((output, request))
+    control = root / "sdk-repair-recovery-control.json"
+    if control.exists():
+        record = json.loads(_path(work, control.relative_to(work).as_posix()).read_bytes())
+        relay, bound_task, receipt = _ended_failure_task(work, relay_path)
+        if bound_task != task:
+            _fail()
+        request_path = _path(work, record["request"]["path"])
+        expected = _recovery_control_record(work, relay_path, relay, task, receipt, request_path)
+        if record != expected or json.loads(request_path.read_bytes()) != _recovery_request(task, relay_path, work):
+            _fail()
+        paths.update((control, request_path))
     return {path.relative_to(work).as_posix() for path in paths}
 
 
@@ -311,36 +341,244 @@ def validate_repair(work: Path, task: dict) -> dict:
     return _validate_repair(work, task)
 
 
-def _validate_repair(work: Path, task: dict, *, recovery_fence=True) -> dict:
-    """Check grant integrity and all SDK writes without executing the changed SDK."""
+_END_GATES = ("relay_path_valid", "relay_task_binding", "task_role_valid", "launch_contract_present",
+              "workers_ended", "launch_evidence_valid", "repair_artifact_absent", "receipt_valid",
+              "immutable_bindings")
+
+
+def _grant_type_gates(task: dict) -> dict:
+    grant = task.get("sdk_repair")
+    mapping = isinstance(grant, dict)
+    return {"grant_inspected": True, "task_sdk_repair_missing": "sdk_repair" not in task,
+            "grant_mapping": mapping,
+            "grant_schema_supported": mapping and grant.get("schema") == "parr0t.sdk-repair-grant.v1",
+            "grant_protected_workspace_mapping": mapping and isinstance(grant.get("protected_workspace"), dict),
+            "grant_authorities_list": mapping and isinstance(grant.get("authorities"), list),
+            "grant_sdk_baseline_list": mapping and isinstance(grant.get("sdk_baseline"), list),
+            "grant_writable_paths_list": mapping and isinstance(grant.get("writable_paths"), list),
+            "grant_tests_list": mapping and isinstance(grant.get("tests"), list)}
+
+
+_DRIFT_CATEGORIES = ("core_task_output", "core_other_control", "sdk_authority", "source_inventory", "private_other")
+_DRIFT_DETAILS = ("core_task_bound", "core_task_unbound", "control_host_policy_evidence",
+                  "control_host_launch_evidence", "control_host_timing_evidence", "control_host_runtime_metadata",
+                  "control_host_session_history", "control_host_launch_bookkeeping", "control_other")
+
+
+def _scope_drift_defaults() -> dict:
+    return {f"scope_{change}_{category}": 0 for change in ("changed", "removed", "new")
+            for category in (*_DRIFT_CATEGORIES, *_DRIFT_DETAILS)}
+
+
+def _scope_drift_counts(task: dict, protected: dict, current: dict, generated: set) -> dict:
+    """Classify namespaces, not authorship; classification never admits a write."""
+    grant = task["sdk_repair"]
+    authorities = {item["path"] for item in grant["authorities"]}
+    authorities.add("game-l10n.json")
+    root = grant["output_root"] + "/"
+    counts = _scope_drift_defaults()
+    totals = {"changed": "protected_existing_changed", "removed": "protected_existing_removed", "new": "unallowed_new"}
+    deltas = {"changed": (name for name, digest in protected.items()
+                           if name in current and current[name] != digest),
+              "removed": protected.keys() - current.keys(),
+              "new": current.keys() - protected.keys() - generated}
+    for change, names in deltas.items():
+        counts[totals[change]] = 0
+        for name in names:
+            counts[totals[change]] += 1
+            detail = None
+            if name in authorities:
+                category = "sdk_authority"
+            elif name.startswith(root):
+                category = "core_task_output"
+                detail = "core_task_bound" if name in generated else "core_task_unbound"
+            elif (name.startswith((".game-l10n/native/review-", ".game-l10n/inventory", ".game-l10n/catalog"))
+                  or name.partition("/")[0].partition(".")[0] in {
+                      "input", "inputs", "source", "sources", "inventory", "segments", "translations", "reviews", "approvals"}):
+                category = "source_inventory"
+            elif name.startswith((".game-l10n/", "logs/native-wave-timing/")):
+                category = "core_other_control"
+                if name.startswith(".game-l10n/native/omp-isolation"):
+                    detail = "control_host_policy_evidence"
+                elif name.startswith(".game-l10n/omp-control/"):
+                    if name.split("/")[3:4] == ["sessions"]:
+                        detail = "control_host_session_history"
+                    elif name.endswith("/ready.json"):
+                        detail = "control_host_policy_evidence"
+                    else:
+                        detail = "control_host_launch_bookkeeping"
+                elif name.startswith((".game-l10n/native/omp-launch-admissions/", ".game-l10n/native/omp-relay-ends/")):
+                    detail = "control_host_launch_evidence"
+                elif name.startswith("logs/native-wave-timing/"):
+                    detail = "control_host_timing_evidence"
+                elif name in {".game-l10n/native/runtime.json", ".game-l10n/native/host-models.json"}:
+                    detail = "control_host_runtime_metadata"
+                else:
+                    detail = "control_other"
+            else:
+                category = "private_other"
+            counts[f"scope_{change}_{category}"] += 1
+            if detail is not None:
+                counts[f"scope_{change}_{detail}"] += 1
+    return counts
+
+
+def _scope_defaults() -> dict:
+    return {"grant_schema": False, "activation": False, "selection": False,
+            "protected_existing_changed": 0, "protected_existing_removed": 0,
+            "unallowed_new": 0, "authority_digest": False, "ungranted_sdk": 0,
+            "unsafe_writable": 0, "recovery_fence": False, "scope_predicates_evaluated": False,
+            "generated_bindings_valid": False,
+            **_scope_drift_defaults(),
+            **{key: False for key in ("completed_checks_valid", "completed_report_valid",
+                "completed_metadata_present", "completed_metadata_valid", "completed_envelope_missing",
+                "completed_envelope_matches", "completed_receipt_success", "completed_error_receipt_valid",
+                "completed_recovery_marker_valid",
+                "completed_recovery_eligible", "completed_recovery_sealed")},
+            **{key: False for key in _END_GATES}, **{key: False for key in _grant_type_gates({})}}
+
+
+def _repair_scope(work: Path, task: dict) -> tuple[dict, dict]:
+    """Use the enforcement predicates themselves; never project names or hashes."""
     from .workspace import load_config, _workspace_tool_binding
 
+    gates = _scope_defaults()
+    types = _grant_type_gates(task)
+    gates.update(types)
+    gates["grant_schema"] = all(value for key, value in types.items() if key != "task_sdk_repair_missing")
+    if not gates["grant_schema"]:
+        return gates, {}
     grant = task["sdk_repair"]
-    if (grant.get("schema") != "parr0t.sdk-repair-grant.v1"
-            or grant["activation_sha256"] != stable_hash(task["sdk_activation"])
-            or grant["selection_sha256"] != stable_hash(load_config(work)["sdk_selection"])):
-        _fail()
+    gates["activation"] = grant.get("activation_sha256") == stable_hash(task.get("sdk_activation"))
+    gates["selection"] = grant.get("selection_sha256") == stable_hash(load_config(work)["sdk_selection"])
     protected = grant["protected_workspace"]
     current_workspace = _workspace_files(work)
-    generated = _generated_files(work, task)
-    if ({name: digest for name, digest in current_workspace.items()
-         if name in protected or name not in generated} != protected):
-        _fail()
+    try:
+        generated = _generated_files(work, task)
+        gates["generated_bindings_valid"] = True
+    except (ConfigurationError, OSError, ValueError, TypeError, KeyError, AttributeError):
+        # Invalid generated-output bindings are not an exemption from scope.
+        generated = set()
+    gates.update(_scope_drift_counts(task, protected, current_workspace, generated))
+    gates["authority_digest"] = True
     for item in grant["authorities"]:
-        if _digest(_path(work, item["path"])) != item["sha256"]:
-            _fail()
+        try:
+            if _digest(_path(work, item["path"])) != item["sha256"]:
+                gates["authority_digest"] = False
+        except (ConfigurationError, OSError, TypeError, KeyError):
+            gates["authority_digest"] = False
     baseline = {item["path"]: item["sha256"] for item in grant["sdk_baseline"]}
     current = {"tools/" + item["path"]: item["sha256"]
                for item in _workspace_tool_binding(work)["manifest"]}
     changed = {name for name in baseline.keys() | current.keys() if baseline.get(name) != current.get(name)}
-    if changed - set(grant["writable_paths"]):
+    writable = grant["writable_paths"]
+    gates["ungranted_sdk"] = len(changed - set(writable))
+    for name in writable:
+        try:
+            path = _path(work, name)
+            if not name.startswith("tools/") or path.suffix != ".py":
+                gates["unsafe_writable"] += 1
+        except (ConfigurationError, OSError, TypeError):
+            gates["unsafe_writable"] += 1
+    changed_sdk = {name: current[name] for name in sorted(changed) if name in current}
+    gates["recovery_fence"] = grant.get("recovery", {}).get("changed_sdk", changed_sdk) == changed_sdk
+    gates["scope_predicates_evaluated"] = True
+    return gates, changed_sdk
+
+
+def _scope_passes(gates: dict, *, recovery_fence=True) -> bool:
+    return (all(gates[key] for key in ("grant_schema", "activation", "selection", "authority_digest",
+                                      "generated_bindings_valid"))
+            and not any(gates[key] for key in ("protected_existing_changed", "protected_existing_removed",
+                                               "unallowed_new", "ungranted_sdk", "unsafe_writable"))
+            and (not recovery_fence or gates["recovery_fence"]))
+
+
+def _validate_repair(work: Path, task: dict, *, recovery_fence=True) -> dict:
+    """Enforce exactly the same predicates exposed by categorical metadata."""
+    gates, changed = _repair_scope(work, task)
+    if not _scope_passes(gates, recovery_fence=recovery_fence):
         _fail()
-    for name in grant["writable_paths"]:
-        _path(work, name)
-    changed_sdk = {name: current[name] for name in sorted(changed)}
-    if recovery_fence and grant.get("recovery", {}).get("changed_sdk", changed_sdk) != changed_sdk:
+    return changed
+
+
+def repair_scope_status(work: Path, relay_path: Path) -> dict:
+    """Preserve precise closed gates even when ended-task admission fails."""
+    gates = _scope_defaults()
+    try:
+        relay, task, receipt = _ended_failure_task(work, relay_path, diagnostic_gates=gates)
+        bindings = [_binding(work, path) for path in (
+            relay_path, _path(work, relay["task_path"]), *([receipt] if receipt is not None else []))]
+        if gates["grant_schema"]:
+            scope, changed = _repair_scope(work, task)
+            gates.update({key: value for key, value in scope.items() if key not in _END_GATES})
+            if not gates["repair_artifact_absent"]:
+                _completed_status(work, relay_path, relay, task, receipt, changed, gates)
+        gates["immutable_bindings"] = all(
+            _binding(work, _path(work, item["path"])) == item for item in bindings)
+    except (ConfigurationError, OSError, ValueError, TypeError, KeyError, AttributeError):
+        pass
+    if not all(gates[key] for key in _END_GATES if key != "repair_artifact_absent"):
+        gates["completed_recovery_eligible"] = False
+        gates["completed_recovery_sealed"] = False
+    return gates
+
+
+def _recovery_request(task: dict, relay_path: Path, work: Path) -> dict:
+    return {"operation": task["sdk_operation"]["operation"], "payload": {},
+            "repair": {"recovery_relay": relay_path.relative_to(work).as_posix()}}
+
+
+def _recovery_control_record(work: Path, relay_path: Path, relay: dict, task: dict,
+                             receipt: Path | None, request_path: Path) -> dict:
+    if (not request_path.is_relative_to(work / ".game-l10n")
+            or request_path.is_relative_to(work / ".game-l10n/data-plane")
+            or request_path.suffix != ".json"):
         _fail()
-    return changed_sdk
+    return {"schema": "parr0t.sdk-repair-recovery-control.v1", "task_id": task["task_id"],
+            "grant_sha256": stable_hash(task["sdk_repair"]), "relay": _binding(work, relay_path),
+            "task": _binding(work, _path(work, relay["task_path"])),
+            "receipt": _binding(work, receipt) if receipt is not None else None,
+            "request": _binding(work, request_path)}
+
+
+def prepare_recovery_request(work: Path, relay_path: Path, *, output: str) -> dict:
+    """Create only an exact Core-bound control envelope, never source payload.
+
+    Validate the predecessor before creating anything. A caller-authored new
+    request is not retroactively adopted, and original protected files never
+    become generated-output exceptions. Reuse requires the existing full binding.
+    """
+    relay, task, receipt = _ended_failure_task(work, relay_path)
+    request_path = _path(work, output, exists=False)
+    if (not request_path.is_relative_to(work / ".game-l10n")
+            or request_path.is_relative_to(work / ".game-l10n/data-plane")
+            or request_path.suffix != ".json"):
+        _fail()
+    marker = relay_path.parent / "sdk-repair-recovery-control.json"
+    gates, _ = _repair_scope(work, task)
+    if not _scope_passes(gates, recovery_fence=False):
+        _fail()
+    if marker.exists():
+        record = json.loads(marker.read_bytes())
+        if record["request"]["path"] != output:
+            _fail()
+        return gates
+    if request_path.exists():
+        _fail()
+    before = [_binding(work, path) for path in (
+        relay_path, _path(work, relay["task_path"]), *([receipt] if receipt is not None else []))]
+    request_path.parent.mkdir(parents=True, exist_ok=True)
+    with request_path.open("x", encoding="utf-8") as stream:
+        json.dump(_recovery_request(task, relay_path, work), stream, sort_keys=True)
+        stream.write("\n")
+    record = _recovery_control_record(work, relay_path, relay, task, receipt, request_path)
+    if any(_binding(work, _path(work, item["path"])) != item for item in before):
+        _fail()
+    with marker.open("x", encoding="utf-8") as stream:
+        json.dump(record, stream, sort_keys=True)
+        stream.write("\n")
+    return gates
 
 
 def check_repair(work: Path, task: dict, relay_path: Path) -> dict:
@@ -435,7 +673,11 @@ def _success_evidence(work: Path, task: dict, relay_path: Path, index: int,
 
 
 def seal_repair(work: Path, task: dict) -> dict:
-    changed = validate_repair(work, task)
+    return _repair_result_metadata(work, task, validate_repair(work, task))
+
+
+def _repair_result_metadata(work: Path, task: dict, changed: dict, gates: dict | None = None) -> dict:
+    """Validate existing checker attestations and report without rerunning code."""
     root = _path(work, task["sdk_repair"]["output_root"], exists=False)
     check_root = root / "sdk-repair-checks"
     if not check_root.is_dir() or (check_root / "failure.json").exists():
@@ -444,13 +686,13 @@ def seal_repair(work: Path, task: dict) -> dict:
     sdk_files = _sdk_files(work)
     for index in range(len(task["sdk_repair"]["tests"])):
         path = check_root / f"{index}.success.json"
-        if not path.is_file():
-            _fail()
         evidence = json.loads(_path(work, path.relative_to(work).as_posix()).read_bytes())
         if (evidence.get("complete") is not True or type(evidence.get("returncode")) is not int
                 or evidence != _success_evidence(work, task, root / "relay.json", index, changed, sdk_files)):
             _fail()
         checks.append(_binding(work, path))
+    if gates is not None:
+        gates["completed_checks_valid"] = True
     report = json.loads(_path(work, task["output_artifact"]).read_bytes())
     metadata = {"checks": len(task["sdk_repair"]["tests"]), "changed_files": len(changed),
                 "owner_activation_required": True, "source_acceptance_granted": False}
@@ -458,7 +700,183 @@ def seal_repair(work: Path, task: dict) -> dict:
                   "grant_sha256": stable_hash(task["sdk_repair"]), "changed_sdk": changed,
                   "checks": checks, "metadata": metadata}:
         _fail()
+    if gates is not None:
+        gates["completed_report_valid"] = True
     return metadata
+
+
+def _repair_envelope(task: dict) -> dict:
+    checks = len(task["sdk_repair"]["tests"])
+    return {"schema": "parr0t.control-envelope.v2", "worker_role": task["worker_role"],
+            "stage": task["stage"], "status": "success", "target_ids": [],
+            "counts": {"total": checks, "success": checks, "error": 0, "pending": 0},
+            "issue_codes": [], "artifact_paths": [task["output_artifact"]],
+            "queue_transitions": [], "route_evidence_path": ""}
+
+
+def _require_completed_error_receipt(work: Path, task: dict, relay: dict, receipt: dict) -> None:
+    from .data_plane_task import DATA_PLANE_RECEIPT_SCHEMA, _relay_execution_summary
+
+    expected = {"schema": DATA_PLANE_RECEIPT_SCHEMA, "task_id": task["task_id"],
+                "worker_role": task["worker_role"], "stage": task["stage"], "status": "error",
+                "counts": {"total": 1, "success": 0, "error": 1, "pending": 1},
+                "issue_codes": receipt.get("issue_codes"), "artifact_paths": [], "queue_transitions": [],
+                "control_generation": task["control_generation"],
+                "execution": _relay_execution_summary(work, relay)}
+    if (receipt != expected or receipt.get("issue_codes") not in (
+            ["malformed_response"], ["malformed_response", "invalid_envelope_issue_codes"])
+            or expected["execution"].get("complete") is not True):
+        _fail()
+
+
+def _completed_recovery_record(work: Path, task: dict, relay_path: Path) -> dict:
+    root = relay_path.parent
+    archive = _path(work, (root / "sdk-repair-ended-error-receipt.json").relative_to(work).as_posix())
+    relay = json.loads(_path(work, relay_path.relative_to(work).as_posix()).read_bytes())
+    _require_completed_error_receipt(work, task, relay, json.loads(archive.read_bytes()))
+    return {"schema": "parr0t.sdk-repair-completed-seal-recovery.v1", "task_id": task["task_id"],
+            "grant_sha256": stable_hash(task["sdk_repair"]), "relay": _binding(work, relay_path),
+            "task": _binding(work, _path(work, relay["task_path"])),
+            "artifact": _binding(work, _path(work, task["output_artifact"])),
+            "checks": [_binding(work, root / "sdk-repair-checks" / f"{i}.success.json")
+                       for i in range(len(task["sdk_repair"]["tests"]))],
+            "prior_receipt": _binding(work, archive)}
+
+
+def _completed_status(work: Path, relay_path: Path, relay: dict, task: dict,
+                      receipt_path: Path | None, changed: dict, gates: dict) -> None:
+    from .data_plane_task import DATA_PLANE_RECEIPT_SCHEMA, _relay_execution_summary
+
+    metadata = _repair_result_metadata(work, task, changed, gates)
+    artifact = _path(work, task["output_artifact"])
+    proof = artifact.with_suffix(".sdk-metadata.json")
+    gates["completed_metadata_present"] = proof.exists()
+    if proof.exists():
+        gates["completed_metadata_valid"] = json.loads(_path(work, proof.relative_to(work).as_posix()).read_bytes()) == {
+            "schema": "parr0t.sdk-operation-metadata.v1", "task_id": task["task_id"],
+            "operation_sha256": stable_hash(task["sdk_operation"]), "artifact_sha256": _digest(artifact),
+            "metadata": metadata}
+    envelope = _path(work, task["output_envelope"], exists=False)
+    if relay["expected_envelope"] != task["output_envelope"] or envelope.parent != relay_path.parent:
+        _fail()
+    gates["completed_envelope_missing"] = not envelope.exists()
+    gates["completed_envelope_matches"] = envelope.exists() and json.loads(envelope.read_bytes()) == _repair_envelope(task)
+    if receipt_path is None:
+        return
+    receipt = json.loads(receipt_path.read_bytes())
+    marker = relay_path.parent / "sdk-repair-completed-seal-recovery.json"
+    if marker.exists():
+        gates["completed_recovery_marker_valid"] = json.loads(marker.read_bytes()) == _completed_recovery_record(
+            work, task, relay_path)
+    expected_success = {"schema": DATA_PLANE_RECEIPT_SCHEMA, "task_id": task["task_id"],
+                        "worker_role": task["worker_role"], "stage": task["stage"], "status": "success",
+                        "counts": _repair_envelope(task)["counts"], "issue_codes": [],
+                        "artifact_paths": [task["output_artifact"]], "queue_transitions": [],
+                        "control_generation": task["control_generation"],
+                        "sdk_metadata_sha256": stable_hash(metadata), "execution": _relay_execution_summary(work, relay)}
+    gates["completed_receipt_success"] = receipt == expected_success
+    if receipt.get("status") == "error":
+        _require_completed_error_receipt(work, task, relay, receipt)
+        gates["completed_error_receipt_valid"] = True
+        gates["completed_recovery_eligible"] = (
+            task.get("sdk_operation_standalone") is True and _scope_passes(gates)
+            and (not proof.exists() or gates["completed_metadata_valid"])
+            and (gates["completed_envelope_missing"] or (
+                gates["completed_recovery_marker_valid"] and gates["completed_envelope_matches"])))
+    gates["completed_recovery_sealed"] = (gates["completed_recovery_marker_valid"]
+        and gates["completed_receipt_success"] and gates["completed_envelope_matches"]
+        and gates["completed_metadata_valid"] and _scope_passes(gates))
+
+
+@contextmanager
+def _completed_seal_lock(path: Path):
+    """Keep Windows mandatory byte-range locks out of workspace snapshots."""
+    if os.name != "nt":
+        from .store import exclusive_file_lock
+
+        with exclusive_file_lock(path, issue_code="E_SDK_REPAIR_SCOPE_INVALID", blocking=True):
+            yield
+        return
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateMutexW.argtypes = (ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR)
+    kernel.CreateMutexW.restype = wintypes.HANDLE
+    kernel.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+    kernel.WaitForSingleObject.restype = wintypes.DWORD
+    kernel.ReleaseMutex.argtypes = (wintypes.HANDLE,)
+    kernel.ReleaseMutex.restype = wintypes.BOOL
+    kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+    kernel.CloseHandle.restype = wintypes.BOOL
+    name = "Local\\parr0t-sdk-repair-completed-seal-" + stable_hash(os.path.normcase(str(path.resolve())))
+    handle = kernel.CreateMutexW(None, False, name)
+    if not handle:
+        _fail()
+    try:
+        # WAIT_ABANDONED also grants ownership; the normal immutable evidence
+        # and scope checks still reject any incomplete predecessor transaction.
+        if kernel.WaitForSingleObject(handle, 0xFFFFFFFF) not in (0, 0x80):
+            _fail()
+        try:
+            yield
+        finally:
+            kernel.ReleaseMutex(handle)
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def recover_completed_repair_seal(work: Path, relay_path: Path) -> dict:
+    """Recover only missing control delivery of an already attested success.
+
+    The original error receipt is archived byte-for-byte and bound before the
+    ordinary Core sealer replaces the current receipt. Relay/task/grant, report,
+    checker receipts and logs remain unchanged. No SDK or checker is executed.
+    """
+    from .data_plane_task import _atomic_json, seal_data_plane_task
+
+    relay_path = _path(work, relay_path.relative_to(work).as_posix())
+    if not relay_path.is_relative_to(work / ".game-l10n/data-plane"):
+        _fail()
+    with _completed_seal_lock(relay_path.parent / "sdk-repair-completed-seal.lock"):
+        gates = repair_scope_status(work, relay_path)
+        if gates["completed_recovery_sealed"]:
+            return gates
+        if (not all(gates[key] for key in _END_GATES if key != "repair_artifact_absent")
+                or not gates["completed_recovery_eligible"]):
+            _fail()
+        relay, task, receipt_path = _ended_failure_task(work, relay_path, diagnostic_gates={})
+        marker = relay_path.parent / "sdk-repair-completed-seal-recovery.json"
+        archive = relay_path.parent / "sdk-repair-ended-error-receipt.json"
+        envelope = _path(work, task["output_envelope"], exists=False)
+        targets = [marker, archive, envelope, receipt_path,
+                   _path(work, task["output_artifact"]).with_suffix(".sdk-metadata.json"),
+                   _path(work, task["output_artifact"]).with_suffix(".sha256.txt")]
+        if any(path.relative_to(work).as_posix() in task["sdk_repair"]["protected_workspace"]
+               for path in targets):
+            _fail()
+        immutable = [_binding(work, path) for path in (
+            relay_path, _path(work, relay["task_path"]), _path(work, task["output_artifact"]),
+            *(relay_path.parent / "sdk-repair-checks" / f"{i}.{suffix}"
+              for i in range(len(task["sdk_repair"]["tests"])) for suffix in ("success.json", "task.json", "log")))]
+        if not marker.exists():
+            with archive.open("xb") as stream:
+                stream.write(receipt_path.read_bytes())
+            _atomic_json(marker, _completed_recovery_record(work, task, relay_path))
+        validate_repair(work, task)
+        seal_repair(work, task)
+        if not envelope.exists():
+            _atomic_json(envelope, _repair_envelope(task))
+        # The existing envelope, SDK metadata and receipt validators perform the
+        # seal. Do not use worker_ended=True, which would hide a failed seal.
+        result = seal_data_plane_task(work, relay_path, worker_ended=False)
+        if (result["status"] != "success" or any(
+                _binding(work, _path(work, item["path"])) != item for item in immutable)):
+            _fail()
+        final = repair_scope_status(work, relay_path)
+        if not final["completed_recovery_sealed"]:
+            _fail()
+        return final
 
 
 def _record_check_failure(work: Path, task: dict, relay_path: Path, index: int, code: str) -> None:
@@ -540,26 +958,43 @@ def _categorize_check_log(log: Path, script: Path) -> dict:
     return result
 
 
-def _ended_failure_task(work: Path, relay_path: Path) -> tuple[dict, dict, Path | None]:
+def _ended_failure_task(work: Path, relay_path: Path, *, diagnostic_gates: dict | None = None) -> tuple[dict, dict, Path | None]:
     from .data_plane_task import _data_plane_relay_receipt_path, _load_bound_data_plane_relay
     from .native_runtime import native_launch_evidence, require_native_workers_ended
 
     relay_path = _path(work, relay_path.relative_to(work).as_posix())
     if not relay_path.is_relative_to(work / ".game-l10n/data-plane"):
         _fail()
+    if diagnostic_gates is not None:
+        diagnostic_gates["relay_path_valid"] = True
     relay, task = _load_bound_data_plane_relay(work, relay_path)
+    if diagnostic_gates is not None:
+        diagnostic_gates["relay_task_binding"] = True
+        types = _grant_type_gates(task)
+        diagnostic_gates.update(types)
+        diagnostic_gates["grant_schema"] = all(
+            value for key, value in types.items() if key != "task_sdk_repair_missing")
+        diagnostic_gates["task_role_valid"] = (
+            task.get("purpose") == "extractor_preparation" and task.get("worker_role") == "source_probe")
+        diagnostic_gates["launch_contract_present"] = "launch_contract" in relay
     if (task.get("purpose") != "extractor_preparation" or task.get("worker_role") != "source_probe"
-            or not task.get("sdk_repair") or "launch_contract" not in relay):
+            or (not task.get("sdk_repair") and diagnostic_gates is None) or "launch_contract" not in relay):
         _fail()
     require_native_workers_ended(work, relay_path, require_terminal_evidence=True)
+    if diagnostic_gates is not None:
+        diagnostic_gates["workers_ended"] = True
     receipt_path = _data_plane_relay_receipt_path(work, relay, task)
     receipt_path = _path(work, receipt_path.relative_to(work).as_posix(), exists=False)
     launch = native_launch_evidence(work, relay_path)
-    if launch["issue_codes"] or _path(work, task["output_artifact"], exists=False).exists():
+    if diagnostic_gates is not None:
+        diagnostic_gates["launch_evidence_valid"] = not launch["issue_codes"]
+        diagnostic_gates["repair_artifact_absent"] = not _path(work, task["output_artifact"], exists=False).exists()
+    if launch["issue_codes"] or (diagnostic_gates is None and _path(work, task["output_artifact"], exists=False).exists()):
         _fail()
     if receipt_path.exists():
         receipt = json.loads(receipt_path.read_bytes())
-        if (receipt.get("task_id") != task["task_id"] or receipt.get("status") != "error"
+        allowed_statuses = {"error", "success"} if diagnostic_gates is not None else {"error"}
+        if (receipt.get("task_id") != task["task_id"] or receipt.get("status") not in allowed_statuses
                 or receipt.get("execution", {}).get("complete") is not True):
             _fail()
     else:
@@ -570,6 +1005,8 @@ def _ended_failure_task(work: Path, relay_path: Path) -> tuple[dict, dict, Path 
                 or not (relay_path.parent / "sdk-repair-checks").is_dir()):
             _fail()
         receipt_path = None
+    if diagnostic_gates is not None:
+        diagnostic_gates["receipt_valid"] = True
     return relay, task, receipt_path
 
 

@@ -13,6 +13,7 @@ from game_l10n.formats import write_results
 from game_l10n.historical_catalog import (
     ROOT, execute_historical_catalog_reconciliation, prepare_historical_catalog_reconciliation,
     run_historical_catalog_reconciliation,
+    _derive,
 )
 from game_l10n.models import AttemptRecord, Segment, TranslationResult
 from game_l10n.native_followup import CANDIDATE_METADATA_KEY
@@ -95,6 +96,7 @@ class HistoricalCatalogTests(unittest.TestCase):
                                                            request_sha256=operation["request_sha256"])
             after = self.catalog_after(root, result)
             self.assertEqual(result["reconciled_records"], 1)
+            self.assertEqual(result["held_reason_counts"], {})
             self.assertEqual(after["state_counts"], {"existing_candidate": 1, "absent": 1})
             self.assertTrue(after["bound_evidence_scan_complete"])
             self.assertEqual({p: p.read_bytes() for p in originals}, originals)
@@ -130,6 +132,7 @@ class HistoricalCatalogTests(unittest.TestCase):
                 result = self.execute(root, operation)
                 after = self.catalog_after(root, result)
                 self.assertEqual(result["reconciled_records"], 0)
+                self.assertEqual(sum(result["held_reason_counts"].values()), result["held_records"])
                 self.assertFalse(after["bound_evidence_scan_complete"])
                 self.assertFalse((root / ROOT).exists())
 
@@ -181,6 +184,140 @@ class HistoricalCatalogTests(unittest.TestCase):
                 _, _, after = self.bind(root, source, "tampered")
                 self.assertFalse(after["bound_evidence_scan_complete"])
                 self.assertEqual(after["issue_counts"]["unverified_historical_reconciliation"], 1)
+
+    def test_live_package_gates_report_only_fixed_reasons(self):
+        cases = {
+            "task_schema": "package.schema_unsupported",
+            "binding_schema": "package.schema_unsupported",
+            "task_hash": "package.task_hash_mismatch",
+            "current_snapshot": "package.current_snapshot_already_explicit",
+            "base_package": "package.base_package_unsupported",
+            "acceptance_schema": "package.acceptance_schema_unsupported",
+            "result_hash": "package.result_hash_mismatch",
+            "inventory_fingerprint": "package.inventory_fingerprint_mismatch",
+            "receipt_hash": "package.acceptance_hash_mismatch",
+            "acceptance_identity": "package.acceptance_result_hash_mismatch",
+            "acceptance_rows": "package.acceptance_rows_invalid",
+            "artifact_hash": "artifact.expected_hash_mismatch",
+        }
+        for change, reason in cases.items():
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory).resolve()
+                _, task_path, receipt_path = self.package(root)
+                task = json.loads(task_path.read_bytes())
+                binding = task["verified_partial_package"]
+                proof = json.loads(receipt_path.read_bytes())
+                if change == "task_schema":
+                    task["schema"] = "PRIVATE_UNSUPPORTED_SCHEMA"
+                elif change == "binding_schema":
+                    binding["schema"] = "PRIVATE_UNSUPPORTED_SCHEMA"
+                elif change == "current_snapshot":
+                    binding["current_snapshot"] = False
+                elif change == "base_package":
+                    binding["base_package"] = {"path": "PRIVATE_PATH"}
+                elif change == "acceptance_schema":
+                    proof["schema"] = "PRIVATE_UNSUPPORTED_SCHEMA"
+                elif change == "result_hash":
+                    binding["result_sha256"] = "0" * 64
+                elif change == "inventory_fingerprint":
+                    binding["inventory_fingerprint"] = "0" * 64
+                elif change == "acceptance_identity":
+                    proof["result_sha256"] = "0" * 64
+                elif change == "acceptance_rows":
+                    proof["targets"]["draft"] = "0" * 64
+                self.write(receipt_path, proof)
+                binding["acceptance_receipt"]["sha256"] = (
+                    "0" * 64 if change == "receipt_hash" else hashlib.sha256(receipt_path.read_bytes()).hexdigest())
+                task["task_id"] = ("0" * 64 if change == "task_hash" else
+                    stable_hash({k: v for k, v in task.items() if k != "task_id"}))
+                self.write(task_path, task)
+                catalog = {"artifacts": {p.relative_to(root).as_posix(): {
+                    "state": "file", "sha256": hashlib.sha256(p.read_bytes()).hexdigest()}
+                    for p in root.rglob("*") if p.is_file()}}
+                if change == "artifact_hash":
+                    catalog["artifacts"][task_path.relative_to(root).as_posix()]["sha256"] = "0" * 64
+                diagnostics = {"package_user_acceptance": [{"path": task_path.relative_to(root).as_posix(),
+                    "mismatch_keys": ["binding.current_snapshot"]}], "review_queue": [], "review_queue_counts": {}}
+                records, held, reasons = _derive(root, diagnostics, catalog)
+                self.assertEqual((records, held, reasons), ([], 1, {reason: 1}))
+                self.assertNotIn("PRIVATE", json.dumps(reasons))
+                self.assertFalse((root / ROOT).exists())
+
+    def test_final_package_subgates_distinguish_row_authority_identity_and_representation(self):
+        from collections import Counter
+
+        cases = {
+            "digest": {"package.row.candidate_digest_mismatch": 1},
+            "authority": {"package.row.user_authority_mismatch": 1},
+            "source": {"package.row.source_identity_mismatch": 1},
+            "status": {"package.row.status_unsupported": 1,
+                       "package.rows.acceptance_identity_set_mismatch": 1},
+            "receipt": {"package.row.acceptance_digest_mismatch": 1},
+            "serialized_cache": {"package.row.acceptance_digest_mismatch": 1,
+                                 "package.row.acceptance_digest_matches_serialized_only": 1},
+            "duplicate": {"package.rows.count_mismatch": 1, "package.rows.duplicate_identity": 1},
+            "reviewed_count": {"package.rows.reviewed_count_invalid": 1},
+        }
+        for change, expected in cases.items():
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory).resolve()
+                _, task_path, receipt_path = self.package(root)
+                result_path = root / "export/results.json"
+                payload = json.loads(result_path.read_bytes())
+                row = payload["results"][0]
+                if change == "digest":
+                    row["candidate_digest"] = "0" * 64
+                elif change == "authority":
+                    row["metadata"]["delivery_inclusion_authority"] = "PRIVATE_AUTHORITY"
+                elif change == "source":
+                    row["source"] = "PRIVATE_OTHER_SOURCE"
+                elif change == "status":
+                    row["status"] = "failed"
+                elif change == "serialized_cache":
+                    row["from_cache"] = True
+                elif change == "duplicate":
+                    payload["results"].append(dict(row))
+                self.write(result_path, payload)
+                task = json.loads(task_path.read_bytes())
+                binding = task["verified_partial_package"]
+                if change == "reviewed_count":
+                    binding["reviewed"] = -1
+                binding["result_sha256"] = hashlib.sha256(result_path.read_bytes()).hexdigest()
+                proof = json.loads(receipt_path.read_bytes())
+                proof["result_sha256"] = binding["result_sha256"]
+                proof["targets"][row["segment_id"]] = (
+                    "0" * 64 if change == "receipt" else stable_hash(row))
+                self.write(receipt_path, proof)
+                binding["acceptance_receipt"]["sha256"] = hashlib.sha256(receipt_path.read_bytes()).hexdigest()
+                task["task_id"] = stable_hash({k: v for k, v in task.items() if k != "task_id"})
+                self.write(task_path, task)
+                catalog = {"artifacts": {p.relative_to(root).as_posix(): {
+                    "state": "file", "sha256": hashlib.sha256(p.read_bytes()).hexdigest()}
+                    for p in root.rglob("*") if p.is_file()}}
+                diagnostics = {"package_user_acceptance": [{"path": task_path.relative_to(root).as_posix(),
+                    "mismatch_keys": ["binding.current_snapshot"]}], "review_queue": [], "review_queue_counts": {}}
+                counts = Counter()
+                records, held, reasons = _derive(root, diagnostics, catalog, subgate_counts=counts)
+                self.assertEqual((records, held, reasons), ([], 1, {"package.acceptance_rows_invalid": 1}))
+                self.assertEqual(dict(counts), expected)
+                self.assertNotIn("PRIVATE", json.dumps(counts))
+                self.assertFalse((root / ROOT).exists())
+
+    def test_held_reasons_aggregate_without_exception_details_or_duplicate_queue_rows(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            diagnostics = {"package_user_acceptance": [
+                {"path": "PRIVATE_PATH", "mismatch_keys": ["binding.current_snapshot"]}] * 2,
+                "review_queue": [{"kind": "review_queue", "path": "PRIVATE_PATH", "row_index": 0}] * 2 +
+                    [{"kind": "PRIVATE_KIND"}], "review_queue_counts": {}}
+            with patch("game_l10n.historical_catalog._package_record", side_effect=ValueError("PRIVATE_MESSAGE")), \
+                    patch("game_l10n.historical_catalog._queue_record", side_effect=OSError("PRIVATE_PATH")):
+                records, held, reasons = _derive(root, diagnostics, {})
+            self.assertEqual(records, [])
+            self.assertEqual(held, 4)
+            self.assertEqual(reasons, {"package.structure_invalid": 2,
+                "queue.structure_invalid": 1, "queue.diagnostic_scope_unsupported": 1})
+            self.assertNotIn("PRIVATE", json.dumps(reasons))
 
     def queues(self, root, *, registered=True, collector=True, ambiguous=False):
         from game_l10n.native_pass import import_native_wave, prepare_native_tasks
@@ -237,6 +374,41 @@ class HistoricalCatalogTests(unittest.TestCase):
             self.write(_review_receipt_path(root, stable_hash(alternative)), alternative)
         return current, rejected_path, rejected
 
+    def test_live_queue_gates_distinguish_schema_hash_identity_and_route(self):
+        cases = {"schema": "queue.receipt_schema_unsupported", "hash": "queue.receipt_hash_mismatch",
+            "identity": "queue.receipt_identity_mismatch", "route": "queue.rejected_route_unsupported"}
+        for change, reason in cases.items():
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory).resolve()
+                _, path, row = self.queues(root)
+                key = row.metadata[REVIEW_STATE_KEY]["queue_receipt"]
+                receipt_path = _review_receipt_path(root, key)
+                receipt = json.loads(receipt_path.read_bytes())
+                if change == "schema":
+                    receipt["schema"] = "PRIVATE_UNSUPPORTED_SCHEMA"
+                elif change == "identity":
+                    receipt["entries"][row.id]["binding"] = "0" * 64
+                elif change == "route":
+                    receipt["route"] = "rewrite_retry"
+                else:
+                    receipt["predecessor"] = "PRIVATE_WRONG_HASH"
+                if change != "hash":
+                    key = stable_hash(receipt)
+                    receipt_path = _review_receipt_path(root, key)
+                    row = replace(row, metadata={**row.metadata, REVIEW_STATE_KEY: {
+                        **row.metadata[REVIEW_STATE_KEY], "queue_receipt": key}})
+                    path.write_text(json.dumps(asdict(row)) + "\n", encoding="utf-8")
+                self.write(receipt_path, receipt)
+                catalog = {"artifacts": {p.relative_to(root).as_posix(): {
+                    "state": "file", "sha256": hashlib.sha256(p.read_bytes()).hexdigest()}
+                    for p in root.rglob("*") if p.is_file()}}
+                diagnostics = {"package_user_acceptance": [], "review_queue": [{"kind": "review_queue",
+                    "path": path.relative_to(root).as_posix(), "row_index": 0}], "review_queue_counts": {}}
+                records, held, reasons = _derive(root, diagnostics, catalog)
+                self.assertEqual((records, held, reasons), ([], 1, {reason: 1}))
+                self.assertNotIn("PRIVATE", json.dumps(reasons))
+                self.assertFalse((root / ROOT).exists())
+
     def test_only_registered_exact_successor_and_independent_collector_supersede_rejected_rows(self):
         for failure in (None, "unregistered", "missing_collector", "ambiguous"):
             with self.subTest(failure=failure), tempfile.TemporaryDirectory() as directory:
@@ -253,12 +425,65 @@ class HistoricalCatalogTests(unittest.TestCase):
                 if failure:
                     self.assertEqual(result["reconciled_records"], 0)
                     self.assertFalse(after["bound_evidence_scan_complete"])
+                    reason = {"unregistered": "queue.registered_successor_missing",
+                        "missing_collector": "queue.collector_target_missing",
+                        "ambiguous": "queue.successor_authority_not_unique"}[failure]
+                    self.assertEqual(result["held_reason_counts"], {reason: result["held_records"]})
+                    if failure == "unregistered":
+                        self.assertEqual(result["held_subgate_counts"], {
+                            "queue.successor.manifest_receipt_binding_missing": 1,
+                            "queue.successor.receipt_without_registered_source": 1,
+                            "queue.collector.reconstruction_valid": 1})
                 else:
                     self.assertEqual(result["reconciled_records"], 1)
+                    self.assertEqual(result["held_reason_counts"], {})
+                    self.assertEqual(result["held_subgate_counts"], {})
                     self.assertTrue(after["bound_evidence_scan_complete"])
                     self.assertEqual(after["issue_counts"]["reconciled_superseded_queue_rows"], 1)
                     self.assertEqual(after["state_counts"], {"existing_candidate": 1, "absent": 1})
                     self.assertFalse((root / ".game-l10n/native/review-approvals").exists())
+
+    def test_missing_successor_subgates_separate_receipt_queue_and_collector_source(self):
+        from collections import Counter
+        from game_l10n.native_pass import prepare_native_tasks
+
+        for mode in ("receipt_only", "queue_only", "manifest_representation", "collector_missing"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory).resolve()
+                _, rejected_path, row = self.queues(root, registered=False, collector=mode != "collector_missing")
+                receipt = json.loads(_review_receipt_path(
+                    root, row.metadata[REVIEW_STATE_KEY]["queue_receipt"]).read_bytes())
+                successor = {**receipt, "route": "rewrite_retry"}
+                normalized = replace(row, metadata={**row.metadata, REVIEW_STATE_KEY: {
+                    **row.metadata[REVIEW_STATE_KEY], "queue_receipt": stable_hash(successor)}})
+                if mode in ("queue_only", "manifest_representation"):
+                    queue_path = self.write(root / "batches/successor/rewrite_retry.json", {
+                        "schema": "parr0t.native-review-queue.v1", "adjacency": "bound",
+                        "segments": [asdict(normalized)]})
+                    if mode == "manifest_representation":
+                        changed = replace(normalized, metadata={**normalized.metadata, "PRIVATE_NOTE": True})
+                        prepare_native_tasks(root, queue_path, [changed], root / "batches/successor/tasks",
+                            pass_kind="rewrite", min_records=1, max_records=1, max_workers=1,
+                            route_binding={"provider": "native-rewrite", "model": "fixture/other", "attempt": 1})
+                catalog = {"artifacts": {p.relative_to(root).as_posix(): {
+                    "state": "file", "sha256": hashlib.sha256(p.read_bytes()).hexdigest()}
+                    for p in root.rglob("*") if p.is_file()}}
+                diagnostics = {"package_user_acceptance": [], "review_queue": [{"kind": "review_queue",
+                    "path": rejected_path.relative_to(root).as_posix(), "row_index": 0}], "review_queue_counts": {}}
+                counts = Counter()
+                records, held, reasons = _derive(root, diagnostics, catalog, subgate_counts=counts)
+                self.assertEqual((records, held, reasons), ([], 1, {"queue.registered_successor_missing": 1}))
+                expected = {
+                    "queue.successor.manifest_row_representation_mismatch" if mode == "manifest_representation"
+                    else "queue.successor.manifest_receipt_binding_missing": 1,
+                    "queue.successor.registered_queue_artifact_present" if mode in ("queue_only", "manifest_representation")
+                    else "queue.successor.receipt_without_registered_source": 1,
+                    "queue.collector_target_missing" if mode == "collector_missing"
+                    else "queue.collector.reconstruction_valid": 1,
+                }
+                self.assertEqual(dict(counts), expected)
+                self.assertNotIn("PRIVATE", json.dumps(counts))
+                self.assertFalse((root / ROOT).exists())
 
     def test_cli_preparation_and_official_run(self):
         from game_l10n.cli import main

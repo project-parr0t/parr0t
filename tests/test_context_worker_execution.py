@@ -29,7 +29,7 @@ from game_l10n.data_plane_task import (
     seal_data_plane_task,
 )
 from game_l10n.errors import ConfigurationError
-from game_l10n.native_runtime import bind_data_plane_launch, configure_native_runtime, record_native_launch
+from game_l10n.native_runtime import bind_data_plane_launch, configure_native_runtime, native_launch_summary, record_native_launch
 from game_l10n.omp_isolation import ISOLATION_ENV
 from game_l10n.store import stable_hash
 from tests import test_context_claim_binding as context_fixture
@@ -309,6 +309,58 @@ class ContextWorkerExecutionTests(unittest.TestCase):
         finalized_bytes = (self.work / self.task["output_artifact"]).read_bytes()
         self.run_command("finalize-context-fragments")
         self.assertEqual((self.work / self.task["output_artifact"]).read_bytes(), finalized_bytes)
+
+    def test_policy_observation_change_preserves_ended_slots_and_admits_only_finalizer(self) -> None:
+        configure_native_runtime(self.work, "omp", {"native-sol": "fixture/sol"},
+                                 omp_isolation="prompt", host_policy_fingerprint="1" * 64)
+        self.prepare_snapshot("context_analyzer")
+        relay = self.output / "relay.json"
+        bind_data_plane_launch(self.work, relay)
+        original_relay = relay.read_bytes()
+        original_task = self.task_path.read_bytes()
+        contract = json.loads(original_relay)["launch_contract"]
+        record_native_launch(self.work, relay, event="capability-available")
+        fingerprint = hashlib.sha256(original_relay).hexdigest()
+        admissions = self.work / ".game-l10n/native/omp-launch-admissions"
+        admissions.mkdir(parents=True, exist_ok=True)
+        for slot in (1, 2):
+            task = f"worker-{slot}"
+            worker = f"synthetic-relay.slot-{slot}"
+            record_native_launch(self.work, relay, event="worker-started", task=task,
+                                 worker_id=worker, model=contract["model"])
+            record_data_plane_relay_event(self.work, relay, event="worker-started", slot=slot)
+            record_data_plane_relay_event(self.work, relay, event="worker-ended", slot=slot)
+            key = hashlib.sha256(f"{fingerprint}\0{task}".encode()).hexdigest()
+            (admissions / f"{key}.json").write_text(json.dumps({
+                "schema": "parr0t.omp-native-admission.v1", "relay_sha256": fingerprint,
+                "task": task, "parent_id": "synthetic-relay", "worker_id": worker, "state": "ended",
+            }), encoding="utf-8")
+        claim_path, claim = self.claim(1)
+        self.run_command("commit-context-fragment", claim_path=claim_path, result_path=self.result(claim))
+        ledger = next(self.output.glob("relay-*-launch.json"))
+        original_ledger = ledger.read_bytes()
+        configure_native_runtime(self.work, "omp", {}, host_policy_fingerprint="2" * 64)
+        resumed = prepare_data_plane_task(self.work, self.output, worker_role="context_analyzer",
+                                          config=self.config, sdk_activation={"status": "active"})
+        self.assertEqual(resumed["task_id"], self.task["task_id"])
+        bind_data_plane_launch(self.work, self.work / resumed["relay_path"])
+        self.assertEqual(native_launch_summary(self.work, relay)["unstarted_tasks"], ["finalizer"])
+        self.assertEqual(ledger.read_bytes(), original_ledger)
+        self.assertEqual(relay.read_bytes(), original_relay)
+        self.assertEqual(self.task_path.read_bytes(), original_task)
+        record_native_launch(self.work, relay, event="worker-started", task="finalizer",
+                             worker_id="synthetic-recovery.finalizer", model=contract["model"])
+        record_data_plane_relay_event(self.work, relay, event="finalizer-started")
+        finalized = self.run_command("finalize-context-fragments")
+        self.assertEqual((finalized["status"], finalized["success"], finalized["pending"]), ("partial", 1, 1))
+        record_data_plane_relay_event(self.work, relay, event="finalizer-ended")
+        sealed = seal_data_plane_task(self.work, relay)
+        self.assertEqual(sealed["status"], "partial")
+        self.assertEqual(sealed["issue_codes"], ["context_execution_incomplete"])
+        self.assertTrue(sealed["execution"]["complete"])
+        self.assertEqual(sealed["execution"]["terminal_workers"], 2)
+        self.assertEqual(sealed["counts"]["success"], 1)
+        self.assertEqual(sealed["counts"]["pending"], 1)
 
     def test_completed_slot_does_not_wait_for_sibling_admission(self) -> None:
         relay = self.output / "relay.json"

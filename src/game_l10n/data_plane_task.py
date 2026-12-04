@@ -1430,12 +1430,22 @@ def _package_user_approval_rows(
 
 
 def _check_reviewed_text_archive(work_dir: Path, artifact: Path, binding: dict[str, Any]) -> None:
+    from .native_review import _approved_package_row
+
+    rows, user_rows = _check_reviewed_text_archive_integrity(work_dir, artifact, binding)
+    if any(not _approved_package_row(work_dir, row, user_rows) for row in rows):
+        raise ConfigurationError("E_REVIEWED_TEXT_PACKAGE_BINDING")
+
+
+def _check_reviewed_text_archive_integrity(
+    work_dir: Path, artifact: Path, binding: dict[str, Any],
+) -> tuple[list[Any], dict[str, str]]:
+    """Verify immutable package evidence without granting review or delivery authority."""
     from zipfile import ZipFile
 
     from .coverage import _inventory_document
     from .filesystem_package import validate_filesystem_package
     from .formats import read_translation_results
-    from .native_review import _approved_package_row
     from .release_checkpoint import CHECKPOINT_NAME, LOCAL_INTEGRITY_SCHEMA
 
     if (_digest(work_dir / binding["inventory"]) != binding["inventory_sha256"]
@@ -1471,9 +1481,10 @@ def _check_reviewed_text_archive(work_dir: Path, artifact: Path, binding: dict[s
             or len(entries) != len(rows)
             or any(entry["id"] != row.segment_id or entry["target"] != row.text
                    or entry["source_sha256"] != hashlib.sha256(row.source.encode("utf-8")).hexdigest()
-                   or entry["status"] != row.status or not _approved_package_row(work_dir, row, user_rows)
+                   or entry["status"] != row.status or row.candidate_digest != stable_hash(row.text)
                    for entry, row in zip(entries, rows))):
         raise ConfigurationError("E_REVIEWED_TEXT_PACKAGE_BINDING")
+    return rows, user_rows
 
 
 def data_plane_receipt_path(work_dir: Path, worker_role: str, *, purpose: str = "") -> Path:

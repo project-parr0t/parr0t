@@ -289,8 +289,8 @@ test("public host catalog snapshot contains resolution metadata only and never g
       schema: "parr0t.native-host-models.v1", host: "omp",
       session_id: "synthetic-main-session", process_id: process.pid,
       models: [
-        { provider: "provider", id: model.id, selector: `provider/${model.id}` },
         { provider: "other", id: model.id, selector: `other/${model.id}` },
+        { provider: "provider", id: model.id, selector: `provider/${model.id}` },
       ],
       current_model: `provider/${model.id}`,
     });

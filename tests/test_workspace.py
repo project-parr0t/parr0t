@@ -43,6 +43,7 @@ from game_l10n.user_request import record_user_request
 from game_l10n.tooling import cached_tool_state, record_verified_pack_artifact, run_cached_tool
 from game_l10n.workspace import (
     initialize_workspace,
+    inventory_sdk_branches,
     load_config,
     prepare_sdk_profile,
     publish_sdk_profile,
@@ -1355,6 +1356,41 @@ class WorkspaceTests(unittest.TestCase):
             self.assertEqual(evidence["returncode"], -1)
             self.assertEqual(evidence["stderr"], "PRIVATE_START_FAILURE")
             self.assertNotIn("PRIVATE_START_FAILURE", str(captured.exception))
+
+    def test_sdk_inventory_accepts_independent_root_snapshots(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            sdk = Path(directory)
+
+            def git(*args: str) -> str:
+                result = subprocess.run(
+                    ["git", *args], cwd=sdk, text=True, capture_output=True,
+                    timeout=5,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                return result.stdout.strip()
+
+            git("init", "-b", "main")
+            git("config", "user.name", "Fixture User")
+            git("config", "user.email", "fixture@example.invalid")
+            git("config", "commit.gpgsign", "false")
+            (sdk / "README.md").write_text("fixture\n", encoding="utf-8")
+            git("add", "README.md")
+            git("commit", "-m", "fixture core root")
+            git("switch", "--orphan", "sdk-fixture-1.0")
+            (sdk / "README.md").write_text("fixture\n", encoding="utf-8")
+            (sdk / "docs").mkdir()
+            (sdk / "docs" / "fixture-sdk.md").write_text(
+                "fixture contract\n", encoding="utf-8"
+            )
+            git("add", "README.md", "docs/fixture-sdk.md")
+            git("commit", "-m", "fixture SDK root")
+            expected_commit = git("rev-parse", "HEAD")
+            git("switch", "main")
+
+            candidate, = inventory_sdk_branches(sdk)["candidates"]
+            self.assertEqual(candidate["branch"], "sdk-fixture-1.0")
+            self.assertEqual(candidate["commit"], expected_commit)
+            self.assertEqual(candidate["public_contract_paths"], ["docs/fixture-sdk.md"])
 
     def test_sdk_selection_separates_reference_reuse_from_branch_identity(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

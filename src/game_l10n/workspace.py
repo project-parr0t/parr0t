@@ -599,7 +599,7 @@ def inventory_sdk_branches(
             selected_ref, commit = refs[0]
             binding = _git_tree_content_binding(sdk_root, selected_ref)
             changed = _run_git(
-                sdk_root, "diff", "--name-only", f"main...{selected_ref}"
+                sdk_root, "diff", "--name-only", "main", selected_ref
             ).splitlines()
             public_paths = sorted(
                 path
