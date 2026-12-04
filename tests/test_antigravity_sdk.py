@@ -566,6 +566,128 @@ class AntigravitySdkTests(unittest.TestCase):
             self.assertNotIn("Updated (UTC)", md_text)
             self.assertNotIn("| Time (UTC) |", md_text)
 
+    def test_user_model_limits_external_store_and_dashboard_panel_api(self) -> None:
+        from game_l10n import user_model_limits
+        from game_l10n.native_host import NEON_OPENCODEX_PROTOCOL, configure_native_host
+        from game_l10n.native_runtime import configure_native_runtime
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work = self._make_workspace(root)
+            self._write_inventory(work, primary_fp="fp-1")
+            controls_dir = root / "user-controls-ext"
+            configure_native_host(
+                work, "neon-dyn", "http://127.0.0.1:10100/v1", protocol=NEON_OPENCODEX_PROTOCOL, max_workers=10
+            )
+            configure_native_runtime(
+                work,
+                "neon-dyn",
+                {
+                    "native-luna": "opencodex/gpt-6-luna:high",
+                    "native-strong-review": "opencodex/gpt-6.1-sol:high",
+                    "native-translation-fallback": "antigravity/neon-subagent",
+                },
+                transport="native-host-api",
+            )
+            with patch.object(user_model_limits, "_USER_CONTROLS_ROOT", controls_dir):
+                limit_file = user_model_limits.user_model_limits_path(work)
+                self.assertFalse(limit_file.resolve().is_relative_to(work.resolve()))
+
+                with self.assertRaises(ValueError):
+                    user_model_limits.save_user_model_limits(
+                        work, {"opencodex/unknown": 5}, allowed_models={"opencodex/gpt-6-luna:high"}
+                    )
+                with self.assertRaises(ValueError):
+                    user_model_limits.save_user_model_limits(
+                        work, {"opencodex/gpt-6-luna:high": 999}, allowed_models={"opencodex/gpt-6-luna:high"}
+                    )
+
+                state_path = root / "state.json"
+                log_path = work / ACTIVITY_LOG_RELATIVE
+                log_path.parent.mkdir(parents=True, exist_ok=True)
+                log_path.write_text("", encoding="utf-8")
+                refreshed = {"count": 0}
+
+                def _on_refresh() -> None:
+                    refreshed["count"] += 1
+
+                server = _DashboardDataServer(
+                    state_path, log_path, "tok-user-1", work_dir=work, on_limits_updated=_on_refresh
+                )
+                thread = threading.Thread(target=server.serve_forever, daemon=True)
+                thread.start()
+                try:
+                    port = server.server_address[1]
+                    limits_url = f"http://127.0.0.1:{port}/api/model-limits?token=tok-user-1"
+
+                    # POST without required user-control header & nonce must fail 403.
+                    req_bad = urllib.request.Request(
+                        limits_url,
+                        data=json.dumps({"model": "opencodex/gpt-6-luna:high", "max_workers": 42}).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with self.assertRaises(urllib.error.HTTPError) as ctx_403:
+                        urllib.request.urlopen(req_bad)
+                    self.assertEqual(ctx_403.exception.code, 403)
+
+                    with urllib.request.urlopen(limits_url) as resp:
+                        self.assertEqual(resp.status, 200)
+                        get_doc = json.loads(resp.read().decode("utf-8"))
+                    nonce = get_doc["nonce"]
+                    self.assertTrue(nonce)
+
+                    req_ok = urllib.request.Request(
+                        limits_url,
+                        data=json.dumps({"model": "opencodex/gpt-6-luna:high", "max_workers": 77}).encode("utf-8"),
+                        headers={
+                            "Content-Type": "application/json",
+                            "X-Parr0t-User-Control": "dashboard-panel",
+                            "X-Parr0t-Nonce": nonce,
+                        },
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req_ok) as resp:
+                        self.assertEqual(resp.status, 200)
+                        post_doc = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(post_doc["saved"]["limits"]["opencodex/gpt-6-luna:high"], 77)
+                    self.assertEqual(refreshed["count"], 1)
+
+                    # Replaying a consumed single-use nonce must fail 403.
+                    with self.assertRaises(urllib.error.HTTPError) as ctx_replay:
+                        urllib.request.urlopen(req_ok)
+                    self.assertEqual(ctx_replay.exception.code, 403)
+
+                    # Reject unbound models with 400.
+                    req_unbound = urllib.request.Request(
+                        limits_url,
+                        data=json.dumps({"model": "opencodex/unbound-model:high", "max_workers": 10}).encode("utf-8"),
+                        headers={
+                            "Content-Type": "application/json",
+                            "X-Parr0t-User-Control": "dashboard-panel",
+                            "X-Parr0t-Nonce": post_doc["nonce"],
+                        },
+                        method="POST",
+                    )
+                    with self.assertRaises(urllib.error.HTTPError) as ctx_400:
+                        urllib.request.urlopen(req_unbound)
+                    self.assertEqual(ctx_400.exception.code, 400)
+
+                    html_out = work / "limits.html"
+                    md_out = work / "limits.md"
+                    render_progress_dashboard(
+                        work, html_out=html_out, md_out=md_out, api_limits_url=limits_url
+                    )
+                    html_text = html_out.read_text(encoding="utf-8")
+                    self.assertIn('id="model-limits-panel"', html_text)
+                    self.assertIn("opencodex/gpt-6-luna:high", html_text)
+                    self.assertIn("opencodex/gpt-6.1-sol:high", html_text)
+                    self.assertIn("apiLimitsUrl", html_text)
+                    self.assertIn("77", md_out.read_text(encoding="utf-8"))
+                finally:
+                    server.shutdown()
+                    server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

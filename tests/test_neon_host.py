@@ -322,6 +322,86 @@ class NeonHostTests(unittest.TestCase):
         self.assertEqual(parsed_verdict["issues"], ["fluency"])
         self.assertEqual(len(parsed_verdict["findings"]), 1)
 
+    def test_dynamic_context_wave_scales_beyond_initial_slots_and_releases_downward(self) -> None:
+        from game_l10n import user_model_limits
+        from game_l10n.neon_host import OpenCodexNativeHost
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            controls_dir = root / "controls"
+            work = self.workspace
+            profile = configure_native_host(
+                work, "neon-scale", self.endpoint, protocol=NEON_OPENCODEX_PROTOCOL, max_workers=2
+            )
+            host_profile = json.loads((work / profile["profile"]).read_text(encoding="utf-8"))
+            task_path = work / ".game-l10n" / "data-plane" / "context_analyzer" / "task.json"
+            task_path.parent.mkdir(parents=True, exist_ok=True)
+            task_path.write_text(
+                json.dumps({"worker_role": "context_analyzer", "task_id": "t-dyn-1"}), encoding="utf-8"
+            )
+
+            seen_slots: set[int] = set()
+            seen_lock = threading.Lock()
+            scaled_down = threading.Event()
+            host = OpenCodexNativeHost(work, host_profile)
+
+            def fake_context_slot(
+                self_host,
+                task_item,
+                model,
+                wire_model,
+                effort,
+                api_kind,
+                *,
+                should_stop=None,
+                on_exhausted=None,
+            ):
+                slot_num = int(task_item["slot"])
+                with seen_lock:
+                    seen_slots.add(slot_num)
+                    if len(seen_slots) >= 4:
+                        # Simulate user raising from 2 -> 4, then dropping to 1 cleanly.
+                        user_model_limits.save_user_model_limits(work, {model: 1})
+                        scaled_down.set()
+                deadline = threading.Event()
+                if slot_num <= 2:
+                    scaled_down.wait(timeout=3.0)
+                if should_stop is not None and slot_num > 1:
+                    deadline.wait(timeout=0.05)
+                if on_exhausted is not None and scaled_down.is_set():
+                    on_exhausted()
+                return (
+                    {
+                        "task_key": task_item["task_key"],
+                        "worker_id": f"neon-ctx-dyn-{slot_num}",
+                        "model": model,
+                        "observed_model": model,
+                        "status": "completed",
+                    },
+                    10,
+                    5.0,
+                )
+
+            with (
+                patch.object(user_model_limits, "_USER_CONTROLS_ROOT", controls_dir),
+                patch.object(OpenCodexNativeHost, "_run_context_slot", new=fake_context_slot),
+            ):
+                user_model_limits.save_user_model_limits(work, {"opencodex/gpt-6-luna:high": 4})
+                reply = host.wave(
+                    "req-dyn-ctx-1",
+                    {
+                        "model": "opencodex/gpt-6-luna:high",
+                        "tasks": [
+                            {"task_key": "worker-1", "task": ".game-l10n/data-plane/context_analyzer/task.json", "slot": 1, "finalizer": False},
+                            {"task_key": "worker-2", "task": ".game-l10n/data-plane/context_analyzer/task.json", "slot": 2, "finalizer": False},
+                        ],
+                    },
+                    reconcile=False,
+                )
+            self.assertEqual(reply["status"], "completed")
+            self.assertEqual([w["task_key"] for w in reply["workers"]], ["worker-1", "worker-2"])
+            self.assertTrue({1, 2, 3, 4}.issubset(seen_slots))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -365,6 +365,23 @@ class ContextClaimBindingTests(unittest.TestCase):
                 new_claim = json.loads((self.work / claimed["claim_path"]).read_bytes())
                 self.assertEqual([row["id"] for row in new_claim["rows"]], ["synthetic-0"])
 
+    def test_dynamic_user_model_limit_permits_elevated_context_claim_slots(self) -> None:
+        from game_l10n import user_model_limits
+
+        with tempfile.TemporaryDirectory() as tmp:
+            controls_dir = Path(tmp) / "controls"
+            with patch.object(user_model_limits, "_USER_CONTROLS_ROOT", controls_dir):
+                with self.assertRaises(ConfigurationError):
+                    claim_context_chunk(self.work, self.task_path, slot=3)
+
+                user_model_limits.save_user_model_limits(self.work, {"native-sol": 4})
+                claimed = claim_context_chunk(self.work, self.task_path, slot=3)
+                self.assertEqual(claimed["status"], "claimed")
+                self.assertEqual(claimed["slot"], 3)
+                status = _context_claim_status(self.work, self.output / "relay.json")
+                self.assertEqual(status["claims"]["claimed"], 1)
+                self.assertEqual(status["claims"]["invalid"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

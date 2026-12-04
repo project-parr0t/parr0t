@@ -25,6 +25,7 @@ from urllib.parse import parse_qs, urlparse
 from .errors import ConfigurationError
 from .framework_session import framework_session_state
 from .progress_ui import format_count_with_unique
+from .user_model_limits import compute_model_limits_view, save_user_model_limits
 
 UNIQUE_SUMMARY_SCHEMA = "parr0t.inventory-unique-summary.v1"
 DASHBOARD_SCHEMA = "parr0t.antigravity-dashboard.v1"
@@ -603,6 +604,37 @@ def build_dashboard_snapshot(
     active_workers_section = _active_workers_section(
         root, live_ctx, runtime_section["host"], runtime_section["models"]
     )
+    model_limits = compute_model_limits_view(
+        root,
+        runtime_section["models"],
+        active_workers_section["workers"],
+        host_max=int(active_workers_section.get("host_max_workers", 0)),
+    )
+    active_models = {
+        str(w.get("model"))
+        for w in (active_workers_section.get("workers") or [])
+        if w.get("status", "running") == "running" and isinstance(w.get("model"), str)
+    }
+    if active_models:
+        eff_active = sum(
+            int(row["effective_limit"]) for row in model_limits if row["model"] in active_models
+        )
+        if eff_active > 0:
+            active_workers_section["configured_max_workers"] = eff_active
+            active_workers_section["host_max_workers"] = max(
+                int(active_workers_section.get("host_max_workers", 0)), eff_active
+            )
+    elif model_limits:
+        luna_model = runtime_section["models"].get("native-luna")
+        if luna_model:
+            for row in model_limits:
+                if row["model"] == luna_model:
+                    eff_luna = int(row["effective_limit"])
+                    active_workers_section["configured_max_workers"] = eff_luna
+                    active_workers_section["host_max_workers"] = max(
+                        int(active_workers_section.get("host_max_workers", 0)), eff_luna
+                    )
+                    break
     return {
         "schema": DASHBOARD_SCHEMA,
         "generated_at_utc": _utc_now(),
@@ -615,6 +647,7 @@ def build_dashboard_snapshot(
         "context_analyzer": ctx_section,
         "native_runtime": runtime_section,
         "active_workers": active_workers_section,
+        "model_limits": model_limits,
         "native_resume": resume_section,
         "activity_log": _read_recent_activity(root),
     }
@@ -845,11 +878,44 @@ def _write_dashboard_state_and_log(
 class _DashboardDataServer(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, state_path: Path, log_path: Path, token: str, port: int = 0):
+    def __init__(
+        self,
+        state_path: Path,
+        log_path: Path,
+        token: str,
+        port: int = 0,
+        *,
+        work_dir: Path | None = None,
+        on_limits_updated: Callable[[], None] | None = None,
+    ):
         super().__init__(("127.0.0.1", port), _DashboardDataHandler)
         self.state_path = state_path
         self.log_path = log_path
         self.token = token
+        self.work_dir = work_dir.resolve() if work_dir is not None else None
+        self.on_limits_updated = on_limits_updated
+        self._nonce_lock = threading.Lock()
+        self._nonces: dict[str, float] = {}
+
+    def issue_nonce(self) -> str:
+        now = time.monotonic()
+        with self._nonce_lock:
+            expired = [k for k, exp in self._nonces.items() if exp < now]
+            for k in expired:
+                self._nonces.pop(k, None)
+            if len(self._nonces) > 64:
+                self._nonces.clear()
+            nonce = secrets.token_urlsafe(18)
+            self._nonces[nonce] = now + 120.0
+            return nonce
+
+    def consume_nonce(self, nonce: str) -> bool:
+        if not isinstance(nonce, str) or not nonce:
+            return False
+        now = time.monotonic()
+        with self._nonce_lock:
+            exp = self._nonces.pop(nonce, None)
+            return exp is not None and exp >= now
 
 
 class _DashboardDataHandler(BaseHTTPRequestHandler):
@@ -866,11 +932,43 @@ class _DashboardDataHandler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "X-Parr0t-Token")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header(
+            "Access-Control-Allow-Headers",
+            "Content-Type, X-Parr0t-Token, X-Parr0t-User-Control, X-Parr0t-Nonce",
+        )
         self.end_headers()
         if body:
             self.wfile.write(body)
+
+    def _authenticate(self, query: dict[str, list[str]]) -> bool:
+        q_token = (query.get("token") or [""])[0]
+        supplied = self.headers.get("X-Parr0t-Token", "") or q_token
+        if not supplied or not hmac.compare_digest(supplied, self.server.token):
+            self._send(b'{"error":"unauthorized"}', "application/json; charset=utf-8", HTTPStatus.UNAUTHORIZED)
+            return False
+        return True
+
+    def _current_model_limits(self) -> list[dict[str, Any]]:
+        if self.server.work_dir is not None:
+            snap = build_dashboard_snapshot(
+                self.server.work_dir,
+                resume_override={
+                    "status": "deferred",
+                    "total_manifests": 0,
+                    "completed_manifests": 0,
+                    "incomplete_manifests": 0,
+                    "by_kind": {},
+                },
+            )
+            return list(snap.get("model_limits") or [])
+        try:
+            state_obj = json.loads(self.server.state_path.read_bytes().decode("utf-8"))
+            if isinstance(state_obj, dict) and isinstance(state_obj.get("model_limits"), list):
+                return state_obj["model_limits"]
+        except (OSError, ValueError, TypeError, UnicodeDecodeError):
+            pass
+        return []
 
     def do_OPTIONS(self) -> None:  # noqa: N802
         self._send(b"", "text/plain", HTTPStatus.NO_CONTENT)
@@ -878,10 +976,7 @@ class _DashboardDataHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802
         parsed = urlparse(self.path)
         query = parse_qs(parsed.query)
-        q_token = (query.get("token") or [""])[0]
-        supplied = self.headers.get("X-Parr0t-Token", "") or q_token
-        if not supplied or not hmac.compare_digest(supplied, self.server.token):
-            self._send(b'{"error":"unauthorized"}', "application/json; charset=utf-8", HTTPStatus.UNAUTHORIZED)
+        if not self._authenticate(query):
             return
         if parsed.path == "/api/state":
             try:
@@ -897,7 +992,106 @@ class _DashboardDataHandler(BaseHTTPRequestHandler):
                 body = b""
             self._send(body, "application/x-ndjson; charset=utf-8")
             return
+        if parsed.path == "/api/model-limits":
+            payload = {
+                "schema": "parr0t.user-model-limits-view.v1",
+                "model_limits": self._current_model_limits(),
+                "nonce": self.server.issue_nonce(),
+            }
+            self._send(json.dumps(payload, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
+            return
         self._send(b'{"error":"not_found"}', "application/json; charset=utf-8", HTTPStatus.NOT_FOUND)
+
+    def do_POST(self) -> None:  # noqa: N802
+        parsed = urlparse(self.path)
+        query = parse_qs(parsed.query)
+        try:
+            raw_len = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            raw_len = 0
+        raw_body = b""
+        if 0 < raw_len <= 8192:
+            try:
+                raw_body = self.rfile.read(raw_len)
+            except OSError:
+                raw_body = b""
+        if not self._authenticate(query):
+            return
+        if parsed.path != "/api/model-limits":
+            self._send(b'{"error":"not_found"}', "application/json; charset=utf-8", HTTPStatus.NOT_FOUND)
+            return
+        user_hdr = self.headers.get("X-Parr0t-User-Control", "")
+        nonce_hdr = self.headers.get("X-Parr0t-Nonce", "")
+        if user_hdr != "dashboard-panel" or not self.server.consume_nonce(nonce_hdr):
+            self._send(b'{"error":"user_control_required"}', "application/json; charset=utf-8", HTTPStatus.FORBIDDEN)
+            return
+        if self.server.work_dir is None:
+            self._send(b'{"error":"workspace_unconfigured"}', "application/json; charset=utf-8", HTTPStatus.BAD_REQUEST)
+            return
+        if raw_len <= 0 or raw_len > 8192 or len(raw_body) != raw_len:
+            self._send(b'{"error":"invalid_body_length"}', "application/json; charset=utf-8", HTTPStatus.BAD_REQUEST)
+            return
+        try:
+            body_obj = json.loads(raw_body.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            self._send(b'{"error":"invalid_json"}', "application/json; charset=utf-8", HTTPStatus.BAD_REQUEST)
+            return
+        if not isinstance(body_obj, dict):
+            self._send(b'{"error":"invalid_payload"}', "application/json; charset=utf-8", HTTPStatus.BAD_REQUEST)
+            return
+        updates: dict[str, int] = {}
+        if isinstance(body_obj.get("limits"), dict):
+            updates = dict(body_obj["limits"])
+        elif isinstance(body_obj.get("model"), str) and "max_workers" in body_obj:
+            updates = {body_obj["model"]: body_obj["max_workers"]}
+        else:
+            self._send(b'{"error":"invalid_payload"}', "application/json; charset=utf-8", HTTPStatus.BAD_REQUEST)
+            return
+
+        allowed_models: set[str] = set()
+        rt_path = self.server.work_dir / ".game-l10n" / "native" / "runtime.json"
+        if rt_path.is_file():
+            try:
+                rt = json.loads(rt_path.read_bytes().decode("utf-8"))
+                if isinstance(rt, dict) and isinstance(rt.get("models"), dict):
+                    allowed_models = {
+                        str(v)
+                        for v in rt["models"].values()
+                        if isinstance(v, str) and _SAFE_MODEL_RE.fullmatch(v)
+                    }
+            except (OSError, ValueError, TypeError, UnicodeDecodeError):
+                allowed_models = set()
+
+        try:
+            saved = save_user_model_limits(
+                self.server.work_dir, updates, allowed_models=allowed_models
+            )
+        except ValueError:
+            self._send(b'{"error":"invalid_model_limit"}', "application/json; charset=utf-8", HTTPStatus.BAD_REQUEST)
+            return
+
+        try:
+            record_activity_event(
+                self.server.work_dir,
+                stage="user_control",
+                event="model_limit_updated",
+                status="ok",
+                counts={"models_updated": len(updates), "max_workers": max(updates.values())},
+            )
+        except Exception:
+            pass
+        if self.server.on_limits_updated is not None:
+            try:
+                self.server.on_limits_updated()
+            except Exception:
+                pass
+        response = {
+            "schema": "parr0t.user-model-limits-view.v1",
+            "saved": saved,
+            "model_limits": self._current_model_limits(),
+            "nonce": self.server.issue_nonce(),
+        }
+        self._send(json.dumps(response, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
 
 
 def _render_html(
@@ -907,6 +1101,7 @@ def _render_html(
     log_url: str | None = None,
     api_url: str | None = None,
     api_logs_url: str | None = None,
+    api_limits_url: str | None = None,
     poll_ms: int = 15000,
 ) -> str:
     inv = snapshot["inventory"]
@@ -1095,7 +1290,41 @@ def _render_html(
         for w in aw_workers
     ) or '<div class="text-[var(--muted-foreground)]">현재 구동 중인 에이전트가 없습니다.</div>'
 
-    has_live_source = any(bool(u) for u in (state_url, log_url, api_url, api_logs_url))
+    model_limits_rows = list(snapshot.get("model_limits") or [])
+    model_limits_html = "\n          ".join(
+        (
+            f'<div class="px-2 py-1.5 rounded bg-[var(--card)] border border-[var(--card-border)] flex flex-wrap items-center justify-between gap-2" data-model-row="{html.escape(str(row["model"]))}">'
+            f'<div class="min-w-0 flex-1">'
+            f'<div class="flex items-center gap-1.5 flex-wrap">'
+            f'<span class="font-mono font-semibold text-[var(--foreground)] truncate">{html.escape(str(row["model"]))}</span>'
+            f'<span class="ml-live-badge px-1.5 py-0.5 rounded bg-[var(--card)] border border-[var(--card-border)] font-mono tabular-nums text-[var(--muted-foreground)]" data-model="{html.escape(str(row["model"]))}">구동 {int(row.get("active_count", 0))} / 상한 {int(row.get("effective_limit", 1))}</span>'
+            + (
+                '<span class="px-1 py-0.5 rounded bg-[var(--primary)] text-[var(--primary-foreground)] text-[10px]">사용자 고정</span>'
+                if row.get("user_limit") is not None
+                else ""
+            )
+            + f'</div>'
+            + f'<div class="text-[var(--muted-foreground)] truncate font-mono">{html.escape(", ".join(row.get("routes") or []))}'
+            + (f' · 설정 기본 {int(row.get("configured_limit", 1))}' if row.get("configured_limit") else "")
+            + f'</div></div>'
+            + (
+                f'<div class="flex items-center gap-1 font-mono shrink-0">'
+                f'<button type="button" class="ml-step-btn px-1.5 py-0.5 rounded bg-[var(--card)] border border-[var(--card-border)] text-[var(--foreground)] hover:border-[var(--primary)]" data-model="{html.escape(str(row["model"]))}" data-delta="-5">-5</button>'
+                f'<button type="button" class="ml-step-btn px-1.5 py-0.5 rounded bg-[var(--card)] border border-[var(--card-border)] text-[var(--foreground)] hover:border-[var(--primary)]" data-model="{html.escape(str(row["model"]))}" data-delta="-1">-1</button>'
+                f'<input type="number" min="{int(row.get("min_limit", 1))}" max="{int(row.get("max_limit", 256))}" value="{int(row.get("effective_limit", 1))}" data-model="{html.escape(str(row["model"]))}" class="ml-input w-14 px-1.5 py-0.5 rounded bg-transparent border border-[var(--card-border)] text-center text-[var(--foreground)] font-mono tabular-nums" />'
+                f'<button type="button" class="ml-step-btn px-1.5 py-0.5 rounded bg-[var(--card)] border border-[var(--card-border)] text-[var(--foreground)] hover:border-[var(--primary)]" data-model="{html.escape(str(row["model"]))}" data-delta="1">+1</button>'
+                f'<button type="button" class="ml-step-btn px-1.5 py-0.5 rounded bg-[var(--card)] border border-[var(--card-border)] text-[var(--foreground)] hover:border-[var(--primary)]" data-model="{html.escape(str(row["model"]))}" data-delta="5">+5</button>'
+                f'<button type="button" class="ml-apply-btn px-2 py-0.5 rounded bg-[var(--primary)] text-[var(--primary-foreground)] font-sans font-medium" data-model="{html.escape(str(row["model"]))}">적용</button>'
+                f'</div>'
+                if row.get("dynamic_controllable")
+                else '<span class="text-[var(--muted-foreground)] font-mono shrink-0">호스트 폴백 (고정)</span>'
+            )
+            + f'</div>'
+        )
+        for row in model_limits_rows
+    ) or '<div class="text-[var(--muted-foreground)]">바인딩된 모델이 없습니다.</div>'
+
+    has_live_source = any(bool(u) for u in (state_url, log_url, api_url, api_logs_url, api_limits_url))
     sync_label = f"LIVE · {max(1, round(poll_ms / 1000))}s" if has_live_source else "STATIC"
     config_json = json.dumps(
         {
@@ -1103,6 +1332,7 @@ def _render_html(
             "logUrl": log_url or "",
             "apiUrl": api_url or "",
             "apiLogsUrl": api_logs_url or "",
+            "apiLimitsUrl": api_limits_url or "",
             "pollMs": max(1000, int(poll_ms)) if has_live_source else 0,
         },
         ensure_ascii=False,
@@ -1131,10 +1361,22 @@ def _render_html(
       buttons.forEach((btn) => btn.addEventListener("click", () => activate(btn.dataset.tab)));
       const jump = document.getElementById("jump-logs");
       if (jump) jump.addEventListener("click", () => activate("logs"));
+      const jumpModels = document.getElementById("jump-models");
+      if (jumpModels) jumpModels.addEventListener("click", () => activate("details"));
 
       let currentSnap = JSON.parse(document.getElementById("initial-snapshot").textContent);
       const cfg = JSON.parse(document.getElementById("dash-config").textContent);
       const CAT_RE = /^[a-z0-9_.:-]{1,64}$/;
+      const dirtyModels = new Set();
+      const draftValues = new Map();
+      let limitsNonce = "";
+      function resolvedLimitsUrl() {
+        if (cfg.apiLimitsUrl) return cfg.apiLimitsUrl;
+        if (cfg.apiUrl && cfg.apiUrl.indexOf("/api/state") >= 0) {
+          return cfg.apiUrl.replace("/api/state", "/api/model-limits");
+        }
+        return "";
+      }
 
       function escHtml(val) {
         return String(val ?? "")
@@ -1416,6 +1658,150 @@ def _render_html(
             `<div class="px-2 py-1 rounded bg-[var(--card)] border border-[var(--card-border)] flex flex-wrap items-center justify-between gap-2 font-mono"><span class="font-semibold text-[var(--foreground)]">${escHtml(w.worker_id)}</span><span class="text-[var(--muted-foreground)]">${escHtml(w.role || "")} \\u00b7 ${escHtml(w.model || "")} \\u00b7 \\uc644\\ub8cc ${fmtNum(w.completed_units)} \\u00b7 \\uc624\\ub958 ${fmtNum(w.failed_units)} \\u00b7 ${escHtml(w.status || "running")}</span></div>`
           ).join("") || '<div class="text-[var(--muted-foreground)]">\\ud604\\uc7ac \\uad6c\\ub3d9 \\uc911\\uc778 \\uc5d0\\uc774\\uc804\\ud2b8\\uac00 \\uc5c6\\uc2b5\\ub2c8\\ub2e4.</div>';
         }
+        renderModelLimits(Array.isArray(snap.model_limits) ? snap.model_limits : []);
+      }
+
+      function renderModelLimits(rows) {
+        const panel = document.getElementById("model-limits-panel");
+        if (!panel) return;
+        const activeEl = document.activeElement;
+        if (activeEl && panel.contains(activeEl) && activeEl.classList && activeEl.classList.contains("ml-input")) {
+          rows.forEach((row) => {
+            const badge = panel.querySelector(`.ml-live-badge[data-model="${CSS.escape(String(row.model || ""))}"]`);
+            if (badge) {
+              badge.textContent = `\\uad6c\\ub3d9 ${fmtNum(row.active_count)} / \\uc0c1\\ud55c ${fmtNum(row.effective_limit)}`;
+            }
+          });
+          return;
+        }
+        panel.innerHTML = rows.map((row) => {
+          const mdl = String(row.model || "");
+          const val = dirtyModels.has(mdl) && draftValues.has(mdl) ? draftValues.get(mdl) : row.effective_limit;
+          const routesTxt = Array.isArray(row.routes) ? row.routes.join(", ") : "";
+          const badge = row.user_limit !== null && row.user_limit !== undefined
+            ? '<span class="px-1 py-0.5 rounded bg-[var(--primary)] text-[var(--primary-foreground)] text-[10px]">\\uc0ac\\uc6a9\\uc790 \\uace0\\uc815</span>'
+            : "";
+          const ctrl = row.dynamic_controllable
+            ? `<div class="flex items-center gap-1 font-mono shrink-0"><button type="button" class="ml-step-btn px-1.5 py-0.5 rounded bg-[var(--card)] border border-[var(--card-border)] text-[var(--foreground)] hover:border-[var(--primary)]" data-model="${escHtml(mdl)}" data-delta="-5">-5</button><button type="button" class="ml-step-btn px-1.5 py-0.5 rounded bg-[var(--card)] border border-[var(--card-border)] text-[var(--foreground)] hover:border-[var(--primary)]" data-model="${escHtml(mdl)}" data-delta="-1">-1</button><input type="number" min="${Number(row.min_limit || 1)}" max="${Number(row.max_limit || 256)}" value="${escHtml(val)}" data-model="${escHtml(mdl)}" class="ml-input w-14 px-1.5 py-0.5 rounded bg-transparent border border-[var(--card-border)] text-center text-[var(--foreground)] font-mono tabular-nums" /><button type="button" class="ml-step-btn px-1.5 py-0.5 rounded bg-[var(--card)] border border-[var(--card-border)] text-[var(--foreground)] hover:border-[var(--primary)]" data-model="${escHtml(mdl)}" data-delta="1">+1</button><button type="button" class="ml-step-btn px-1.5 py-0.5 rounded bg-[var(--card)] border border-[var(--card-border)] text-[var(--foreground)] hover:border-[var(--primary)]" data-model="${escHtml(mdl)}" data-delta="5">+5</button><button type="button" class="ml-apply-btn px-2 py-0.5 rounded bg-[var(--primary)] text-[var(--primary-foreground)] font-sans font-medium" data-model="${escHtml(mdl)}">\\uc801\\uc6a9</button></div>`
+            : '<span class="text-[var(--muted-foreground)] font-mono shrink-0">\\ud638\\uc2a4\\ud2b8 \\ud3f4\\ubc31 (\\uace0\\uc815)</span>';
+          const cfgTxt = row.configured_limit ? ` \\u00b7 \\uc124\\uc815 \\uae30\\ubcf8 ${fmtNum(row.configured_limit)}` : "";
+          return `<div class="px-2 py-1.5 rounded bg-[var(--card)] border border-[var(--card-border)] flex flex-wrap items-center justify-between gap-2" data-model-row="${escHtml(mdl)}"><div class="min-w-0 flex-1"><div class="flex items-center gap-1.5 flex-wrap"><span class="font-mono font-semibold text-[var(--foreground)] truncate">${escHtml(mdl)}</span><span class="ml-live-badge px-1.5 py-0.5 rounded bg-[var(--card)] border border-[var(--card-border)] font-mono tabular-nums text-[var(--muted-foreground)]" data-model="${escHtml(mdl)}">\\uad6c\\ub3d9 ${fmtNum(row.active_count)} / \\uc0c1\\ud55c ${fmtNum(row.effective_limit)}</span>${badge}</div><div class="text-[var(--muted-foreground)] truncate font-mono">${escHtml(routesTxt)}${escHtml(cfgTxt)}</div></div>${ctrl}</div>`;
+        }).join("") || '<div class="text-[var(--muted-foreground)]">\\ubc14\\uc778\\ub529\\ub41c \\ubaa8\\ub378\\uc774 \\uc5c6\\uc2b5\\ub2c8\\ub2e4.</div>';
+      }
+
+      async function fetchFreshNonce() {
+        const lUrl = resolvedLimitsUrl();
+        if (!lUrl) return null;
+        const res = await fetch(bust(lUrl), { cache: "no-store" });
+        if (!res.ok) return null;
+        const data = await res.json();
+        if (data && typeof data.nonce === "string") {
+          limitsNonce = data.nonce;
+        }
+        return data;
+      }
+
+      async function applyModelLimit(model, rawVal) {
+        const statusEl = document.getElementById("model-limits-status");
+        const lUrl = resolvedLimitsUrl();
+        const num = Math.max(1, Math.min(256, Math.trunc(Number(rawVal))));
+        if (!lUrl || !Number.isFinite(num)) {
+          if (statusEl) {
+            statusEl.textContent = "\\uc2e4\\uc2dc\\uac04 \\uc81c\\uc5b4 API \\uc5f0\\uacb0 \\uc5c6\\uc74c";
+            statusEl.style.color = "var(--warning)";
+          }
+          return;
+        }
+        if (statusEl) {
+          statusEl.textContent = `\\uc801\\uc6a9 \\uc911 (${model} -> ${num})...`;
+          statusEl.style.color = "var(--warning)";
+        }
+        try {
+          if (!limitsNonce) await fetchFreshNonce();
+          let res = await fetch(lUrl, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "X-Parr0t-User-Control": "dashboard-panel",
+              "X-Parr0t-Nonce": limitsNonce,
+            },
+            body: JSON.stringify({ model: model, max_workers: num }),
+          });
+          if (res.status === 403) {
+            await fetchFreshNonce();
+            res = await fetch(lUrl, {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                "X-Parr0t-User-Control": "dashboard-panel",
+                "X-Parr0t-Nonce": limitsNonce,
+              },
+              body: JSON.stringify({ model: model, max_workers: num }),
+            });
+          }
+          const data = await res.json();
+          if (data && typeof data.nonce === "string") limitsNonce = data.nonce;
+          if (!res.ok) throw new Error(data && data.error ? data.error : "update_failed");
+          dirtyModels.delete(model);
+          draftValues.delete(model);
+          if (Array.isArray(data.model_limits)) {
+            currentSnap.model_limits = data.model_limits;
+            renderModelLimits(data.model_limits);
+          }
+          if (statusEl) {
+            statusEl.textContent = `\\uc801\\uc6a9 \\uc644\\ub8cc: ${model} = ${num}`;
+            statusEl.style.color = "var(--success)";
+          }
+          pollOnce();
+        } catch (_err) {
+          if (statusEl) {
+            statusEl.textContent = "\\uc801\\uc6a9 \\uc2e4\\ud328 (\\uac10\\uc2dc \\ub370\\ubaac \\ud655\\uc778)";
+            statusEl.style.color = "var(--error)";
+          }
+        }
+      }
+
+      const mlPanel = document.getElementById("model-limits-panel");
+      if (mlPanel) {
+        mlPanel.addEventListener("input", (ev) => {
+          const inp = ev.target && ev.target.closest ? ev.target.closest(".ml-input") : null;
+          if (!inp) return;
+          const mdl = inp.dataset.model;
+          if (mdl) {
+            dirtyModels.add(mdl);
+            draftValues.set(mdl, inp.value);
+          }
+        });
+        mlPanel.addEventListener("keydown", (ev) => {
+          if (ev.key === "Enter") {
+            const inp = ev.target && ev.target.closest ? ev.target.closest(".ml-input") : null;
+            if (inp && inp.dataset.model) {
+              applyModelLimit(inp.dataset.model, inp.value);
+            }
+          }
+        });
+        mlPanel.addEventListener("click", (ev) => {
+          const stepBtn = ev.target && ev.target.closest ? ev.target.closest(".ml-step-btn") : null;
+          if (stepBtn) {
+            const mdl = stepBtn.dataset.model;
+            const delta = Number(stepBtn.dataset.delta || 0);
+            const inp = mdl ? mlPanel.querySelector(`.ml-input[data-model="${CSS.escape(mdl)}"]`) : null;
+            if (mdl && inp) {
+              const cur = Number(inp.value || 1);
+              const next = Math.max(1, Math.min(256, (Number.isFinite(cur) ? cur : 1) + delta));
+              inp.value = String(next);
+              dirtyModels.add(mdl);
+              draftValues.set(mdl, inp.value);
+            }
+            return;
+          }
+          const applyBtn = ev.target && ev.target.closest ? ev.target.closest(".ml-apply-btn") : null;
+          if (applyBtn) {
+            const mdl = applyBtn.dataset.model;
+            const inp = mdl ? mlPanel.querySelector(`.ml-input[data-model="${CSS.escape(mdl)}"]`) : null;
+            if (mdl && inp) applyModelLimit(mdl, inp.value);
+          }
+        });
       }
 
       function bust(u) {
@@ -1590,9 +1976,12 @@ def _render_html(
       </div>
 
       <div class="pt-2 border-t border-[var(--card-border)] space-y-1">
-        <div class="flex items-center justify-between">
+        <div class="flex items-center justify-between gap-2">
           <span class="font-semibold text-[var(--foreground)]">구동 중인 에이전트</span>
-          <span id="active-workers-header" class="font-mono tabular-nums text-[var(--muted-foreground)]">{html.escape(active_hdr_meta)}</span>
+          <div class="flex items-center gap-2">
+            <span id="active-workers-header" class="font-mono tabular-nums text-[var(--muted-foreground)]">{html.escape(active_hdr_meta)}</span>
+            <button type="button" id="jump-models" class="text-[var(--link)] hover:underline">모델별 상한 설정 →</button>
+          </div>
         </div>
         <div id="active-workers-grid" class="grid grid-cols-2 sm:grid-cols-3 gap-1 font-mono max-h-44 overflow-y-auto pr-1">
           {active_grid_html}
@@ -1625,6 +2014,16 @@ def _render_html(
         <div id="details-models-title" class="font-semibold text-[var(--foreground)]">역할별 모델 매핑 ({html.escape(rt['host'])} · {html.escape(rt['transport'])})</div>
         <div id="details-model-grid" class="grid grid-cols-2 gap-1.5">
           {model_grid_html}
+        </div>
+      </div>
+
+      <div class="pt-2 border-t border-[var(--card-border)] space-y-1.5">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <span class="font-semibold text-[var(--foreground)]">모델별 동시 실행 상한 (사용자 전용 · 실시간 반영)</span>
+          <span id="model-limits-status" class="font-mono text-[var(--muted-foreground)]">모델/에이전트 접근 불가 · 사용자 패널 전용 (1~256)</span>
+        </div>
+        <div id="model-limits-panel" class="space-y-1">
+          {model_limits_html}
         </div>
       </div>
 
@@ -1699,8 +2098,15 @@ def _render_markdown(snapshot: dict[str, Any]) -> str:
         "",
     ]
     if rt["models"]:
+        limits_by_model = {
+            row["model"]: row for row in (snapshot.get("model_limits") or []) if isinstance(row, dict)
+        }
         for k, v in rt["models"].items():
-            lines.append(f"- `{k}`: `{v}`")
+            row = limits_by_model.get(v)
+            if row:
+                lines.append(f"- `{k}`: `{v}` (effective max: `{int(row.get('effective_limit', 1))}`)")
+            else:
+                lines.append(f"- `{k}`: `{v}`")
     else:
         lines.append("- `(unconfigured)`")
 
@@ -1739,6 +2145,7 @@ def render_progress_dashboard(
     log_url: str | None = None,
     api_url: str | None = None,
     api_logs_url: str | None = None,
+    api_limits_url: str | None = None,
     poll_ms: int = 15000,
     refresh_unique: bool = False,
     approved_binding: Path | None = None,
@@ -1766,6 +2173,7 @@ def render_progress_dashboard(
         log_url=log_url,
         api_url=api_url,
         api_logs_url=api_logs_url,
+        api_limits_url=api_limits_url,
         poll_ms=poll_ms,
     )
     rendered_md = _render_markdown(snapshot)
@@ -1848,12 +2256,29 @@ def watch_progress_dashboard(
     server: _DashboardDataServer | None = None
     api_url = ""
     logs_url = ""
+    limits_url = ""
+    state_lock = threading.Lock()
+    cached_resume: dict[str, Any] | None = None
+
+    def _refresh_state_on_user_limit() -> None:
+        with state_lock:
+            snap = build_dashboard_snapshot(root, resume_override=cached_resume)
+            _write_dashboard_state_and_log(root, snap, state_out=state_out, log_out=log_out)
+
     if serve_http:
         token = secrets.token_urlsafe(24)
-        server = _DashboardDataServer(target_state, target_log, token, port=http_port)
+        server = _DashboardDataServer(
+            target_state,
+            target_log,
+            token,
+            port=http_port,
+            work_dir=root,
+            on_limits_updated=_refresh_state_on_user_limit,
+        )
         port = int(server.server_address[1])
         api_url = f"http://127.0.0.1:{port}/api/state?token={token}"
         logs_url = f"http://127.0.0.1:{port}/api/logs?token={token}"
+        limits_url = f"http://127.0.0.1:{port}/api/model-limits?token={token}"
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
 
@@ -1867,10 +2292,10 @@ def watch_progress_dashboard(
         if serve_http:
             start_payload["api_url"] = api_url
             start_payload["logs_url"] = logs_url
+            start_payload["limits_url"] = limits_url
         on_start(start_payload)
 
     last_logged_counts = _latest_live_context_counts(root)
-    cached_resume: dict[str, Any] | None = None
     last_resume_ts = 0.0
     tick = 0
     rendered_paths: dict[str, str] = {}
@@ -1905,10 +2330,11 @@ def watch_progress_dashboard(
                     )
                     last_logged_counts = live_counts
 
-            snapshot = build_dashboard_snapshot(root, resume_override=cached_resume)
-            target_state, target_log = _write_dashboard_state_and_log(
-                root, snapshot, state_out=state_out, log_out=log_out
-            )
+            with state_lock:
+                snapshot = build_dashboard_snapshot(root, resume_override=cached_resume)
+                target_state, target_log = _write_dashboard_state_and_log(
+                    root, snapshot, state_out=state_out, log_out=log_out
+                )
             if html_out is not None or md_out is not None:
                 if html_out is not None:
                     t_html = html_out.resolve()
@@ -1918,6 +2344,7 @@ def watch_progress_dashboard(
                             snapshot,
                             api_url=api_url or None,
                             api_logs_url=logs_url or None,
+                            api_limits_url=limits_url or None,
                             poll_ms=max(1000, int(round(interval_seconds * 1000))),
                         ),
                     )
@@ -1938,6 +2365,7 @@ def watch_progress_dashboard(
                 if api_url:
                     first_payload["api_url"] = api_url
                     first_payload["logs_url"] = logs_url
+                    first_payload["limits_url"] = limits_url
                 on_first_tick(first_payload)
 
             if max_ticks > 0 and tick >= max_ticks:
@@ -1961,5 +2389,6 @@ def watch_progress_dashboard(
     if api_url:
         out["api_url"] = api_url
         out["logs_url"] = logs_url
+        out["limits_url"] = limits_url
     out.update(rendered_paths)
     return out

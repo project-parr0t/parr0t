@@ -7,7 +7,7 @@ All semantic payloads stay strictly inside the private workspace data plane.
 """
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, as_completed, wait
 from datetime import datetime, timezone
 import hashlib
 import http.client
@@ -19,7 +19,7 @@ import secrets
 import socket
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 import urllib.error
 import urllib.request
 
@@ -30,6 +30,7 @@ from .framework_session import framework_session_state
 from .native_host import HOST_PROTOCOL, NEON_OPENCODEX_PROTOCOL, OPAQUE_ID, _write
 from .prompts import REVIEW_ISSUE_CODES
 from .store import stable_hash
+from .user_model_limits import USER_MODEL_LIMIT_MAX, effective_model_limit
 
 DEFAULT_OPENCODEX_ENDPOINT = "http://127.0.0.1:10100/v1"
 DEFAULT_NEON_MAX_WORKERS = 20
@@ -472,8 +473,13 @@ class OpenCodexNativeHost:
         self._state_dir = self.work_dir / ".game-l10n" / "native" / "neon-host"
         self._active_lock = threading.Lock()
         self._claim_lock = threading.Lock()
+        self._effective_host_max_workers = self.max_workers
         self._active_workers: dict[str, dict[str, Any]] = {}
         self._active_workers_path = self.work_dir / NEON_ACTIVE_WORKERS_RELATIVE
+
+    def _effective_model_limit(self, model: str, *, default: int | None = None) -> int:
+        fallback = default if default is not None else self.max_workers
+        return effective_model_limit(self.work_dir, model, default=fallback)
 
     def _flush_active_workers_locked(self) -> None:
         workers = sorted(
@@ -488,7 +494,7 @@ class OpenCodexNativeHost:
             "schema": NEON_ACTIVE_WORKERS_SCHEMA,
             "pid": os.getpid(),
             "updated_at_utc": datetime.now(timezone.utc).isoformat(),
-            "host_max_workers": self.max_workers,
+            "host_max_workers": max(self.max_workers, self._effective_host_max_workers),
             "workers": workers,
         }
         try:
@@ -1046,7 +1052,15 @@ class OpenCodexNativeHost:
         )
 
     def _run_context_slot(
-        self, task: dict[str, Any], model: str, wire_model: str, effort: str | None, api_kind: str,
+        self,
+        task: dict[str, Any],
+        model: str,
+        wire_model: str,
+        effort: str | None,
+        api_kind: str,
+        *,
+        should_stop: Callable[[], bool] | None = None,
+        on_exhausted: Callable[[], None] | None = None,
     ) -> tuple[dict[str, Any], int, float]:
         from .context_analysis import _BASE_SYSTEM_PROMPT, _MODE_SYSTEM_PROMPTS, _SCHEMAS
         from .data_plane_task import claim_context_chunk, commit_context_fragment, finalize_context_fragments
@@ -1088,9 +1102,13 @@ class OpenCodexNativeHost:
         )
         try:
             while True:
+                if should_stop is not None and should_stop():
+                    break
                 with self._claim_lock:
                     claimed = claim_context_chunk(self.work_dir, task_path, slot=slot)
                 if claimed.get("status") == "exhausted":
+                    if on_exhausted is not None:
+                        on_exhausted()
                     break
                 if claimed.get("status") != "claimed":
                     had_failure = True
@@ -1252,6 +1270,157 @@ class OpenCodexNativeHost:
             return {"request_id": request_id, "status": "not_found", "retry_safe": True}
         return json.loads(path.read_text(encoding="utf-8"))
 
+    def _is_dynamic_context_wave(self, tasks: list[dict[str, Any]]) -> bool:
+        if not tasks:
+            return False
+        for item in tasks:
+            if (
+                item.get("kind") == "probe"
+                or item.get("manifest")
+                or item.get("finalizer")
+                or isinstance(item.get("slot"), bool)
+                or not isinstance(item.get("slot"), int)
+                or int(item["slot"]) < 1
+                or not item.get("task")
+            ):
+                return False
+        first_task = (self.work_dir / str(tasks[0]["task"])).resolve()
+        if not first_task.is_relative_to(self.work_dir) or not first_task.is_file():
+            return False
+        try:
+            meta = json.loads(first_task.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            return False
+        return isinstance(meta, dict) and meta.get("worker_role") == "context_analyzer"
+
+    def _run_dynamic_context_wave(
+        self,
+        tasks: list[dict[str, Any]],
+        model: str,
+        wire_model: str,
+        effort: str | None,
+        api_kind: str,
+    ) -> tuple[dict[str, dict[str, Any]], int, float]:
+        slot_tasks = {int(item["slot"]): item for item in tasks}
+        original_keys = {item["task_key"] for item in tasks}
+        template_task_rel = str(tasks[0]["task"])
+        exhausted = threading.Event()
+        target_limit_box = [self._effective_model_limit(model, default=len(tasks))]
+        with self._active_lock:
+            self._effective_host_max_workers = max(self.max_workers, target_limit_box[0])
+            self._flush_active_workers_locked()
+
+        active_futures: dict[Future[tuple[dict[str, Any], int, float]], tuple[int, str]] = {}
+        active_slots: set[int] = set()
+        workers_by_key: dict[str, dict[str, Any]] = {}
+        total_tokens = 0
+        total_ms = 0.0
+
+        def _submit_slot(pool: ThreadPoolExecutor, slot_num: int) -> None:
+            orig = slot_tasks.get(slot_num)
+            item = (
+                orig
+                if orig is not None
+                else {
+                    "task_key": f"dynamic-slot-{slot_num}",
+                    "kind": "native_task",
+                    "workspace": str(self.work_dir),
+                    "task": template_task_rel,
+                    "slot": slot_num,
+                    "finalizer": False,
+                }
+            )
+            fut = pool.submit(
+                self._run_context_slot,
+                item,
+                model,
+                wire_model,
+                effort,
+                api_kind,
+                should_stop=lambda s=slot_num: exhausted.is_set() or s > target_limit_box[0],
+                on_exhausted=exhausted.set,
+            )
+            active_futures[fut] = (slot_num, str(item["task_key"]))
+            active_slots.add(slot_num)
+
+        with ThreadPoolExecutor(max_workers=USER_MODEL_LIMIT_MAX) as pool:
+            while not exhausted.is_set() or active_futures:
+                new_limit = self._effective_model_limit(model, default=len(tasks))
+                if new_limit != target_limit_box[0]:
+                    target_limit_box[0] = new_limit
+                    with self._active_lock:
+                        self._effective_host_max_workers = max(self.max_workers, new_limit)
+                        self._flush_active_workers_locked()
+                if not exhausted.is_set():
+                    for slot_num in range(1, target_limit_box[0] + 1):
+                        if slot_num not in active_slots:
+                            _submit_slot(pool, slot_num)
+                if not active_futures:
+                    if exhausted.is_set():
+                        break
+                    time.sleep(0.2)
+                    continue
+                done, _ = wait(
+                    list(active_futures.keys()),
+                    timeout=1.5,
+                    return_when=FIRST_COMPLETED,
+                )
+                for fut in done:
+                    slot_num, tkey = active_futures.pop(fut)
+                    active_slots.discard(slot_num)
+                    row, tokens, elapsed_ms = fut.result()
+                    total_tokens += tokens
+                    total_ms += elapsed_ms
+                    if tkey in original_keys:
+                        workers_by_key[tkey] = row
+
+        for item in tasks:
+            if item["task_key"] not in workers_by_key:
+                workers_by_key[item["task_key"]] = {
+                    "task_key": item["task_key"],
+                    "worker_id": f"neon-ctx-{secrets.token_hex(8)}",
+                    "model": model,
+                    "observed_model": model,
+                    "status": "completed",
+                }
+        return workers_by_key, total_tokens, total_ms
+
+    def _run_dynamic_manifest_wave(
+        self,
+        tasks: list[dict[str, Any]],
+        model: str,
+        wire_model: str,
+        effort: str | None,
+        api_kind: str,
+    ) -> tuple[dict[str, dict[str, Any]], int, float]:
+        pending = list(tasks)
+        active: dict[Future[tuple[dict[str, Any], int, float]], dict[str, Any]] = {}
+        workers_by_key: dict[str, dict[str, Any]] = {}
+        total_tokens = 0
+        total_ms = 0.0
+
+        with ThreadPoolExecutor(max_workers=USER_MODEL_LIMIT_MAX) as pool:
+            while pending or active:
+                limit = self._effective_model_limit(model, default=self.max_workers)
+                with self._active_lock:
+                    if limit != self._effective_host_max_workers:
+                        self._effective_host_max_workers = max(self.max_workers, limit)
+                        self._flush_active_workers_locked()
+                while pending and len(active) < max(1, limit):
+                    item = pending.pop(0)
+                    fut = pool.submit(self._run_wave_task, item, model, wire_model, effort, api_kind)
+                    active[fut] = item
+                if not active:
+                    break
+                done, _ = wait(list(active.keys()), timeout=1.0, return_when=FIRST_COMPLETED)
+                for fut in done:
+                    item = active.pop(fut)
+                    row, tokens, elapsed_ms = fut.result()
+                    workers_by_key[item["task_key"]] = row
+                    total_tokens += tokens
+                    total_ms += elapsed_ms
+        return workers_by_key, total_tokens, total_ms
+
     def wave(self, request_id: str, payload: dict[str, Any], *, reconcile: bool) -> dict[str, Any]:
         path = self._state_path(request_id)
         tasks = list(payload.get("tasks") or [])
@@ -1282,22 +1451,31 @@ class OpenCodexNativeHost:
                 return self._run_wave_task(item, model, wire_model, effort, api_kind)
             return self._run_data_plane_task(item, model, wire_model, effort, api_kind)
 
-        width = max(1, min(len(tasks), self.max_workers))
-        if width == 1:
-            for item in tasks:
-                row, tokens, elapsed_ms = execute_one(item)
-                workers_by_key[item["task_key"]] = row
-                total_tokens += tokens
-                total_ms += elapsed_ms
+        if self._is_dynamic_context_wave(tasks):
+            workers_by_key, total_tokens, total_ms = self._run_dynamic_context_wave(
+                tasks, model, wire_model, effort, api_kind
+            )
+        elif len(tasks) > 1 and all(item.get("manifest") for item in tasks):
+            workers_by_key, total_tokens, total_ms = self._run_dynamic_manifest_wave(
+                tasks, model, wire_model, effort, api_kind
+            )
         else:
-            with ThreadPoolExecutor(max_workers=width) as pool:
-                futures = {pool.submit(execute_one, item): item for item in tasks}
-                for future in as_completed(futures):
-                    item = futures[future]
-                    row, tokens, elapsed_ms = future.result()
+            width = max(1, min(len(tasks), max(self.max_workers, self._effective_model_limit(model, default=self.max_workers))))
+            if width == 1:
+                for item in tasks:
+                    row, tokens, elapsed_ms = execute_one(item)
                     workers_by_key[item["task_key"]] = row
                     total_tokens += tokens
                     total_ms += elapsed_ms
+            else:
+                with ThreadPoolExecutor(max_workers=width) as pool:
+                    futures = {pool.submit(execute_one, item): item for item in tasks}
+                    for future in as_completed(futures):
+                        item = futures[future]
+                        row, tokens, elapsed_ms = future.result()
+                        workers_by_key[item["task_key"]] = row
+                        total_tokens += tokens
+                        total_ms += elapsed_ms
 
         workers = [workers_by_key[item["task_key"]] for item in tasks]
         result: dict[str, Any] = {

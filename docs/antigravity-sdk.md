@@ -30,9 +30,15 @@ sessions so OMP and Codex execution paths remain untouched while supporting:
      logs, Markdown summary) are formatted in the host computer's local timezone
      while JSON/JSONL fields remain UTC ISO-8601.
    - `watch-progress-dashboard` runs a silent background loop (default 15s
-     interval, optional loopback `/api/state` & `/api/logs` HTTP server) that
-     updates ONLY dedicated state JSON and JSONL activity log files without
-     overwriting HTML/Markdown artifacts or posting chat UI notifications.
+     interval, optional loopback `/api/state`, `/api/logs`, and
+     user-control `/api/model-limits` HTTP server) that updates ONLY dedicated
+     state JSON and JSONL activity log files without overwriting HTML/Markdown
+     artifacts or posting chat UI notifications.
+   - `user_model_limits.py` stores per-model concurrency limits strictly outside
+     the workspace (`~/.parr0t/user-controls/<hash>.json`), editable only via
+     authenticated interactive dashboard requests carrying
+     `X-Parr0t-User-Control: dashboard-panel` and a single-use server nonce,
+     with live worker scaling in `OpenCodexNativeHost`.
 
 All outputs adhere strictly to the text-free privacy boundary: zero source
 text, translations, target IDs, per-string digests, or game file paths are

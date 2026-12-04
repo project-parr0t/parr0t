@@ -44,8 +44,11 @@ Parr0t localization progress dashboard for Antigravity:
      and host caps plus individual running agent IDs.
 3. **Details & Models Tab (`id="panel-details"`)**:
    - Per-kind progress bars (`translation`, `review`, `rewrite`), a 6-role
-     model routing card grid (`grid grid-cols-2 gap-1.5`), and detailed active
-     agent status rows.
+     model routing card grid (`grid grid-cols-2 gap-1.5`), an interactive
+     per-model concurrency control panel (`id="model-limits-panel"`, backed
+     by workspace-external storage and `POST /api/model-limits` requiring
+     user-panel headers and a single-use nonce so models/agents cannot alter
+     limits), and detailed active agent status rows.
 4. **Activity Log Tab (`id="panel-logs"`)**:
    - Scrollable (`max-h-64 overflow-y-auto`) categorical log entries showing
      timestamp, severity badge, stage, event, and optional integer counts.
@@ -54,6 +57,9 @@ Parr0t localization progress dashboard for Antigravity:
 
 - Keep all rendered outputs strictly text-free: zero raw source strings,
   translations, target IDs, per-string hashes, or game file paths.
+- User-only dynamic concurrency limits are stored strictly outside the workspace
+  (under `~/.parr0t/user-controls/`) and have NO write CLI subcommand so models
+  and automated workers can neither inspect nor modify them.
 - Render via `game-l10n render-progress-dashboard`, save the `.html` artifact with
   `UserFacing: true` and `RequestFeedback: false`, and embed it with
   `<agent-embed src="file:///.../progress_dashboard.html"></agent-embed>`.

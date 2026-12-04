@@ -2646,6 +2646,7 @@ def cmd_render_progress_dashboard(args: argparse.Namespace) -> int:
         log_url=args.log_url,
         api_url=args.api_url,
         api_logs_url=args.api_logs_url,
+        api_limits_url=args.api_limits_url,
         poll_ms=int(args.poll_ms),
         refresh_unique=bool(args.refresh_unique_cache),
         approved_binding=(Path(args.approved_binding) if args.approved_binding else None),
@@ -6341,6 +6342,7 @@ def build_parser() -> argparse.ArgumentParser:
     dashboard.add_argument("--log-url")
     dashboard.add_argument("--api-url")
     dashboard.add_argument("--api-logs-url")
+    dashboard.add_argument("--api-limits-url")
     dashboard.add_argument("--poll-ms", type=int, default=15000)
     dashboard.add_argument("--refresh-unique-cache", action="store_true")
     dashboard.add_argument("--approved-binding")

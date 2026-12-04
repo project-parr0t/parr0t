@@ -378,7 +378,14 @@ def native_worker_ceiling(work_dir: Path, route: str, requested: int) -> int:
         runtime_isolation(work_dir, runtime)
     if runtime and runtime.get("transport") == "native-host-api":
         from .native_host import verified_host_probe
-        return min(requested, verified_host_probe(work_dir, runtime, route)["max_workers"])
+        from .user_model_limits import get_user_model_limit
+
+        probe_cap = verified_host_probe(work_dir, runtime, route)["max_workers"]
+        bound_model = str((runtime.get("models") or {}).get(route) or "")
+        user_max = get_user_model_limit(work_dir, bound_model) if bound_model else None
+        if user_max is not None:
+            return user_max
+        return min(requested, probe_cap)
     return requested
 
 

@@ -2351,9 +2351,23 @@ def _require_context_claim_binding(
         item for item in manifest["chunks"]
         if isinstance(item, dict) and item.get("binding_id") == claim.get("binding_id")
     ), None)
+    chunk_model = ""
+    if isinstance(chunk, dict):
+        chunk_model = str((chunk.get("binding") or {}).get("runtime_model") or "")
+    if not chunk_model:
+        chunk_model = str(task.get("runtime_model") or "")
+    if not chunk_model and task.get("context_route"):
+        from .native_runtime import native_runtime
+        rt = native_runtime(work_dir)
+        if isinstance(rt, dict):
+            chunk_model = str((rt.get("models") or {}).get(str(task["context_route"])) or "")
+    from .user_model_limits import get_user_model_limit
+    user_max = get_user_model_limit(work_dir, chunk_model) if chunk_model else None
+    task_max = int(task["context_parallelism"]["max_workers"])
+    allowed_max = max(task_max, user_max) if user_max is not None else task_max
     if (
         type(claim_slot) is not int
-        or not 1 <= claim_slot <= int(task["context_parallelism"]["max_workers"])
+        or not 1 <= claim_slot <= allowed_max
         or (slot is not None and claim_slot != slot)
         or chunk is None
     ):
@@ -2404,9 +2418,30 @@ def claim_context_chunk(
     require_control_plane_entry(work_dir)
     task = _load_context_task(work_dir, task_path)
     max_workers = int(task.get("context_parallelism", {}).get("max_workers", 0))
-    if isinstance(slot, bool) or slot < 1 or slot > max_workers:
+    if isinstance(slot, bool) or slot < 1:
         raise ConfigurationError("E_CONTEXT_CLAIM_INVALID: slot is not bound to this task")
     _, manifest = _load_context_manifest(work_dir, task, expand_chunks=False)
+    allowed_max = max_workers
+    if slot > max_workers:
+        runtime_model = str(task.get("runtime_model") or "")
+        if not runtime_model:
+            for item in manifest.get("chunks") or []:
+                if isinstance(item, dict):
+                    runtime_model = str((item.get("binding") or {}).get("runtime_model") or "")
+                    if runtime_model:
+                        break
+        if not runtime_model and task.get("context_route"):
+            from .native_runtime import native_runtime
+            rt = native_runtime(work_dir)
+            if isinstance(rt, dict):
+                runtime_model = str((rt.get("models") or {}).get(str(task["context_route"])) or "")
+        if runtime_model:
+            from .user_model_limits import get_user_model_limit
+            user_max = get_user_model_limit(work_dir, runtime_model)
+            if user_max is not None:
+                allowed_max = max(max_workers, user_max)
+    if slot > allowed_max:
+        raise ConfigurationError("E_CONTEXT_CLAIM_INVALID: slot is not bound to this task")
     claim_root = (
         work_dir
         / ".game-l10n"
@@ -5020,6 +5055,10 @@ def prepare_data_plane_task(
         if context_workers < 1:
             raise ConfigurationError("E_DATA_PLANE_TASK_ROUTE: context worker count must be positive")
         configured_context_workers = native_worker_ceiling(work_dir, worker_route, context_workers)
+        from .user_model_limits import get_user_model_limit
+        _user_ctx_max = get_user_model_limit(work_dir, runtime_model)
+        if _user_ctx_max is not None:
+            configured_context_workers = _user_ctx_max
         context_segments = (recovered_context_segments if recovered_context_segments is not None
                             else read_segments(primary_path))
         if priority is not None:

@@ -15,6 +15,7 @@ from .native_host import (HOST_PROTOCOL, PROBE_SCHEMA, OPAQUE_ID, NativeHostClie
                           _write, native_host_profile, probe_path, verified_host_probe)
 from .native_runtime import native_runtime, record_native_launch, _load
 from .store import exclusive_file_lock, stable_hash
+from .user_model_limits import effective_model_limit
 
 
 
@@ -229,7 +230,10 @@ def _run_native_broker(work_dir: Path, relay_path: Path, *, poll_seconds: float 
             _validate_manifest_task_file(manifest_path, manifest, bound)
         # Existing immutable manifests can have a wider wave than this host.
         # Admit bounded groups without rewriting tasks or aggregating early.
-        width = probe["max_workers"]
+        width = max(
+            probe["max_workers"],
+            effective_model_limit(work_dir, contract["model"], default=probe["max_workers"]),
+        )
         groups = [contract["tasks"][offset:offset + width] for offset in range(0, len(contract["tasks"]), width)]
     else:
         from .data_plane_task import _load_bound_data_plane_relay
@@ -276,7 +280,11 @@ def _run_native_broker(work_dir: Path, relay_path: Path, *, poll_seconds: float 
                               "slot": int(task[7:]) if task.startswith("worker-") else None,
                               "finalizer": task == "finalizer"})
             state_path = state_dir / f"group-{index}.json"
-            if not state_path.is_file() and len(group) > probe["max_workers"]:
+            max_group_width = max(
+                probe["max_workers"],
+                effective_model_limit(work_dir, contract["model"], default=probe["max_workers"]),
+            )
+            if not state_path.is_file() and len(group) > max_group_width:
                 return {"status": "pending", "issue_codes": ["E_NATIVE_HOST_CAPACITY_UNAVAILABLE"]}
             if not state_path.exists() and any(task in ledger["workers"] for task in group):
                 raise ValueError("E_NATIVE_HOST_LAUNCH_UNCERTAIN")
