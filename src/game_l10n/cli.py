@@ -3198,7 +3198,7 @@ def _prepare_native_pass(args: argparse.Namespace) -> dict[str, Any]:
     if (extra_fallback or extra_rewrite) and (
         (pass_kind != "rewrite" if extra_rewrite else pass_kind != "review" or args.review_tier != "strong")
         or not ordered_native_review
-        or args.native_provider is not None or args.route_attempt is not None
+        or (args.native_provider is not None and not extra_rewrite) or args.route_attempt is not None
         or args.content_source_grant is not None or args.content_source_scope is not None
     ):
         raise ConfigurationError("E_ADDITIONAL_FALLBACK_SCOPE_INVALID")
@@ -3280,8 +3280,14 @@ def _prepare_native_pass(args: argparse.Namespace) -> dict[str, Any]:
                     _rewrite_failed_route, _round_limited_rewrite,
                 )
 
-                fallback = NATIVE_ROLE_ROUTES["rewrite"] if extra_rewrite else judge_fallback
                 routes = routing.get("rewriters", []) if extra_rewrite else routing.get("reviewers", [])[1:]
+                if extra_rewrite and args.native_provider is not None and args.native_provider not in routes:
+                    raise ConfigurationError("E_ADDITIONAL_FALLBACK_SCOPE_INVALID")
+                fallback = (
+                    args.native_provider
+                    if extra_rewrite and args.native_provider in routes
+                    else (NATIVE_ROLE_ROUTES["rewrite"] if extra_rewrite else judge_fallback)
+                )
                 failed_route = _rewrite_failed_route if extra_rewrite else _review_failed_route
                 model = runtime_models.get(fallback, "")
                 exhausted = list(groups) == [""] and all(failed_route(item, fallback, model) for item in segments)
