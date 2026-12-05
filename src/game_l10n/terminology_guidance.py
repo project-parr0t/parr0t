@@ -1308,7 +1308,13 @@ def filter_rewrite_queues(
             cand_text = str((meta.get("_parr0t_candidate") or {}).get("text") or "")
             rs_meta = (meta.get("_parr0t_review_state") or {}).get("metadata") or {}
             rw_issues = list(rs_meta.get("rewrite_issues") or ())
-            rw_findings = list(rs_meta.get("rewrite_findings") or ())
+            raw_rf = rs_meta.get("rewrite_findings")
+            if isinstance(raw_rf, dict):
+                rw_findings = list(raw_rf.get("items") or raw_rf.get("findings") or ())
+            elif isinstance(raw_rf, list):
+                rw_findings = list(raw_rf)
+            else:
+                rw_findings = []
             local_fc = meta.get("parr0t_focused_context") or {}
             local_rules = list(((local_fc.get("localization_context") or {}).get("terminology_rules") or ()))
             matched_global = match_guidance_for_segment(seg, compiled_guidance=compiled, glossary=glossary)
@@ -1396,6 +1402,7 @@ def filter_rewrite_queues(
         "stylistic rewrites BEFORE rewriters run. "
         "For each item, examine rewrite_findings (0-indexed) against source, previous/next, candidate_translation, "
         "matched_global_guidance (authoritative compiled glossary/rules/slot definitions/conflict warnings), and v2_comparators:\n"
+        "- Each entry in rewrite_findings is an object {issue, candidate_span, instruction} (0-indexed). If rewrite_findings is empty, judge based on rewrite_issues and the text itself.\n"
         "- Classify each finding index into keep_finding_indices (genuine meaning/role inversion, omission, concrete token/formatting error, "
         "or violation of an attested non-conflicting rule) or drop_finding_indices (ungrounded proper-noun rename contradicting matched_global_guidance/v2, "
         "guessing a character/possessive role on an undefined substitution slot, conflicting fragment rule, or optional style preference).\n"

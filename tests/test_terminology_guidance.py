@@ -389,6 +389,66 @@ class TerminologyGuidanceTests(unittest.TestCase):
         self.assertIn("false_rewrite_keep_candidate", rw_instr)
         self.assertIn("keep_valid_findings", rw_instr)
 
+    def test_filter_rewrite_queues_extracts_dict_items_list(self) -> None:
+        from game_l10n.native_host import configure_native_host
+        from game_l10n.terminology_guidance import filter_rewrite_queues, load_rewrite_finding_filters
+
+        configure_native_host(self.workspace, "fixture-host", "http://127.0.0.1:10100")
+        configure_native_runtime(
+            self.workspace,
+            "fixture-host",
+            {"native-review-fallback": "antigravity/neon-subagent"},
+            transport="native-host-api",
+        )
+        qpath = self.workspace / "rewrite-input.jsonl"
+        seg = Segment(
+            id="seg-rw-1",
+            source="アリスだ",
+            metadata={
+                "_parr0t_candidate": {"text": "아리스다", "generation": 1},
+                "_parr0t_review_state": {
+                    "metadata": {
+                        "rewrite_issues": ["terminology"],
+                        "rewrite_findings": {
+                            "candidate_digest": "abc",
+                            "candidate_generation": 1,
+                            "items": [
+                                {"issue": "terminology", "candidate_span": "아리스", "instruction": "Use 앨리스"}
+                            ],
+                        },
+                    }
+                },
+            },
+        )
+        qpath.write_text(json.dumps(asdict(seg), ensure_ascii=False) + "\n", encoding="utf-8")
+
+        captured = {}
+
+        def fake_call_sol(endpoint, headers, *, instructions, user_payload, schema_name, schema, retries=3):
+            captured["payload"] = user_payload
+            return {
+                "decisions": [
+                    {
+                        "idx": 0,
+                        "filter_verdict": "keep_all",
+                        "keep_finding_indices": [0],
+                        "drop_finding_indices": [],
+                        "drop_reasons": [],
+                        "guidance_note_ko": "정확한 용어 지적",
+                    }
+                ]
+            }
+
+        with patch("game_l10n.terminology_guidance._call_sol_json", side_effect=fake_call_sol):
+            res = filter_rewrite_queues(self.workspace, [qpath])
+        self.assertEqual(res["total_screened"], 1)
+        self.assertEqual(res["verdict_counts"]["keep_all"], 1)
+        sent_findings = captured["payload"]["items"][0]["rewrite_findings"]
+        self.assertEqual(len(sent_findings), 1)
+        self.assertEqual(sent_findings[0]["issue"], "terminology")
+        loaded = load_rewrite_finding_filters(self.workspace)
+        self.assertEqual(loaded["seg-rw-1"]["keep_valid_findings"][0]["candidate_span"], "아리스")
+
 
 if __name__ == "__main__":
     unittest.main()
