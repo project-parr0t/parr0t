@@ -1320,6 +1320,94 @@ class NativeReviewTests(unittest.TestCase):
                     [("a", "\uac00\ub098", 4), ("b", "\uc800\uc7a5", 1)],
                 )
 
+    def test_collect_locked_reviewed_text_propagate_approved_by_source(self):
+        import contextlib
+        from hashlib import sha256
+        import io
+        import re
+
+        from game_l10n.cli import main
+        from game_l10n.control_plane import establish_control_plane_entry
+        from game_l10n.coverage import record_inventory_display_skip, save_inventory_attestation
+        from game_l10n.formats import write_results
+        from game_l10n.models import AttemptRecord, Segment, TranslationResult
+        from game_l10n.native_review import _lock_review_approvals
+        from game_l10n.store import stable_hash
+        from tests.test_coverage import write_inventory
+
+        def seg_row(key, source_text, *, proj=False):
+            meta = {
+                "display_binding_id": key,
+                "storage_role": "display_value",
+                "display_scope_evidence": {
+                    "kind": "positive_display_binding",
+                    "source_sha256": sha256(source_text.encode("utf-8")).hexdigest(),
+                },
+                "file": "data/CommonEvents.json",
+            }
+            if proj:
+                meta["display_projection_of"] = "a"
+            return {"id": key, "source": source_text, "metadata": meta}
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            (root / ".game-l10n").mkdir()
+            establish_control_plane_entry(root)
+            inventory = root / "primary.json"
+            other = root / "independent.json"
+            rows = [seg_row("a", "Menu"), seg_row("a2", "Menu"), seg_row("a3", "Menu", proj=True), seg_row("b", "Other")]
+            for path, method in ((inventory, "primary"), (other, "independent")):
+                write_inventory(path, method, rows, declared_complete=False)
+                payload = json.loads(path.read_bytes())
+                payload["coverage"]["pending_display_dependencies"] = [{"reason": "dynamic-display-expression"}]
+                path.write_text(json.dumps(payload), "utf-8")
+            record_inventory_display_skip(root, save_inventory_attestation(root, inventory, other))
+
+            row_a = TranslationResult(
+                "a", "Menu", "\uba54\ub274", "reviewed", candidate_digest=stable_hash("\uba54\ub274"),
+                candidate_generation=2, acceptance_authority="reviewer",
+                attempts=[AttemptRecord("review", "native-strong-review", "m", "approved", candidate_generation=2)],
+            )
+            _lock_review_approvals(root, [row_a], contexts=[Segment("a", "Menu")], provenance={"kind": "synthetic_fixture"})
+            write_results(root / "batches/first/accepted.json", [row_a])
+
+            config = {"project": {"source_language": "ja", "target_language": "ko"}, "routing": {}}
+            with patch("game_l10n.cli.load_config", return_value=config), \
+                 patch("game_l10n.cli.require_sdk_activation", return_value={}), \
+                 patch("game_l10n.cli._native_review_integrity_options", return_value={"glossary": [], "extra_patterns": [], "max_length_ratio": 4.0}), \
+                 patch("game_l10n.cli._reviewed_text_engine_controls", return_value=re.compile(r"\\!")), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    blocked_code = main([
+                        "collect-reviewed-candidates", "--workspace", str(root), "--input", str(inventory),
+                        "--scan-collected-batches", "--propagate-approved-by-source", "--output", "deliver/blocked.json",
+                    ])
+                self.assertNotEqual(blocked_code, 0)
+                self.assertIn("E_DELIVERY_SNAPSHOT_USER_REQUEST_REQUIRED", err.getvalue())
+
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    code = main([
+                        "collect-reviewed-candidates", "--workspace", str(root), "--input", str(inventory),
+                        "--scan-collected-batches", "--propagate-approved-by-source", "--user-requested",
+                        "--output", "deliver/propagated.json",
+                    ])
+                self.assertEqual(code, 0)
+                summary = json.loads(out.getvalue())
+                self.assertEqual((summary["reviewed"], summary["propagated_by_source"], summary["accepted_unreviewed"]),
+                                 (1, 2, 2))
+                binding = json.loads((root / "deliver/propagated.binding.json").read_bytes())
+                self.assertEqual(binding["user_accepted"], 2)
+                self.assertTrue((root / binding["acceptance_receipt"]["path"]).is_file())
+                written = [(r.segment_id, r.status, r.acceptance_authority, r.text)
+                           for r in read_translation_results(root / "deliver/propagated.json")]
+                self.assertEqual(written, [
+                    ("a", "reviewed", "reviewer", "\uba54\ub274"),
+                    ("a2", "accepted_unreviewed", "user_policy", "\uba54\ub274"),
+                    ("a3", "accepted_unreviewed", "user_policy", "\uba54\ub274"),
+                ])
+
     def test_dialogue_tone_replan_expands_only_receipt_bound_original_groups(self):
         self._exercise_dialogue_tone_replan(legacy=False)
 

@@ -4400,13 +4400,16 @@ def cmd_collect_reviewed_candidates(args: argparse.Namespace) -> int:
     pending_output = getattr(args, "emit_missing_workset", None)
     extra_approved = getattr(args, "include_approved_results", None) or ()
     resolve_conflicts = bool(getattr(args, "resolve_approved_conflicts_prefer_latest", False))
+    propagate_by_source = bool(getattr(args, "propagate_approved_by_source", False))
     if not args.scan_collected_batches and not args.results:
         raise ConfigurationError("E_NATIVE_REVIEW_ACCEPTED_RESULT_INVALID")
     if (reuse_exact_context or retained_relays or pending_output) and not (
         args.scan_collected_batches and args.include_current_safe_drafts
     ):
         raise ConfigurationError("E_DELIVERY_SNAPSHOT_USER_REQUEST_REQUIRED")
-    if (extra_approved or resolve_conflicts) and not (args.scan_collected_batches and args.user_requested):
+    if (extra_approved or resolve_conflicts or propagate_by_source) and not (
+        args.scan_collected_batches and args.user_requested
+    ):
         raise ConfigurationError("E_DELIVERY_SNAPSHOT_USER_REQUEST_REQUIRED")
     if args.scan_collected_batches:
         if (args.include_current_safe_drafts or args.reopen_japanese_mixed) and not args.user_requested:
@@ -4441,6 +4444,7 @@ def cmd_collect_reviewed_candidates(args: argparse.Namespace) -> int:
             retained_results=[_path_in_workspace(work_dir, name, must_exist=True) for name in args.results or ()],
             additional_approved_results=[_path_in_workspace(work_dir, name, must_exist=True) for name in extra_approved],
             resolve_approved_conflicts_prefer_latest=resolve_conflicts,
+            propagate_approved_by_source=propagate_by_source,
             pending_output=_path_in_workspace(work_dir, pending_output) if pending_output is not None else None,
             **_native_review_integrity_options(work_dir, config),
         )
@@ -6745,6 +6749,8 @@ def build_parser() -> argparse.ArgumentParser:
                                   help="Include additional v2-receipt-backed approved result files when scanning collected batches (requires --user-requested)")
     reviewed_collect.add_argument("--resolve-approved-conflicts-prefer-latest", action="store_true",
                                   help="Deterministically select the strongest/highest-generation verified v2 candidate when multiple approved batch candidates conflict (requires --user-requested)")
+    reviewed_collect.add_argument("--propagate-approved-by-source", action="store_true",
+                                  help="Propagate verified v2-approved translations to identical active display targets as user-accepted rows (requires --scan-collected-batches and --user-requested)")
     reviewed_collect.add_argument("--user-requested", action="store_true")
     reviewed_collect.add_argument("--output", required=True)
     reviewed_collect.set_defaults(func=cmd_collect_reviewed_candidates)

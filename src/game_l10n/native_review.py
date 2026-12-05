@@ -1534,6 +1534,7 @@ def collect_locked_reviewed_text(
     retained_results = integrity.pop("retained_results", ())
     additional_approved_results = integrity.pop("additional_approved_results", ())
     resolve_conflicts = bool(integrity.pop("resolve_approved_conflicts_prefer_latest", False))
+    propagate_by_source = bool(integrity.pop("propagate_approved_by_source", False))
     retained_approved = {}
     if retained_results:
         from .data_plane_task import _reviewed_package_binding
@@ -1611,7 +1612,8 @@ def collect_locked_reviewed_text(
     binding_path = destination.with_suffix(".binding.json")
     acceptance_path = destination.with_suffix(".acceptance.json")
     if destination.exists() or binding_path.exists() or destination == binding_path or destination.name == "accepted.json" or (
-        include_current_safe_drafts and (acceptance_path.exists() or acceptance_path == destination)
+        (include_current_safe_drafts or propagate_by_source)
+        and (acceptance_path.exists() or acceptance_path == destination)
     ):
         raise ConfigurationError("E_NATIVE_REVIEW_OUTPUT_ALREADY_EXISTS")
     if pending_output is not None and (pending_output in {source, destination, binding_path, acceptance_path}
@@ -1688,6 +1690,17 @@ def collect_locked_reviewed_text(
             target_language=target_language, integrity=integrity,
         ) if reuse_exact_context else {}
         drafts.update(reused)
+    propagated: dict[str, TranslationResult] = {}
+    if propagate_by_source:
+        propagated = _propagate_approved_by_source(
+            segments,
+            {**approved, **drafts},
+            conflicts | draft_conflicts,
+            engine_controls=engine_controls,
+            target_language=target_language,
+            integrity=integrity,
+        )
+        drafts.update(propagated)
     selected = {**approved, **drafts}
     rows = [selected[key] for key in segments if key in selected and key not in conflicts]
     remaining = []
@@ -1770,6 +1783,8 @@ def collect_locked_reviewed_text(
                if retained_results else {}),
             **({"accepted_unreviewed": len(drafts), "draft_conflicts": len(draft_conflicts),
                 "draft_issue_counts": dict(draft_issues)} if include_current_safe_drafts else {}),
+            **({"propagated_by_source": len(propagated)} if propagate_by_source else {}),
+            **({"accepted_unreviewed": len(drafts)} if propagate_by_source and not include_current_safe_drafts else {}),
             **({"retained_previous_package_positions": retained} if include_current_safe_drafts and prior_packages else {}),
             **({"missing_workset": pending_output.relative_to(work_dir).as_posix() if remaining else None,
                 "missing_workset_records": len(remaining),
@@ -1782,6 +1797,113 @@ def collect_locked_reviewed_text(
                if reopen_japanese_mixed else {}),
             **({"resolved_conflicts": len(resolved_conflicts_set)} if resolve_conflicts else {}),
             "binding": binding_path.relative_to(work_dir).as_posix()}
+
+
+def _propagate_approved_by_source(
+    segments: dict[str, Segment],
+    selected: dict[str, TranslationResult],
+    excluded: set[str],
+    *,
+    engine_controls,
+    target_language: str,
+    integrity: dict[str, Any],
+) -> dict[str, TranslationResult]:
+    """Propagate verified v2-approved translations to identical active display targets as user_policy rows."""
+    from hashlib import sha256
+
+    by_src: dict[str, list[TranslationResult]] = {}
+    by_fsp: dict[tuple[str, str, str], list[TranslationResult]] = {}
+    by_sp: dict[tuple[str, str], list[TranslationResult]] = {}
+    by_file: dict[tuple[str, str], list[TranslationResult]] = {}
+    for target, row in selected.items():
+        if target in excluded or row.status != "reviewed" or not row.text.strip() or row.text == row.source:
+            continue
+        seg = segments.get(target)
+        if seg is None:
+            continue
+        file_name = str(seg.metadata.get("file", ""))
+        by_src.setdefault(row.source, []).append(row)
+        by_fsp.setdefault((row.source, file_name, seg.speaker), []).append(row)
+        by_sp.setdefault((row.source, seg.speaker), []).append(row)
+        by_file.setdefault((row.source, file_name), []).append(row)
+
+    best_by_src = {k: max(v, key=_approved_conflict_rank) for k, v in by_src.items()}
+    unambig_src = {k: best_by_src[k] for k, v in by_src.items() if len({r.text for r in v}) == 1}
+    unambig_fsp = {k: max(v, key=_approved_conflict_rank) for k, v in by_fsp.items() if len({r.text for r in v}) == 1}
+    unambig_sp = {k: max(v, key=_approved_conflict_rank) for k, v in by_sp.items() if len({r.text for r in v}) == 1}
+    unambig_file = {k: max(v, key=_approved_conflict_rank) for k, v in by_file.items() if len({r.text for r in v}) == 1}
+
+    validation_cache: dict[tuple[Any, ...], bool] = {}
+    origin_fingerprints: dict[str, str] = {}
+    source_sha_cache: dict[str, str] = {}
+    propagated: dict[str, TranslationResult] = {}
+
+    for target, segment in segments.items():
+        if target in selected or target in excluded or not segment.source.strip():
+            continue
+        meta = segment.metadata
+        evidence = meta.get("display_scope_evidence") or {}
+        src_sha = source_sha_cache.get(segment.source)
+        if src_sha is None:
+            src_sha = sha256(segment.source.encode("utf-8")).hexdigest()
+            source_sha_cache[segment.source] = src_sha
+        if (meta.get("display_binding_id") != target
+                or meta.get("storage_role") != "display_value"
+                or evidence.get("kind") != "positive_display_binding"
+                or evidence.get("source_sha256") != src_sha):
+            continue
+        seed = unambig_src.get(segment.source)
+        if seed is None:
+            if segment.source not in best_by_src:
+                continue
+            file_name = str(meta.get("file", ""))
+            seed = (unambig_fsp.get((segment.source, file_name, segment.speaker))
+                    or unambig_sp.get((segment.source, segment.speaker))
+                    or unambig_file.get((segment.source, file_name))
+                    or best_by_src[segment.source])
+        if seed is None or not seed.text.strip() or seed.text == segment.source:
+            continue
+        cache_key = (
+            segment.source,
+            seed.text,
+            meta.get("text_type"),
+            tuple(meta.get("terminology_concept_ids") or ()),
+        )
+        valid = validation_cache.get(cache_key)
+        if valid is None:
+            valid = not (
+                (engine_controls is not None
+                 and engine_controls.findall(segment.source) != engine_controls.findall(seed.text))
+                or target_language_review_reasons(seed.text, target_language, meta)
+                or validate_integrity(segment, seed.text, **integrity)
+            )
+            validation_cache[cache_key] = valid
+        if not valid:
+            continue
+        origin_fp = origin_fingerprints.get(seed.segment_id)
+        if origin_fp is None:
+            origin_fp = stable_hash(seed.to_dict())
+            origin_fingerprints[seed.segment_id] = origin_fp
+        propagated[target] = TranslationResult(
+            segment_id=target,
+            source=segment.source,
+            text=seed.text,
+            status="accepted_unreviewed",
+            candidate_generation=seed.candidate_generation,
+            candidate_digest=stable_hash(seed.text),
+            translator=seed.translator,
+            acceptance_authority="user_policy",
+            review_outcome="unresolved",
+            metadata={
+                **{k: seed.metadata[k] for k in ("content_provenance", "content_provenance_lineage")
+                   if k in seed.metadata},
+                "delivery_review_status": "not_approved",
+                "delivery_inclusion_authority": "user",
+                "exact_source_propagation_origin": seed.segment_id,
+                "exact_source_propagation_origin_sha256": origin_fp,
+            },
+        )
+    return propagated
 
 
 def _prior_package_candidates(work_dir: Path, packages):
