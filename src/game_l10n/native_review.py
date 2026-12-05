@@ -1467,7 +1467,25 @@ def _retain_delivery_frontier(frontiers, row, origin, ancestors=frozenset()):
         current.append((row, origin, ancestors))
 
 
-def _delivery_frontier_selection(frontiers, retained=None, *, require_single_lineage=False):
+def _approved_conflict_rank(row: TranslationResult) -> tuple[int, int, int, str]:
+    """Rank verified v2 candidates by strong-tier approval, generation, attempts, and digest."""
+    strong_approved = int(any(
+        a.stage in {"review", "review-confirm", "review-grace-retry", "review-refusal-retry"}
+        and a.status == "approved"
+        and a.candidate_generation == row.candidate_generation
+        for a in row.attempts
+    ))
+    return (strong_approved, int(row.candidate_generation), len(row.attempts), stable_hash(row.to_dict()))
+
+
+def _delivery_frontier_selection(
+    frontiers,
+    retained=None,
+    *,
+    require_single_lineage=False,
+    prefer_latest=False,
+    resolved_out: set[str] | None = None,
+):
     selected, incomparable = dict(retained or {}), set()
     def identity(row):
         candidate = (row.source, row.text, row.candidate_digest)
@@ -1481,6 +1499,10 @@ def _delivery_frontier_selection(frontiers, retained=None, *, require_single_lin
         key = identity(first)
         if (not require_single_lineage or len(entries) == 1) and all(identity(row) == key for row, _, _ in entries):
             selected[target] = first
+        elif prefer_latest and not require_single_lineage:
+            selected[target] = max((row for row, _, _ in entries), key=_approved_conflict_rank)
+            if resolved_out is not None:
+                resolved_out.add(target)
         else:
             incomparable.add(target)
     return selected, incomparable
@@ -1510,6 +1532,8 @@ def collect_locked_reviewed_text(
     prior_packages = integrity.pop("prior_packages", ())
     pending_output = integrity.pop("pending_output", None)
     retained_results = integrity.pop("retained_results", ())
+    additional_approved_results = integrity.pop("additional_approved_results", ())
+    resolve_conflicts = bool(integrity.pop("resolve_approved_conflicts_prefer_latest", False))
     retained_approved = {}
     if retained_results:
         from .data_plane_task import _reviewed_package_binding
@@ -1563,7 +1587,26 @@ def collect_locked_reviewed_text(
                 rejected += not control_changed
                 continue
             _retain_delivery_frontier(approved_frontiers, row, "approval:" + stable_hash(row.to_dict()))
-    approved, conflicts = _delivery_frontier_selection(approved_frontiers, retained_approved)
+    for extra_path in additional_approved_results:
+        if extra_path.resolve() != extra_path or not extra_path.is_relative_to(work_dir):
+            raise ConfigurationError("E_REVIEWED_TEXT_PACKAGE_INPUT")
+        for row in read_translation_results(extra_path):
+            segment = segments.get(row.segment_id)
+            if (segment is None or row.source != segment.source or row.status != "reviewed"
+                    or not _approved_package_row(work_dir, row, {})
+                    or target_language_review_reasons(row.text, target_language, segment.metadata)
+                    or (engine_controls is not None
+                        and engine_controls.findall(row.source) != engine_controls.findall(row.text))
+                    or validate_integrity(segment, row.text, **integrity)):
+                raise ConfigurationError("E_REVIEWED_TEXT_PACKAGE_INPUT")
+            _retain_delivery_frontier(approved_frontiers, row, "approval:" + stable_hash(row.to_dict()))
+    resolved_conflicts_set: set[str] = set()
+    approved, conflicts = _delivery_frontier_selection(
+        approved_frontiers,
+        retained_approved,
+        prefer_latest=resolve_conflicts,
+        resolved_out=resolved_conflicts_set,
+    )
     mixed, mixed_conflicts = _delivery_frontier_selection(mixed_frontiers)
     binding_path = destination.with_suffix(".binding.json")
     acceptance_path = destination.with_suffix(".acceptance.json")
@@ -1603,7 +1646,12 @@ def collect_locked_reviewed_text(
             prior_targets.add(row.segment_id)
             frontier = approved_frontiers if row.status == "reviewed" else draft_frontiers
             _retain_delivery_frontier(frontier, row, "approval:" + stable_hash(row.to_dict()))
-        approved, conflicts = _delivery_frontier_selection(approved_frontiers, retained_approved)
+        approved, conflicts = _delivery_frontier_selection(
+            approved_frontiers,
+            retained_approved,
+            prefer_latest=resolve_conflicts,
+            resolved_out=resolved_conflicts_set,
+        )
         drafts, draft_conflicts = _delivery_frontier_selection(draft_frontiers)
         rejected_targets = set()
         for target, row in drafts.items():
@@ -1732,6 +1780,7 @@ def collect_locked_reviewed_text(
                 "japanese_mixed_reopened": len(reopened), "japanese_mixed_conflicts": len(mixed_conflicts),
                 "review_queue": mixed_output.relative_to(work_dir).as_posix() if reopened else None}
                if reopen_japanese_mixed else {}),
+            **({"resolved_conflicts": len(resolved_conflicts_set)} if resolve_conflicts else {}),
             "binding": binding_path.relative_to(work_dir).as_posix()}
 
 

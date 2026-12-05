@@ -1169,6 +1169,157 @@ class NativeReviewTests(unittest.TestCase):
                     collect_locked_reviewed_text(root, inventory, root / "deliver/tampered.json", target_language="ko",
                         glossary=[], engine_controls=re.compile(r"\\!"), retained_results=[output])
 
+    def test_collect_locked_reviewed_text_include_approved_results_requires_valid_v2_receipts(self):
+        import contextlib
+        import io
+        import re
+
+        from game_l10n.cli import main
+        from game_l10n.control_plane import establish_control_plane_entry
+        from game_l10n.coverage import record_inventory_display_skip, save_inventory_attestation
+        from game_l10n.formats import write_results
+        from game_l10n.models import AttemptRecord, Segment, TranslationResult
+        from game_l10n.native_review import _lock_review_approvals, collect_locked_reviewed_text
+        from game_l10n.store import stable_hash
+        from tests.test_coverage import write_inventory
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            (root / ".game-l10n").mkdir()
+            establish_control_plane_entry(root)
+            inventory = root / "primary.json"
+            other = root / "independent.json"
+            for path, method in ((inventory, "primary"), (other, "independent")):
+                write_inventory(path, method, [{"id": key, "source": "Menu"} for key in ("a", "b")],
+                                declared_complete=False)
+                payload = json.loads(path.read_bytes())
+                payload["coverage"]["pending_display_dependencies"] = [{"reason": "dynamic-display-expression"}]
+                path.write_text(json.dumps(payload), "utf-8")
+            record_inventory_display_skip(root, save_inventory_attestation(root, inventory, other))
+
+            row_a = TranslationResult(
+                "a", "Menu", "\uac00\ub098", "reviewed", candidate_digest=stable_hash("\uac00\ub098"),
+                candidate_generation=1, acceptance_authority="reviewer",
+                attempts=[AttemptRecord("review", "native-strong-review", "m", "approved", candidate_generation=1)],
+            )
+            row_b = TranslationResult(
+                "b", "Menu", "\ub098\ub2e4", "reviewed", candidate_digest=stable_hash("\ub098\ub2e4"),
+                candidate_generation=1, acceptance_authority="reviewer",
+                attempts=[AttemptRecord("review-triage", "native-luna", "m", "approved", candidate_generation=1)],
+            )
+            _lock_review_approvals(root, [row_a, row_b], contexts=[Segment("a", "Menu"), Segment("b", "Menu")],
+                                   provenance={"kind": "synthetic_fixture"})
+            write_results(root / "batches/first/accepted.json", [row_a])
+            extra_valid = root / "translations/extra-v2.json"
+            write_results(extra_valid, [row_b])
+
+            config = {"project": {"source_language": "ja", "target_language": "ko"}, "routing": {}}
+            with patch("game_l10n.cli.load_config", return_value=config), \
+                 patch("game_l10n.cli.require_sdk_activation", return_value={}), \
+                 patch("game_l10n.cli._native_review_integrity_options", return_value={"glossary": [], "extra_patterns": [], "max_length_ratio": 4.0}), \
+                 patch("game_l10n.cli._reviewed_text_engine_controls", return_value=re.compile(r"\\!")), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    blocked_code = main([
+                        "collect-reviewed-candidates", "--workspace", str(root), "--input", str(inventory),
+                        "--scan-collected-batches", "--include-approved-results", "translations/extra-v2.json",
+                        "--output", "deliver/blocked.json",
+                    ])
+                self.assertNotEqual(blocked_code, 0)
+                self.assertIn("E_DELIVERY_SNAPSHOT_USER_REQUEST_REQUIRED", err.getvalue())
+                self.assertFalse((root / "deliver/blocked.json").exists())
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    code = main([
+                        "collect-reviewed-candidates", "--workspace", str(root), "--input", str(inventory),
+                        "--scan-collected-batches", "--include-approved-results", "translations/extra-v2.json",
+                        "--user-requested", "--output", "deliver/merged.json",
+                    ])
+                self.assertEqual(code, 0)
+                summary = json.loads(out.getvalue())
+                self.assertEqual(summary["reviewed"], 2)
+                self.assertEqual(
+                    [(r.segment_id, r.text) for r in read_translation_results(root / "deliver/merged.json")],
+                    [("a", "\uac00\ub098"), ("b", "\ub098\ub2e4")],
+                )
+
+            unsealed = TranslationResult(
+                "b", "Menu", "\ub2e4\ub77c", "reviewed", candidate_digest=stable_hash("\ub2e4\ub77c"),
+                candidate_generation=2, acceptance_authority="reviewer",
+            )
+            extra_unsealed = root / "translations/extra-unsealed.json"
+            write_results(extra_unsealed, [unsealed])
+            with patch("game_l10n.native_review.require_control_plane_ready"):
+                with self.assertRaisesRegex(ConfigurationError, "E_REVIEWED_TEXT_PACKAGE_INPUT"):
+                    collect_locked_reviewed_text(
+                        root, inventory, root / "deliver/reject-unsealed.json",
+                        target_language="ko", glossary=[], additional_approved_results=[extra_unsealed],
+                    )
+
+    def test_collect_locked_reviewed_text_resolve_approved_conflicts_prefer_latest(self):
+        from game_l10n.coverage import record_inventory_display_skip, save_inventory_attestation
+        from game_l10n.formats import write_results
+        from game_l10n.models import AttemptRecord, Segment, TranslationResult
+        from game_l10n.native_review import _lock_review_approvals, collect_locked_reviewed_text
+        from game_l10n.store import stable_hash
+        from tests.test_coverage import write_inventory
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            (root / ".game-l10n").mkdir()
+            inventory = root / "primary.json"
+            other = root / "independent.json"
+            for path, method in ((inventory, "primary"), (other, "independent")):
+                write_inventory(path, method, [{"id": "a", "source": "Menu"}, {"id": "b", "source": "Save"}],
+                                declared_complete=False)
+                payload = json.loads(path.read_bytes())
+                payload["coverage"]["pending_display_dependencies"] = [{"reason": "dynamic-display-expression"}]
+                path.write_text(json.dumps(payload), "utf-8")
+            record_inventory_display_skip(root, save_inventory_attestation(root, inventory, other))
+
+            cand_triage_old = TranslationResult(
+                "a", "Menu", "\ub098\ub2e4", "reviewed", candidate_digest=stable_hash("\ub098\ub2e4"),
+                candidate_generation=1, acceptance_authority="reviewer",
+                attempts=[AttemptRecord("review-triage", "native-triage", "m", "approved", candidate_generation=1)],
+            )
+            cand_strong_new = TranslationResult(
+                "a", "Menu", "\uac00\ub098", "reviewed", candidate_digest=stable_hash("\uac00\ub098"),
+                candidate_generation=4, acceptance_authority="reviewer",
+                attempts=[AttemptRecord("review-confirm", "native-strong-review", "m", "approved", candidate_generation=4)],
+            )
+            row_b = TranslationResult(
+                "b", "Save", "\uc800\uc7a5", "reviewed", candidate_digest=stable_hash("\uc800\uc7a5"),
+                candidate_generation=1, acceptance_authority="reviewer",
+                attempts=[AttemptRecord("review", "native-strong-review", "m", "approved", candidate_generation=1)],
+            )
+            _lock_review_approvals(
+                root, [cand_triage_old, cand_strong_new, row_b],
+                contexts=[Segment("a", "Menu"), Segment("a", "Menu"), Segment("b", "Save")],
+                provenance={"kind": "synthetic_fixture"},
+            )
+            write_results(root / "batches/first/accepted.json", [cand_triage_old, row_b])
+            write_results(root / "batches/second/accepted.json", [cand_strong_new])
+
+            with patch("game_l10n.native_review.require_control_plane_ready"):
+                strict_out = root / "deliver/strict.json"
+                strict_summary = collect_locked_reviewed_text(root, inventory, strict_out, target_language="ko", glossary=[])
+                self.assertEqual(strict_summary["conflicts"], 1)
+                self.assertEqual(strict_summary["reviewed"], 1)
+            with patch("game_l10n.native_review.require_control_plane_ready"):
+                resolved_out = root / "deliver/resolved.json"
+                resolved_summary = collect_locked_reviewed_text(
+                    root, inventory, resolved_out, target_language="ko", glossary=[],
+                    resolve_approved_conflicts_prefer_latest=True,
+                )
+                self.assertEqual(resolved_summary["conflicts"], 0)
+                self.assertEqual(resolved_summary["resolved_conflicts"], 1)
+                self.assertEqual(resolved_summary["reviewed"], 2)
+                self.assertEqual(
+                    [(r.segment_id, r.text, r.candidate_generation) for r in read_translation_results(resolved_out)],
+                    [("a", "\uac00\ub098", 4), ("b", "\uc800\uc7a5", 1)],
+                )
+
     def test_dialogue_tone_replan_expands_only_receipt_bound_original_groups(self):
         self._exercise_dialogue_tone_replan(legacy=False)
 

@@ -4398,11 +4398,15 @@ def cmd_collect_reviewed_candidates(args: argparse.Namespace) -> int:
     reuse_exact_context = getattr(args, "reuse_exact_context", False)
     retained_relays = getattr(args, "retain_pack_relay", ())
     pending_output = getattr(args, "emit_missing_workset", None)
+    extra_approved = getattr(args, "include_approved_results", None) or ()
+    resolve_conflicts = bool(getattr(args, "resolve_approved_conflicts_prefer_latest", False))
     if not args.scan_collected_batches and not args.results:
         raise ConfigurationError("E_NATIVE_REVIEW_ACCEPTED_RESULT_INVALID")
     if (reuse_exact_context or retained_relays or pending_output) and not (
         args.scan_collected_batches and args.include_current_safe_drafts
     ):
+        raise ConfigurationError("E_DELIVERY_SNAPSHOT_USER_REQUEST_REQUIRED")
+    if (extra_approved or resolve_conflicts) and not (args.scan_collected_batches and args.user_requested):
         raise ConfigurationError("E_DELIVERY_SNAPSHOT_USER_REQUEST_REQUIRED")
     if args.scan_collected_batches:
         if (args.include_current_safe_drafts or args.reopen_japanese_mixed) and not args.user_requested:
@@ -4435,6 +4439,8 @@ def cmd_collect_reviewed_candidates(args: argparse.Namespace) -> int:
             reuse_exact_context=reuse_exact_context,
             prior_packages=previous_packages,
             retained_results=[_path_in_workspace(work_dir, name, must_exist=True) for name in args.results or ()],
+            additional_approved_results=[_path_in_workspace(work_dir, name, must_exist=True) for name in extra_approved],
+            resolve_approved_conflicts_prefer_latest=resolve_conflicts,
             pending_output=_path_in_workspace(work_dir, pending_output) if pending_output is not None else None,
             **_native_review_integrity_options(work_dir, config),
         )
@@ -6735,6 +6741,10 @@ def build_parser() -> argparse.ArgumentParser:
                                   help="Emit only currently unmapped, writable display targets in source order")
     reviewed_collect.add_argument("--reopen-japanese-mixed", action="store_true",
                                   help="Requeue historical Korean approvals containing rendered Japanese kana")
+    reviewed_collect.add_argument("--include-approved-results", action="append",
+                                  help="Include additional v2-receipt-backed approved result files when scanning collected batches (requires --user-requested)")
+    reviewed_collect.add_argument("--resolve-approved-conflicts-prefer-latest", action="store_true",
+                                  help="Deterministically select the strongest/highest-generation verified v2 candidate when multiple approved batch candidates conflict (requires --user-requested)")
     reviewed_collect.add_argument("--user-requested", action="store_true")
     reviewed_collect.add_argument("--output", required=True)
     reviewed_collect.set_defaults(func=cmd_collect_reviewed_candidates)
