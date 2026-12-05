@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import time
 from typing import Any, Iterable
+from types import SimpleNamespace
 import urllib.error
 import urllib.request
 
@@ -672,11 +673,12 @@ def _call_sol_json(
     schema_name: str,
     schema: dict[str, Any],
     retries: int = 3,
+    reasoning_effort: str = "high",
 ) -> dict[str, Any]:
     body = json.dumps(
         {
             "model": "gpt-6.1-sol",
-            "reasoning": {"effort": "high"},
+            "reasoning": {"effort": reasoning_effort},
             "instructions": instructions,
             "input": [{"role": "user", "content": json.dumps(user_payload, ensure_ascii=False, separators=(",", ":"))}],
             "store": False,
@@ -1273,17 +1275,35 @@ def compile_terminology_guidance(
     }
 
 
+def _has_sol_safety_refusal_history(review_state: dict[str, Any]) -> bool:
+    for att in review_state.get("attempts") or ():
+        if not isinstance(att, dict):
+            continue
+        model = str(att.get("model") or "")
+        if (
+            "gpt-6.1-sol" in model
+            and att.get("operational") is not True
+            and att.get("status") in {"error", "refused"}
+            and not att.get("issues")
+        ):
+            return True
+    return False
+
+
 def filter_rewrite_queues(
     work_dir: Path,
     queue_paths: list[Path],
     *,
     max_concurrency: int = 6,
 ) -> dict[str, Any]:
-    """Screen unexecuted ``rewrite-input.jsonl`` queues with ``gpt-6.1-sol:high`` to suppress ungrounded rewrites."""
+    """Screen unexecuted ``rewrite-input.jsonl`` queues with ``gpt-6.1-sol:low`` while skipping done/cached/pre-refused rows."""
+    from .native_review import _review_approval_state, _review_queue_superseded
+
     work_dir = work_dir.resolve()
     endpoint, headers = _resolve_opencodex_endpoint(work_dir)
     compiled = load_compiled_guidance(work_dir)
     glossary = load_workspace_glossary(work_dir)
+    existing_filters = load_rewrite_finding_filters(work_dir)
     v2_rows = _load_v2_approved_rows(work_dir)
 
     v2_by_tok: dict[str, list[dict[str, str]]] = defaultdict(list)
@@ -1293,7 +1313,11 @@ def filter_rewrite_queues(
                 v2_by_tok[tok].append({"source": row["source"], "approved_target": row["text"]})
 
     all_items: list[dict[str, Any]] = []
+    pre_refused_entries: dict[str, dict[str, Any]] = {}
     per_queue_counts: dict[str, Counter[str]] = {}
+    skipped_completed = 0
+    skipped_cached = 0
+    skipped_pre_refused = 0
     for qpath in queue_paths:
         qp = (work_dir / qpath).resolve() if not qpath.is_absolute() else qpath.resolve()
         qp.relative_to(work_dir)
@@ -1305,8 +1329,38 @@ def filter_rewrite_queues(
             seg_dict = json.loads(line)
             seg = Segment(**seg_dict)
             meta = seg.metadata
-            cand_text = str((meta.get("_parr0t_candidate") or {}).get("text") or "")
-            rs_meta = (meta.get("_parr0t_review_state") or {}).get("metadata") or {}
+            cand = meta.get("_parr0t_candidate") or {}
+            cand_text = str(cand.get("text") or "")
+            cand_gen = int(cand.get("generation") or 0)
+            cand_digest = str(cand.get("digest") or "")
+
+            dummy = SimpleNamespace(
+                segment_id=seg.id,
+                source=seg.source,
+                text=cand_text,
+                candidate_generation=cand_gen,
+                candidate_digest=cand_digest,
+            )
+            if (
+                _review_approval_state(work_dir, dummy, segment=seg, match_result=False)[0] == "valid"
+                or _review_queue_superseded(work_dir, seg)
+            ):
+                skipped_completed += 1
+                continue
+
+            cached_entry = existing_filters.get(seg.id)
+            if (
+                isinstance(cached_entry, dict)
+                and cached_entry.get("filter_verdict") != "refused"
+                and cached_entry.get("candidate_generation") == cand_gen
+                and str(cached_entry.get("candidate_digest") or "") == cand_digest
+            ):
+                skipped_cached += 1
+                per_queue_counts[qlabel][str(cached_entry.get("filter_verdict") or "keep_all")] += 1
+                continue
+
+            review_state = meta.get("_parr0t_review_state") or {}
+            rs_meta = review_state.get("metadata") or {}
             rw_issues = list(rs_meta.get("rewrite_issues") or ())
             raw_rf = rs_meta.get("rewrite_findings")
             if isinstance(raw_rf, dict):
@@ -1315,6 +1369,24 @@ def filter_rewrite_queues(
                 rw_findings = list(raw_rf)
             else:
                 rw_findings = []
+
+            if _has_sol_safety_refusal_history(review_state):
+                skipped_pre_refused += 1
+                per_queue_counts[qlabel]["refused"] += 1
+                pre_refused_entries[seg.id] = {
+                    "filter_verdict": "refused",
+                    "keep_finding_indices": list(range(len(rw_findings))),
+                    "drop_finding_indices": [],
+                    "keep_valid_findings": list(rw_findings),
+                    "drop_ungrounded_findings": [],
+                    "drop_reasons": [],
+                    "guidance_note_ko": "이전 gpt-6.1-sol 거절 이력으로 스크리닝 생략",
+                    "queue": qlabel,
+                    "candidate_generation": cand_gen,
+                    "candidate_digest": cand_digest,
+                }
+                continue
+
             local_fc = meta.get("parr0t_focused_context") or {}
             local_rules = list(((local_fc.get("localization_context") or {}).get("terminology_rules") or ()))
             matched_global = match_guidance_for_segment(seg, compiled_guidance=compiled, glossary=glossary)
@@ -1336,6 +1408,8 @@ def filter_rewrite_queues(
                 "idx": len(all_items),
                 "queue": qlabel,
                 "target_id": seg.id,
+                "candidate_generation": cand_gen,
+                "candidate_digest": cand_digest,
                 "source": seg.source,
                 "previous": seg.previous,
                 "next": seg.next,
@@ -1439,16 +1513,15 @@ def filter_rewrite_queues(
                 user_payload=payload,
                 schema_name="rewrite_queue_filter_batch",
                 schema=filter_schema,
+                reasoning_effort="low",
             )
             if resp.get("_refused") or not isinstance(resp.get("decisions"), list):
                 raise ValueError("refused_or_malformed")
             return resp["decisions"]
         except Exception:
             if len(chunk) > 1:
-                out: list[dict[str, Any]] = []
-                for single in chunk:
-                    out.extend(run_filter_batch([single]))
-                return out
+                mid = len(chunk) // 2
+                return run_filter_batch(chunk[:mid]) + run_filter_batch(chunk[mid:])
             it = chunk[0]
             return [{
                 "idx": it["idx"],
@@ -1466,9 +1539,11 @@ def filter_rewrite_queues(
             for dec in fut.result():
                 decisions_by_idx[int(dec["idx"])] = dec
 
-    filters_by_target_id: dict[str, dict[str, Any]] = {}
+    filters_by_target_id: dict[str, dict[str, Any]] = dict(pre_refused_entries)
     drop_reasons_hist: Counter[str] = Counter()
     overall_counts: Counter[str] = Counter()
+    if skipped_pre_refused:
+        overall_counts["refused"] += skipped_pre_refused
     for it in all_items:
         idx = it["idx"]
         dec = decisions_by_idx.get(idx) or {
@@ -1492,13 +1567,15 @@ def filter_rewrite_queues(
             "drop_reasons": reasons,
             "guidance_note_ko": str(dec.get("guidance_note_ko") or ""),
             "queue": it["queue"],
+            "candidate_generation": it["candidate_generation"],
+            "candidate_digest": it["candidate_digest"],
         }
         overall_counts[fv] += 1
         per_queue_counts[it["queue"]][fv] += 1
         for dr in reasons:
             drop_reasons_hist[dr] += 1
 
-    merged_filters = load_rewrite_finding_filters(work_dir)
+    merged_filters = dict(existing_filters)
     merged_filters.update(filters_by_target_id)
     _atomic_write_json(
         work_dir / REWRITE_FILTERS_RELATIVE,
@@ -1512,6 +1589,9 @@ def filter_rewrite_queues(
         "schema": REWRITE_FILTERS_SCHEMA,
         "artifact": REWRITE_FILTERS_RELATIVE,
         "total_screened": len(all_items),
+        "skipped_completed": skipped_completed,
+        "skipped_cached": skipped_cached,
+        "skipped_pre_refused": skipped_pre_refused,
         "verdict_counts": dict(overall_counts),
         "drop_reasons": dict(drop_reasons_hist),
         "per_queue": {k: dict(v) for k, v in per_queue_counts.items()},

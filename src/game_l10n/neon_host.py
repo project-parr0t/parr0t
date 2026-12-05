@@ -356,6 +356,8 @@ def _system_instructions(pass_kind: str, manifest: dict[str, Any], *, findings_r
         "sequences, line breaks, and engine control codes verbatim. When matched_global_guidance "
         "is present, treat its matched_glossary, matched_terminology_rules, matched_slot_definitions, "
         "and active_conflict_warnings as read-only workspace evidence alongside parr0t_focused_context. "
+        "When an item includes focused_context_ref, resolve it in the top-level "
+        "shared_focused_contexts map as its parr0t_focused_context. "
         "Never invent a character identity, grammatical agent, or possessive relation for an undefined "
         "substitution slot (e.g., \\N[n], \\V[n], %1, {slot}) unless explicitly attested by source or "
         "bound guidance; never assume ungrounded terminology/transliteration rules or consult unreviewed "
@@ -424,6 +426,27 @@ def _system_instructions(pass_kind: str, manifest: dict[str, Any], *, findings_r
     return base + review_extra
 
 
+def _slim_focused_context(fc: Any) -> Any:
+    """Return a non-mutating copy of ``parr0t_focused_context`` without bulky evidence line ID lists."""
+    if not isinstance(fc, dict):
+        return fc
+    slim_fc = dict(fc)
+    func_ctx = slim_fc.get("functional_context")
+    if isinstance(func_ctx, dict):
+        new_func = dict(func_ctx)
+        for list_key in ("relevant_screens", "relevant_features"):
+            items = new_func.get(list_key)
+            if isinstance(items, list):
+                new_func[list_key] = [
+                    {k: v for k, v in item.items() if k != "evidence_line_ids"}
+                    if isinstance(item, dict)
+                    else item
+                    for item in items
+                ]
+        slim_fc["functional_context"] = new_func
+    return slim_fc
+
+
 def _compact_task_payload(
     rows: list[dict[str, Any]],
     pass_kind: str,
@@ -437,6 +460,8 @@ def _compact_task_payload(
     from .terminology_guidance import match_guidance_for_segment
 
     items = []
+    focused_contexts: list[tuple[int, str, Any]] = []
+    fc_sig_counts: dict[str, int] = {}
     for row in rows:
         seg = row["segment"]
         meta = dict(seg.get("metadata") or {})
@@ -505,10 +530,39 @@ def _compact_task_payload(
                     "drop_reasons": filt.get("drop_reasons") or [],
                     "guidance_note_ko": filt.get("guidance_note_ko") or "",
                 }
+        if "parr0t_focused_context" in meta:
+            slim_fc = _slim_focused_context(meta["parr0t_focused_context"])
+            meta["parr0t_focused_context"] = slim_fc
+            fc_sig = json.dumps(slim_fc, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+            fc_sig_counts[fc_sig] = fc_sig_counts.get(fc_sig, 0) + 1
+            focused_contexts.append((len(items), fc_sig, slim_fc))
         if meta:
             entry["metadata"] = meta
         items.append(entry)
-    return json.dumps({"items": items}, ensure_ascii=False, separators=(",", ":"))
+
+    shared_focused_contexts: dict[str, Any] = {}
+    sig_to_ref: dict[str, str] = {}
+    for item_idx, fc_sig, slim_fc in focused_contexts:
+        if fc_sig_counts.get(fc_sig, 0) < 2:
+            continue
+        ref_id = sig_to_ref.get(fc_sig)
+        if ref_id is None:
+            ref_id = f"fc_{len(sig_to_ref) + 1}"
+            sig_to_ref[fc_sig] = ref_id
+            shared_focused_contexts[ref_id] = slim_fc
+        item = items[item_idx]
+        item_meta = item.get("metadata")
+        if isinstance(item_meta, dict):
+            item_meta.pop("parr0t_focused_context", None)
+            if not item_meta:
+                item.pop("metadata", None)
+        item["focused_context_ref"] = ref_id
+
+    payload_obj: dict[str, Any] = {}
+    if shared_focused_contexts:
+        payload_obj["shared_focused_contexts"] = shared_focused_contexts
+    payload_obj["items"] = items
+    return json.dumps(payload_obj, ensure_ascii=False, separators=(",", ":"))
 
 
 class OpenCodexNativeHost:

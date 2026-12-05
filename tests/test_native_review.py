@@ -2810,3 +2810,43 @@ class NativeReviewTests(unittest.TestCase):
             pending = {s.id: s for s in read_segments(root / "collected/strong-input.jsonl")}
         self.assertEqual(summary["accepted"], 1)
         self.assertEqual(sorted(pending), ["fixture-1", "fixture-2"])
+
+    def test_confirmation_skips_strong_model_after_non_operational_rewrite_refusal(self) -> None:
+        from game_l10n.models import AttemptRecord
+        from game_l10n.native_review import _bound_result, _pending_segment, partition_native_review_routes
+
+        primary, fallback = "native-strong-review", "native-review-fallback"
+        models = {primary: "opencodex/gpt-6.1-sol:high", fallback: "antigravity/neon-subagent"}
+
+        refused_rw = review_segment("refused-rw")
+        r_ref = _bound_result(refused_rw)
+        r_ref.attempts = [
+            AttemptRecord("review-rewrite", "native-rewrite", "error", model="opencodex/gpt-6.1-sol:high",
+                          candidate_generation=1, operational=None, issues=[]),
+            AttemptRecord("review-rewrite", fallback, "success", model="antigravity/neon-subagent",
+                          candidate_generation=1),
+        ]
+
+        integrity_rw = review_segment("integrity-rw")
+        r_int = _bound_result(integrity_rw)
+        r_int.attempts = [
+            AttemptRecord("review-rewrite", "native-rewrite", "error", model="opencodex/gpt-6.1-sol:high",
+                          candidate_generation=1, operational=None, issues=["glossary-missing"]),
+        ]
+
+        groups = partition_native_review_routes(
+            [_pending_segment(refused_rw, r_ref), _pending_segment(integrity_rw, r_int)],
+            [primary, fallback],
+            stage="review",
+            route_models=models,
+        )
+        self.assertEqual([s.id for s in groups.get(fallback, [])], ["refused-rw"])
+        self.assertEqual([s.id for s in groups.get(primary, [])], ["integrity-rw"])
+
+        single_route = partition_native_review_routes(
+            [_pending_segment(refused_rw, r_ref)],
+            [primary],
+            stage="review",
+            route_models={primary: models[primary]},
+        )
+        self.assertEqual([s.id for s in single_route.get(primary, [])], ["refused-rw"])

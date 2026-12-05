@@ -424,8 +424,9 @@ class TerminologyGuidanceTests(unittest.TestCase):
 
         captured = {}
 
-        def fake_call_sol(endpoint, headers, *, instructions, user_payload, schema_name, schema, retries=3):
+        def fake_call_sol(endpoint, headers, *, instructions, user_payload, schema_name, schema, retries=3, reasoning_effort="high"):
             captured["payload"] = user_payload
+            captured["reasoning_effort"] = reasoning_effort
             return {
                 "decisions": [
                     {
@@ -442,12 +443,125 @@ class TerminologyGuidanceTests(unittest.TestCase):
         with patch("game_l10n.terminology_guidance._call_sol_json", side_effect=fake_call_sol):
             res = filter_rewrite_queues(self.workspace, [qpath])
         self.assertEqual(res["total_screened"], 1)
+        self.assertEqual(captured["reasoning_effort"], "low")
         self.assertEqual(res["verdict_counts"]["keep_all"], 1)
         sent_findings = captured["payload"]["items"][0]["rewrite_findings"]
         self.assertEqual(len(sent_findings), 1)
         self.assertEqual(sent_findings[0]["issue"], "terminology")
         loaded = load_rewrite_finding_filters(self.workspace)
         self.assertEqual(loaded["seg-rw-1"]["keep_valid_findings"][0]["candidate_span"], "아리스")
+
+    def test_compact_task_payload_strips_evidence_line_ids_and_deduplicates_shared_contexts(self) -> None:
+        shared_fc = {
+            "functional_context": {
+                "summary": "Menu actions",
+                "relevant_screens": [{"screen": "Save", "evidence_line_ids": ["line-1", "line-2"] * 50}],
+                "relevant_features": [{"feature": "Slot", "evidence_line_ids": ["line-3", "line-4"] * 50}],
+            },
+            "localization_context": {"mode": "functional", "terminology_rules": ["Save -> 저장"]},
+        }
+        rows = []
+        for idx in range(2):
+            rows.append({
+                "target_id": f"t-{idx}",
+                "segment": {
+                    "id": f"t-{idx}",
+                    "source": f"セーブ{idx}",
+                    "speaker": "",
+                    "scene": "",
+                    "previous": "",
+                    "next": "",
+                    "metadata": {
+                        "parr0t_focused_context": shared_fc,
+                        "_parr0t_candidate": {"text": f"저장 {idx}", "generation": 1},
+                    },
+                },
+            })
+        encoded = _compact_task_payload(rows, "review")
+        parsed = json.loads(encoded)
+        self.assertIn("shared_focused_contexts", parsed)
+        self.assertEqual(len(parsed["shared_focused_contexts"]), 1)
+        ref_key = next(iter(parsed["shared_focused_contexts"]))
+        shared_entry = parsed["shared_focused_contexts"][ref_key]
+        self.assertNotIn("evidence_line_ids", json.dumps(shared_entry))
+        for item in parsed["items"]:
+            self.assertEqual(item["focused_context_ref"], ref_key)
+            self.assertNotIn("parr0t_focused_context", item.get("metadata") or {})
+        self.assertIn("evidence_line_ids", shared_fc["functional_context"]["relevant_screens"][0])
+
+    def test_filter_rewrite_queues_skips_cached_superseded_and_pre_refused(self) -> None:
+        from game_l10n.native_host import configure_native_host
+        from game_l10n.terminology_guidance import (
+            REWRITE_FILTERS_RELATIVE,
+            REWRITE_FILTERS_SCHEMA,
+            filter_rewrite_queues,
+            load_rewrite_finding_filters,
+        )
+
+        configure_native_host(self.workspace, "fixture-host", "http://127.0.0.1:10100")
+        configure_native_runtime(
+            self.workspace,
+            "fixture-host",
+            {"native-review-fallback": "antigravity/neon-subagent"},
+            transport="native-host-api",
+        )
+        filters_path = self.workspace / REWRITE_FILTERS_RELATIVE
+        filters_path.parent.mkdir(parents=True, exist_ok=True)
+        filters_path.write_text(
+            json.dumps({
+                "schema": REWRITE_FILTERS_SCHEMA,
+                "filters_by_target_id": {
+                    "seg-cached": {
+                        "filter_verdict": "false_rewrite_keep_candidate",
+                        "candidate_generation": 2,
+                        "candidate_digest": "dig-2",
+                        "keep_valid_findings": [],
+                        "drop_ungrounded_findings": [],
+                    }
+                },
+            }),
+            encoding="utf-8",
+        )
+        seg_cached = Segment(
+            id="seg-cached",
+            source="テスト",
+            metadata={"_parr0t_candidate": {"text": "테스트", "generation": 2, "digest": "dig-2"}},
+        )
+        seg_prerefused = Segment(
+            id="seg-preref",
+            source="テスト2",
+            metadata={
+                "_parr0t_candidate": {"text": "테스트2", "generation": 2, "digest": "dig-ref"},
+                "_parr0t_review_state": {
+                    "attempts": [{
+                        "stage": "review-rewrite",
+                        "provider": "native-rewrite",
+                        "model": "opencodex/gpt-6.1-sol:high",
+                        "status": "error",
+                        "operational": None,
+                        "issues": [],
+                    }],
+                    "metadata": {"rewrite_issues": ["meaning"], "rewrite_findings": []},
+                },
+            },
+        )
+        qpath = self.workspace / "rewrite-input.jsonl"
+        qpath.write_text(
+            json.dumps(asdict(seg_cached), ensure_ascii=False)
+            + "\n"
+            + json.dumps(asdict(seg_prerefused), ensure_ascii=False)
+            + "\n",
+            encoding="utf-8",
+        )
+
+        with patch("game_l10n.terminology_guidance._call_sol_json", side_effect=AssertionError("should not call API")):
+            res = filter_rewrite_queues(self.workspace, [qpath])
+        self.assertEqual(res["total_screened"], 0)
+        self.assertEqual(res["skipped_cached"], 1)
+        self.assertEqual(res["skipped_pre_refused"], 1)
+        loaded = load_rewrite_finding_filters(self.workspace)
+        self.assertEqual(loaded["seg-preref"]["filter_verdict"], "refused")
+        self.assertEqual(loaded["seg-preref"]["candidate_generation"], 2)
 
 
 if __name__ == "__main__":

@@ -3774,8 +3774,12 @@ def _next_native_review_route(
         item for item in result.attempts
         if item.candidate_generation == result.candidate_generation
     ]
-    for route in routes:
+    for idx, route in enumerate(routes):
         model = route_models.get(route, "")
+        has_later_alt_model = any(
+            route_models.get(later, "") != model
+            for later in routes[idx + 1:]
+        )
         if any(
             item.provider == route and model and item.model == model
             and item.candidate_generation < result.candidate_generation
@@ -3783,6 +3787,21 @@ def _next_native_review_route(
             and (item.stage in JUDGE_STAGES if stage == "review"
                  else item.stage == stage or item.stage.startswith(stage + "-"))
             for item in result.attempts
+        ):
+            continue
+        if (
+            stage == "review"
+            and model
+            and has_later_alt_model
+            and any(
+                item.model == model
+                and item.stage == "review-rewrite"
+                and item.candidate_generation <= result.candidate_generation
+                and item.operational is not True
+                and item.status in {"error", "refused"}
+                and not item.issues
+                for item in result.attempts
+            )
         ):
             continue
         if model_limits and model in model_limits and (
