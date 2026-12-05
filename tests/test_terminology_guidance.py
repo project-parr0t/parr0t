@@ -272,6 +272,123 @@ class TerminologyGuidanceTests(unittest.TestCase):
         self.assertTrue(readiness["compiled_guidance_present"])
         self.assertEqual(readiness["segments_missing_global_rules_after_compiled_guidance"], 0)
 
+    def test_proper_noun_dictionary_merge_and_promote_with_allowed_variants(self) -> None:
+        (self.workspace / "context").mkdir(parents=True, exist_ok=True)
+        (self.workspace / "context/context-pack.json").write_text(
+            json.dumps(
+                {
+                    "context_mode": "functional",
+                    "terminology_rules": [
+                        "「アリスさん」 -> 앨리스 씨",
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        (self.workspace / "translations").mkdir(parents=True, exist_ok=True)
+        (self.workspace / "translations/sample-v2-approvals.json").write_text(
+            json.dumps(
+                {
+                    "results": [
+                        {"segment_id": "s1", "source": "ミコトと走る", "text": "미코토와 달린다", "acceptance_authority": "reviewer"},
+                        {"segment_id": "s2", "source": "ミコトさんだ", "text": "미코토 님이다", "acceptance_authority": "reviewer"},
+                    ]
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        extracted_fixture = [
+            {
+                "term": "ミコト",
+                "category": "character_name",
+                "canonical_target": "미코토",
+                "allowed_variants": ["미코토 님"],
+                "note": "Protagonist name",
+                "v2_frequency": 2,
+                "tokens": ["ミコト"],
+            }
+        ]
+        with patch("game_l10n.terminology_guidance._extract_proper_nouns_with_sol", return_value=extracted_fixture):
+            res = compile_terminology_guidance(
+                self.workspace,
+                resolve_conflicts_via_sol=False,
+                extract_proper_nouns_via_sol=True,
+                promote_safe_glossary=True,
+            )
+        self.assertEqual(res["proper_nouns_extracted"], 1)
+        self.assertEqual(res["glossary_promoted"], 1)
+        self.assertEqual(res["v2_integrity_regressions"], 0)
+        glossary_data = json.loads((self.workspace / "context/glossary.json").read_text(encoding="utf-8"))
+        self.assertEqual(glossary_data[0]["source"], "ミコト")
+        self.assertEqual(glossary_data[0]["targets"], ["미코토 님"])
+        readiness = audit_review_context_readiness(
+            self.workspace,
+            [Segment("s3", "アリスと話そう"), Segment("s4", "ミコトはどこ？")],
+        )
+        self.assertEqual(readiness["segments_missing_global_rules_after_compiled_guidance"], 0)
+
+    def test_rewrite_guidance_filter_injection_and_instructions(self) -> None:
+        original_fc = {"localization_context": {"terminology_rules": ["既定 -> 기존"]}}
+        rows = [
+            {
+                "target_id": "t1",
+                "segment": {
+                    "id": "t1",
+                    "source": "アリスだ",
+                    "speaker": "",
+                    "scene": "",
+                    "previous": "",
+                    "next": "",
+                    "metadata": {
+                        "parr0t_focused_context": original_fc,
+                        "_parr0t_candidate": {"text": "앨리스야", "generation": 1},
+                    },
+                },
+            },
+            {
+                "target_id": "t2",
+                "segment": {
+                    "id": "t2",
+                    "source": "ボブだ",
+                    "speaker": "",
+                    "scene": "",
+                    "previous": "",
+                    "next": "",
+                    "metadata": {
+                        "parr0t_focused_context": original_fc,
+                        "_parr0t_candidate": {"text": "밥이야", "generation": 1},
+                    },
+                },
+            },
+        ]
+        filters = {
+            "t1": {
+                "filter_verdict": "false_rewrite_keep_candidate",
+                "keep_valid_findings": [],
+                "drop_ungrounded_findings": [{"issue": "terminology", "candidate_span": "앨리스", "instruction": "Rename"}],
+                "drop_reasons": ["ungrounded_proper_noun_rename"],
+                "guidance_note_ko": "기존 표기 유지",
+            },
+            "t2": {
+                "filter_verdict": "keep_all",
+                "keep_valid_findings": [{"issue": "meaning"}],
+                "drop_ungrounded_findings": [],
+                "drop_reasons": [],
+                "guidance_note_ko": "유효 지적",
+            },
+        }
+        encoded = _compact_task_payload(rows, "rewrite", rewrite_filters=filters)
+        parsed = json.loads(encoded)
+        self.assertEqual(parsed["items"][0]["rewrite_guidance_filter"]["filter_verdict"], "false_rewrite_keep_candidate")
+        self.assertNotIn("rewrite_guidance_filter", parsed["items"][1])
+        self.assertEqual(rows[0]["segment"]["metadata"]["parr0t_focused_context"], original_fc)
+
+        rw_instr = _system_instructions("rewrite", {"pass_kind": "rewrite", "language_binding": {"source_language": "ja", "target_language": "ko"}}, findings_required=False)
+        self.assertIn("false_rewrite_keep_candidate", rw_instr)
+        self.assertIn("keep_valid_findings", rw_instr)
+
 
 if __name__ == "__main__":
     unittest.main()

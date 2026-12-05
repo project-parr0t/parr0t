@@ -2656,8 +2656,24 @@ def cmd_compile_terminology_guidance(args: argparse.Namespace) -> int:
         payload = compile_terminology_guidance(
             work_dir,
             resolve_conflicts_via_sol=bool(args.resolve_conflicts_via_sol),
+            extract_proper_nouns_via_sol=bool(args.extract_proper_nouns_via_sol),
             promote_safe_glossary=bool(args.promote_safe_glossary),
         )
+    print(json.dumps(payload, ensure_ascii=False))
+    return 0
+
+
+def cmd_filter_rewrite_queue(args: argparse.Namespace) -> int:
+    from .terminology_guidance import filter_rewrite_queues
+
+    work_dir = Path(args.workspace).resolve()
+    config = load_config(work_dir)
+    require_sdk_activation(work_dir, config)
+    payload = filter_rewrite_queues(
+        work_dir,
+        [Path(p) for p in args.input],
+        max_concurrency=int(args.max_concurrency),
+    )
     print(json.dumps(payload, ensure_ascii=False))
     return 0
 
@@ -6409,9 +6425,19 @@ def build_parser() -> argparse.ArgumentParser:
     )
     compile_guidance.add_argument("--workspace", required=True)
     compile_guidance.add_argument("--resolve-conflicts-via-sol", action="store_true")
+    compile_guidance.add_argument("--extract-proper-nouns-via-sol", action="store_true")
     compile_guidance.add_argument("--promote-safe-glossary", action="store_true")
     compile_guidance.add_argument("--check-only", action="store_true")
     compile_guidance.set_defaults(func=cmd_compile_terminology_guidance)
+
+    filter_rw = sub.add_parser(
+        "filter-rewrite-queue",
+        help="Screen unexecuted rewrite-input.jsonl queues via sol to suppress ungrounded rewrites",
+    )
+    filter_rw.add_argument("--workspace", required=True)
+    filter_rw.add_argument("--input", action="append", required=True)
+    filter_rw.add_argument("--max-concurrency", type=int, default=6)
+    filter_rw.set_defaults(func=cmd_filter_rewrite_queue)
 
     dashboard = sub.add_parser(
         "render-progress-dashboard",

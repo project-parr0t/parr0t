@@ -386,6 +386,10 @@ def _system_instructions(pass_kind: str, manifest: dict[str, Any], *, findings_r
             + "\nRewrite each item's current candidate in segment.metadata._parr0t_candidate.text "
             "to resolve segment.metadata._parr0t_review_state.metadata.rewrite_issues and any "
             "candidate-bound rewrite_findings (and resolve last_rewrite_issues if present). "
+            "If rewrite_guidance_filter is present: when filter_verdict=='false_rewrite_keep_candidate', "
+            "preserve candidate_translation unchanged and return status='success'; when "
+            "filter_verdict=='partial_filter_valid_only', address ONLY keep_valid_findings and ignore "
+            "drop_ungrounded_findings so canonical proper nouns and undefined substitution-slot roles stay intact. "
             "For meaning/omission/addition issues, rederive from segment.source. Resolve any "
             "target_script_absent, target_script_contamination, or target_script_japanese_mixed "
             "risk cleanly into the locked target language while keeping protected tokens intact. "
@@ -426,6 +430,7 @@ def _compact_task_payload(
     *,
     compiled_guidance: dict[str, Any] | None = None,
     glossary: list[Any] | None = None,
+    rewrite_filters: dict[str, dict[str, Any]] | None = None,
 ) -> str:
     """Serialize bound task rows cleanly without dropping or mutating bound context."""
     from .models import Segment
@@ -487,6 +492,19 @@ def _compact_task_payload(
             meta.pop("_parr0t_review_state", None)
         if matched_guidance:
             entry["matched_global_guidance"] = matched_guidance
+        if pass_kind == "rewrite" and rewrite_filters:
+            filt = rewrite_filters.get(row["target_id"])
+            if isinstance(filt, dict) and filt.get("filter_verdict") in {
+                "partial_filter_valid_only",
+                "false_rewrite_keep_candidate",
+            }:
+                entry["rewrite_guidance_filter"] = {
+                    "filter_verdict": filt["filter_verdict"],
+                    "keep_valid_findings": filt.get("keep_valid_findings") or [],
+                    "drop_ungrounded_findings": filt.get("drop_ungrounded_findings") or [],
+                    "drop_reasons": filt.get("drop_reasons") or [],
+                    "guidance_note_ko": filt.get("guidance_note_ko") or "",
+                }
         if meta:
             entry["metadata"] = meta
         items.append(entry)
@@ -517,27 +535,37 @@ class OpenCodexNativeHost:
         self._stream_emitter = PanelStreamEmitter(self.work_dir)
         self._activity = AutoActivityRecorder(self.work_dir)
         self._guidance_lock = threading.Lock()
-        self._guidance_cache: tuple[tuple[float | None, float | None], dict[str, Any] | None, list[Any]] | None = None
+        self._guidance_cache: tuple[
+            tuple[float | None, float | None, float | None],
+            dict[str, Any] | None,
+            list[Any],
+            dict[str, dict[str, Any]],
+        ] | None = None
 
-    def _workspace_guidance(self) -> tuple[dict[str, Any] | None, list[Any]]:
+    def _workspace_guidance(self) -> tuple[dict[str, Any] | None, list[Any], dict[str, dict[str, Any]]]:
         from .terminology_guidance import (
             COMPILED_GUIDANCE_RELATIVE,
+            REWRITE_FILTERS_RELATIVE,
             load_compiled_guidance,
+            load_rewrite_finding_filters,
             load_workspace_glossary,
         )
 
         cpath = self.work_dir / COMPILED_GUIDANCE_RELATIVE
         gpath = self.work_dir / "context" / "glossary.json"
+        fpath = self.work_dir / REWRITE_FILTERS_RELATIVE
         cmtime = cpath.stat().st_mtime if cpath.is_file() else None
         gmtime = gpath.stat().st_mtime if gpath.is_file() else None
-        sig = (cmtime, gmtime)
+        fmtime = fpath.stat().st_mtime if fpath.is_file() else None
+        sig = (cmtime, gmtime, fmtime)
         with self._guidance_lock:
             if self._guidance_cache is not None and self._guidance_cache[0] == sig:
-                return self._guidance_cache[1], self._guidance_cache[2]
+                return self._guidance_cache[1], self._guidance_cache[2], self._guidance_cache[3]
             compiled = load_compiled_guidance(self.work_dir)
             glossary = load_workspace_glossary(self.work_dir)
-            self._guidance_cache = (sig, compiled, glossary)
-            return compiled, glossary
+            rw_filters = load_rewrite_finding_filters(self.work_dir)
+            self._guidance_cache = (sig, compiled, glossary, rw_filters)
+            return compiled, glossary, rw_filters
 
     def _effective_model_limit(self, model: str, *, default: int | None = None) -> int:
         fallback = default if default is not None else self.max_workers
@@ -1137,12 +1165,13 @@ class OpenCodexNativeHost:
         system = _system_instructions(pass_kind, manifest, findings_required=findings_required)
         schema = _batch_schema(pass_kind, findings_required=findings_required)
         schema_name = f"parr0t_native_{pass_kind}_batch"
-        compiled_guidance, glossary = self._workspace_guidance()
+        compiled_guidance, glossary, rw_filters = self._workspace_guidance()
         user = _compact_task_payload(
             batch_rows,
             pass_kind,
             compiled_guidance=compiled_guidance,
             glossary=glossary,
+            rewrite_filters=rw_filters,
         )
 
         def make_terminal_rows(status: str) -> dict[str, dict[str, Any]]:

@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict
 from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
 import re
+import time
 from typing import Any, Iterable
 import urllib.error
 import urllib.request
@@ -17,6 +19,8 @@ from .validators import applicable_glossary_entries, validate_integrity
 
 COMPILED_GUIDANCE_SCHEMA = "parr0t.compiled-terminology-guidance.v1"
 COMPILED_GUIDANCE_RELATIVE = "context/compiled-terminology-guidance.json"
+REWRITE_FILTERS_SCHEMA = "parr0t.rewrite-finding-filters.v1"
+REWRITE_FILTERS_RELATIVE = "context/rewrite-finding-filters.json"
 SUBAGENT_WORKER_CONTRACT_SCHEMA = "parr0t.subagent-worker-contract.v1"
 
 _KATAKANA_RE = re.compile(r"[\u30a0-\u30ffー]{2,16}")
@@ -253,6 +257,21 @@ def load_compiled_guidance(work_dir: Path) -> dict[str, Any] | None:
     except Exception:
         return None
     return prepare_compiled_guidance_index(raw)
+
+
+def load_rewrite_finding_filters(work_dir: Path) -> dict[str, dict[str, Any]]:
+    """Load pre-rewrite screening verdicts keyed by ``target_id`` if present."""
+    path = work_dir / REWRITE_FILTERS_RELATIVE
+    if not path.is_file():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8-sig"))
+    except Exception:
+        return {}
+    if not isinstance(raw, dict) or raw.get("schema") != REWRITE_FILTERS_SCHEMA:
+        return {}
+    filters = raw.get("filters_by_target_id")
+    return filters if isinstance(filters, dict) else {}
 
 
 def match_guidance_for_segment(
@@ -515,10 +534,32 @@ def audit_review_context_readiness(
 
     raw_term_rules: list[str] = list(cp.get("terminology_rules") or ())
     norm_rules = normalize_context_pack_terminology_rules(raw_term_rules)
-    rule_by_tok: dict[str, list[str]] = defaultdict(list)
-    for entry in norm_rules["canonical_rules"]:
-        for tok in entry["tokens"]:
-            rule_by_tok[tok].append(entry["rule"])
+    effective_canonical = (
+        list(compiled.get("canonical_rules") or ())
+        if compiled is not None
+        else list(norm_rules["canonical_rules"])
+    )
+    if compiled is not None:
+        for citem in compiled.get("conflicts") or ():
+            if isinstance(citem, dict) and citem.get("status") == "resolved" and citem.get("resolved_rule"):
+                effective_canonical.append({
+                    "lhs": str(citem["lhs"]),
+                    "rule": str(citem["resolved_rule"]),
+                    "tokens": list(citem.get("tokens") or sorted(extract_entity_tokens(str(citem["lhs"])))),
+                })
+
+    cand_by_tok: dict[str, list[tuple[str, str]]] = defaultdict(list)
+    lhs_rules: list[tuple[str, str]] = []
+    for entry in effective_canonical:
+        if not isinstance(entry, dict) or not entry.get("lhs") or not entry.get("rule"):
+            continue
+        lhs = str(entry["lhs"])
+        rule = str(entry["rule"])
+        toks = entry.get("tokens") or sorted(extract_entity_tokens(lhs))
+        for tok in toks:
+            cand_by_tok[tok].append((lhs, rule))
+        if len(lhs) >= 2:
+            lhs_rules.append((lhs, rule))
 
     empty_sp_sc = 0
     dialogue_shaped_empty = 0
@@ -534,8 +575,13 @@ def audit_review_context_readiness(
         src_ent = extract_entity_tokens(combined)
         matched_raw: set[str] = set()
         for tok in src_ent:
-            for r in rule_by_tok.get(tok, ()):
-                matched_raw.add(r)
+            for lhs, r in cand_by_tok.get(tok, ()):
+                if lhs in combined:
+                    matched_raw.add(r)
+        if not matched_raw:
+            for lhs, r in lhs_rules:
+                if lhs in combined:
+                    matched_raw.add(r)
         if not matched_raw:
             continue
         with_global_match += 1
@@ -583,7 +629,7 @@ def audit_review_context_readiness(
         "glossary_entries_count": len(glossary),
         "characters_entries_count": chars_count,
         "compiled_guidance_present": compiled is not None,
-        "compiled_canonical_rules": len(norm_rules["canonical_rules"]),
+        "compiled_canonical_rules": len(effective_canonical),
         "compiled_unresolved_conflicts": (
             sum(1 for c in (compiled.get("conflicts") or ()) if c.get("status") != "resolved")
             if compiled is not None
@@ -625,6 +671,7 @@ def _call_sol_json(
     user_payload: dict[str, Any],
     schema_name: str,
     schema: dict[str, Any],
+    retries: int = 3,
 ) -> dict[str, Any]:
     body = json.dumps(
         {
@@ -644,18 +691,54 @@ def _call_sol_json(
         },
         ensure_ascii=False,
     ).encode("utf-8")
-    req = urllib.request.Request(endpoint + "/responses", data=body, headers=headers, method="POST")
-    with urllib.request.urlopen(req, timeout=300.0) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-    parts: list[str] = []
-    for item in data.get("output") or ():
-        if isinstance(item, dict) and item.get("type") == "message":
-            for part in item.get("content") or ():
-                if isinstance(part, dict) and part.get("type") == "output_text" and isinstance(part.get("text"), str):
-                    parts.append(part["text"])
-    if not parts:
-        raise ValueError("E_COMPILED_GUIDANCE_SOL_EMPTY")
-    return json.loads("".join(parts))
+    delay = 2.0
+    for attempt in range(retries + 1):
+        req = urllib.request.Request(endpoint + "/responses", data=body, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=300.0) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            if exc.code in {408, 429, 500, 502, 503, 504} and attempt < retries:
+                time.sleep(delay)
+                delay = min(16.0, delay * 2.0)
+                continue
+            err_body = ""
+            try:
+                err_body = exc.read().decode("utf-8", errors="replace")[:200]
+            except Exception:
+                pass
+            raise ValueError(f"E_SOL_HTTP_{exc.code}: {err_body}") from None
+        except Exception as exc:
+            if attempt < retries:
+                time.sleep(delay)
+                delay = min(16.0, delay * 2.0)
+                continue
+            raise ValueError(f"E_SOL_TRANSPORT: {exc}") from None
+
+        status = data.get("status")
+        if status in ("incomplete", "failed", "cancelled"):
+            details = data.get("incomplete_details") or data.get("error") or {}
+            reason = details.get("reason") or details.get("code") or status
+            if reason == "content_filter":
+                return {"_refused": True}
+            raise ValueError(f"E_COMPILED_GUIDANCE_SOL_{str(reason).upper()}")
+
+        parts: list[str] = []
+        refused = False
+        for item in data.get("output") or ():
+            if isinstance(item, dict) and item.get("type") == "message":
+                for part in item.get("content") or ():
+                    if isinstance(part, dict):
+                        if part.get("type") == "refusal":
+                            refused = True
+                        elif part.get("type") == "output_text" and isinstance(part.get("text"), str):
+                            parts.append(part["text"])
+        if refused and not parts:
+            return {"_refused": True}
+        if not parts:
+            raise ValueError("E_COMPILED_GUIDANCE_SOL_EMPTY")
+        return json.loads("".join(parts))
+    raise ValueError("E_COMPILED_GUIDANCE_SOL_RETRY_EXHAUSTED")
 
 
 def _resolve_conflicts_with_sol(
@@ -839,10 +922,158 @@ def _is_promotable_proper_noun_candidate(lhs: str, rhs: str) -> bool:
     return False
 
 
+def _extract_proper_nouns_with_sol(
+    work_dir: Path,
+    v2_rows: list[dict[str, Any]],
+    freeform_rules: list[str],
+    existing_lhs: set[str],
+    *,
+    max_terms: int = 300,
+    max_concurrency: int = 6,
+) -> list[dict[str, Any]]:
+    """Extract canonical proper-noun / honorific dictionary entries from v2 approvals + freeform rules."""
+    endpoint, headers = _resolve_opencodex_endpoint(work_dir)
+    v2_by_tok: dict[str, list[dict[str, str]]] = defaultdict(list)
+    v2_freq: Counter[str] = Counter()
+    for row in v2_rows:
+        toks = extract_entity_tokens(row["source"])
+        for tok in toks:
+            v2_freq[tok] += 1
+            if len(v2_by_tok[tok]) < 8:
+                v2_by_tok[tok].append({"source": row["source"], "approved_target": row["text"]})
+
+    free_by_tok: dict[str, list[str]] = defaultdict(list)
+    free_freq: Counter[str] = Counter()
+    for rule in freeform_rules:
+        if not isinstance(rule, str):
+            continue
+        for tok in extract_entity_tokens(rule):
+            free_freq[tok] += 1
+            if len(free_by_tok[tok]) < 4:
+                free_by_tok[tok].append(rule)
+
+    all_toks = set(v2_freq) | set(free_freq)
+    candidates = [
+        tok
+        for tok in all_toks
+        if tok not in existing_lhs
+        and len(tok) >= 2
+        and (v2_freq[tok] >= 3 or free_freq[tok] >= 2)
+    ]
+    candidates.sort(key=lambda t: (-v2_freq[t], -free_freq[t], t))
+    candidates = candidates[:max_terms]
+    if not candidates:
+        return []
+
+    term_schema = {
+        "type": "object",
+        "properties": {
+            "entries": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "term": {"type": "string"},
+                        "category": {
+                            "type": "string",
+                            "enum": [
+                                "character_name",
+                                "place_or_org",
+                                "skill_or_item",
+                                "honorific_or_address",
+                                "common_skip",
+                            ],
+                        },
+                        "canonical_target": {"type": "string"},
+                        "allowed_variants": {"type": "array", "items": {"type": "string"}},
+                        "note": {"type": "string"},
+                    },
+                    "required": ["term", "category", "canonical_target", "allowed_variants", "note"],
+                    "additionalProperties": False,
+                },
+            }
+        },
+        "required": ["entries"],
+        "additionalProperties": False,
+    }
+    instructions = (
+        "You are gpt-6.1-sol compiling an authoritative Japanese->Korean proper-noun & honorific dictionary "
+        "strictly from attested v2_approved_samples and matching_freeform_rules. "
+        "For each term: classify it as character_name, place_or_org, skill_or_item, honorific_or_address, or common_skip "
+        "(use common_skip for ordinary loanwords, onomatopoeia, adverbs, incomplete katakana fragments, or ambiguous substrings). "
+        "Preserve exact established spellings in canonical_target and list valid inflected/contextual renderings seen in v2 samples "
+        "inside allowed_variants. Never invent unseen names or spellings."
+    )
+
+    batches = [candidates[i : i + 20] for i in range(0, len(candidates), 20)]
+
+    def run_batch(chunk: list[str]) -> list[dict[str, Any]]:
+        payload = {
+            "terms": [
+                {
+                    "term": tok,
+                    "v2_frequency": v2_freq[tok],
+                    "freeform_rule_frequency": free_freq[tok],
+                    "v2_approved_samples": v2_by_tok.get(tok, []),
+                    "matching_freeform_rules": free_by_tok.get(tok, []),
+                }
+                for tok in chunk
+            ]
+        }
+        try:
+            resp = _call_sol_json(
+                endpoint,
+                headers,
+                instructions=instructions,
+                user_payload=payload,
+                schema_name="proper_noun_dictionary_batch",
+                schema=term_schema,
+            )
+            if resp.get("_refused") or not isinstance(resp.get("entries"), list):
+                raise ValueError("refused_or_malformed")
+            return resp["entries"]
+        except Exception:
+            if len(chunk) > 1:
+                mid = len(chunk) // 2
+                return run_batch(chunk[:mid]) + run_batch(chunk[mid:])
+            return []
+
+    extracted: list[dict[str, Any]] = []
+    with ThreadPoolExecutor(max_workers=max(1, max_concurrency)) as pool:
+        for entries in pool.map(run_batch, batches):
+            for ent in entries:
+                if not isinstance(ent, dict):
+                    continue
+                cat = ent.get("category")
+                term = str(ent.get("term") or "").strip()
+                tgt = str(ent.get("canonical_target") or "").strip()
+                if not term or not tgt or cat == "common_skip":
+                    continue
+                alts = []
+                seen_a = {tgt}
+                for a in ent.get("allowed_variants") or ():
+                    sa = str(a).strip()
+                    if sa and sa not in seen_a:
+                        seen_a.add(sa)
+                        alts.append(sa)
+                extracted.append({
+                    "term": term,
+                    "category": cat,
+                    "canonical_target": tgt,
+                    "allowed_variants": alts,
+                    "note": str(ent.get("note") or ""),
+                    "v2_frequency": int(v2_freq.get(term, 0)),
+                    "tokens": sorted(extract_entity_tokens(term) or {term}),
+                })
+    extracted.sort(key=lambda e: (-e["v2_frequency"], e["term"]))
+    return extracted
+
+
 def compile_terminology_guidance(
     work_dir: Path,
     *,
     resolve_conflicts_via_sol: bool = False,
+    extract_proper_nouns_via_sol: bool = False,
     promote_safe_glossary: bool = False,
 ) -> dict[str, Any]:
     """Compile normalized global terminology & slot definitions into ``context/compiled-terminology-guidance.json``.
@@ -865,15 +1096,59 @@ def compile_terminology_guidance(
     if resolve_conflicts_via_sol:
         conflicts, slots = _resolve_conflicts_with_sol(work_dir, conflicts, slots, v2_rows, segments)
 
+    canonical_rules = list(norm["canonical_rules"])
+    existing_lhs = {str(e["lhs"]) for e in canonical_rules} | {str(c["lhs"]) for c in conflicts}
+    proper_noun_dict: list[dict[str, Any]] = []
+    if extract_proper_nouns_via_sol:
+        proper_noun_dict = _extract_proper_nouns_with_sol(
+            work_dir,
+            v2_rows,
+            norm["freeform_rules"],
+            existing_lhs,
+        )
+        for item in proper_noun_dict:
+            lhs = item["term"]
+            if lhs in existing_lhs:
+                continue
+            existing_lhs.add(lhs)
+            alts = item.get("allowed_variants") or []
+            suffix = f" (허용 변형: {', '.join(alts)})" if alts else ""
+            canonical_rules.append({
+                "lhs": lhs,
+                "rhs": item["canonical_target"],
+                "rule": f"{lhs} -> {item['canonical_target']}{suffix}",
+                "tokens": item["tokens"],
+                "source_kind": f"sol_extracted:{item['category']}",
+            })
+    else:
+        prior = load_compiled_guidance(work_dir)
+        if prior and isinstance(prior.get("proper_noun_dictionary"), list):
+            proper_noun_dict = list(prior["proper_noun_dictionary"])
+            for item in proper_noun_dict:
+                lhs = str(item.get("term") or "")
+                tgt = str(item.get("canonical_target") or "")
+                if lhs and tgt and lhs not in existing_lhs:
+                    existing_lhs.add(lhs)
+                    alts = [str(a) for a in (item.get("allowed_variants") or ()) if a]
+                    suffix = f" (허용 변형: {', '.join(alts)})" if alts else ""
+                    canonical_rules.append({
+                        "lhs": lhs,
+                        "rhs": tgt,
+                        "rule": f"{lhs} -> {tgt}{suffix}",
+                        "tokens": list(item.get("tokens") or sorted(extract_entity_tokens(lhs) or {lhs})),
+                        "source_kind": f"sol_extracted:{item.get('category', 'proper_noun')}",
+                    })
+
     compiled = {
         "schema": COMPILED_GUIDANCE_SCHEMA,
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
         "input_rule_count": norm["input_rule_count"],
         "dedup_rule_count": norm["dedup_rule_count"],
-        "canonical_rules": norm["canonical_rules"],
+        "canonical_rules": canonical_rules,
         "conflicts": conflicts,
         "freeform_rules": norm["freeform_rules"],
         "slot_definitions": slots,
+        "proper_noun_dictionary": proper_noun_dict,
     }
     _atomic_write_json(work_dir / COMPILED_GUIDANCE_RELATIVE, compiled)
 
@@ -891,18 +1166,18 @@ def compile_terminology_guidance(
             )
             for row in v2_rows
         ]
-        # Baseline existing glossary issues (only consider candidates that introduce ZERO new issues)
         baseline_fail_ids = {
             seg.id
             for seg, txt in v2_pairs
             if validate_integrity(seg, txt, existing_glossary)
         }
-        existing_sources = {g.source for g in existing_glossary}
+        seen_cand_sources = {g.source for g in existing_glossary}
         candidates: list[GlossaryEntry] = []
         for entry in norm["canonical_rules"]:
             lhs, rhs = entry["lhs"], entry["rhs"]
-            if lhs in existing_sources or not _is_promotable_proper_noun_candidate(lhs, rhs):
+            if lhs in seen_cand_sources or not _is_promotable_proper_noun_candidate(lhs, rhs):
                 continue
+            seen_cand_sources.add(lhs)
             candidates.append(
                 GlossaryEntry(
                     source=lhs,
@@ -918,14 +1193,32 @@ def compile_terminology_guidance(
             lhs = str(citem.get("lhs") or "")
             rhs = str(citem.get("canonical_target") or "")
             alts = tuple(str(x) for x in (citem.get("allowed_variants") or ()) if isinstance(x, str) and x)
-            if lhs in existing_sources or not _is_promotable_proper_noun_candidate(lhs, rhs):
+            if lhs in seen_cand_sources or not _is_promotable_proper_noun_candidate(lhs, rhs):
                 continue
+            seen_cand_sources.add(lhs)
             candidates.append(
                 GlossaryEntry(
                     source=lhs,
                     target=rhs,
                     targets=alts,
                     note="Promoted from sol-adjudicated context-pack terminology rule (verified 0 v2 regressions)",
+                    authority="project_glossary",
+                    source_language=default_source_lang,
+                )
+            )
+        for pitem in proper_noun_dict:
+            lhs = str(pitem.get("term") or "")
+            rhs = str(pitem.get("canonical_target") or "")
+            alts = tuple(str(x) for x in (pitem.get("allowed_variants") or ()) if isinstance(x, str) and x)
+            if lhs in seen_cand_sources or not _is_promotable_proper_noun_candidate(lhs, rhs):
+                continue
+            seen_cand_sources.add(lhs)
+            candidates.append(
+                GlossaryEntry(
+                    source=lhs,
+                    target=rhs,
+                    targets=alts,
+                    note=f"Promoted from sol-extracted {pitem.get('category', 'proper_noun')} dictionary (verified 0 v2 regressions)",
                     authority="project_glossary",
                     source_language=default_source_lang,
                 )
@@ -957,23 +1250,264 @@ def compile_terminology_guidance(
             _atomic_write_json(gpath, [asdict(g) for g in accepted_entries])
 
     readiness = audit_review_context_readiness(work_dir, segments)
+    cat_counts = Counter(str(item.get("category") or "other") for item in proper_noun_dict)
     return {
         "schema": COMPILED_GUIDANCE_SCHEMA,
         "artifact": COMPILED_GUIDANCE_RELATIVE,
         "input_rule_count": norm["input_rule_count"],
         "dedup_rule_count": norm["dedup_rule_count"],
-        "canonical_rules_count": len(norm["canonical_rules"]),
+        "canonical_rules_count": len(canonical_rules),
         "conflicts_total": len(conflicts),
         "conflicts_resolved": sum(1 for c in conflicts if c.get("status") == "resolved"),
         "conflicts_context_dependent": sum(1 for c in conflicts if c.get("status") == "context_dependent"),
         "conflicts_unresolved": sum(1 for c in conflicts if c.get("status") not in ("resolved", "context_dependent")),
         "freeform_rules_count": len(norm["freeform_rules"]),
+        "proper_nouns_extracted": len(proper_noun_dict),
+        "proper_noun_categories": dict(cat_counts),
         "slot_definitions_count": len(slots),
         "v2_rows_checked": len(v2_rows),
         "glossary_promoted": promoted_count,
         "glossary_rejected_for_v2_compat": rejected_candidates,
         "v2_integrity_regressions": v2_regressions,
         "readiness": readiness,
+    }
+
+
+def filter_rewrite_queues(
+    work_dir: Path,
+    queue_paths: list[Path],
+    *,
+    max_concurrency: int = 6,
+) -> dict[str, Any]:
+    """Screen unexecuted ``rewrite-input.jsonl`` queues with ``gpt-6.1-sol:high`` to suppress ungrounded rewrites."""
+    work_dir = work_dir.resolve()
+    endpoint, headers = _resolve_opencodex_endpoint(work_dir)
+    compiled = load_compiled_guidance(work_dir)
+    glossary = load_workspace_glossary(work_dir)
+    v2_rows = _load_v2_approved_rows(work_dir)
+
+    v2_by_tok: dict[str, list[dict[str, str]]] = defaultdict(list)
+    for row in v2_rows:
+        for tok in extract_terminology_tokens(row["source"]):
+            if len(v2_by_tok[tok]) < 12:
+                v2_by_tok[tok].append({"source": row["source"], "approved_target": row["text"]})
+
+    all_items: list[dict[str, Any]] = []
+    per_queue_counts: dict[str, Counter[str]] = {}
+    for qpath in queue_paths:
+        qp = (work_dir / qpath).resolve() if not qpath.is_absolute() else qpath.resolve()
+        qp.relative_to(work_dir)
+        qlabel = qp.relative_to(work_dir).as_posix()
+        per_queue_counts[qlabel] = Counter()
+        for line in qp.read_text(encoding="utf-8-sig").splitlines():
+            if not line.strip():
+                continue
+            seg_dict = json.loads(line)
+            seg = Segment(**seg_dict)
+            meta = seg.metadata
+            cand_text = str((meta.get("_parr0t_candidate") or {}).get("text") or "")
+            rs_meta = (meta.get("_parr0t_review_state") or {}).get("metadata") or {}
+            rw_issues = list(rs_meta.get("rewrite_issues") or ())
+            rw_findings = list(rs_meta.get("rewrite_findings") or ())
+            local_fc = meta.get("parr0t_focused_context") or {}
+            local_rules = list(((local_fc.get("localization_context") or {}).get("terminology_rules") or ()))
+            matched_global = match_guidance_for_segment(seg, compiled_guidance=compiled, glossary=glossary)
+
+            seen_v2 = {seg.source}
+            v2_comps: list[dict[str, str]] = []
+            for tok in sorted(extract_terminology_tokens(f"{seg.previous}\n{seg.source}\n{seg.next}")):
+                for comp in v2_by_tok.get(tok, ()):
+                    if comp["source"] in seen_v2:
+                        continue
+                    seen_v2.add(comp["source"])
+                    v2_comps.append(comp)
+                    if len(v2_comps) >= 6:
+                        break
+                if len(v2_comps) >= 6:
+                    break
+
+            all_items.append({
+                "idx": len(all_items),
+                "queue": qlabel,
+                "target_id": seg.id,
+                "source": seg.source,
+                "previous": seg.previous,
+                "next": seg.next,
+                "candidate_translation": cand_text,
+                "rewrite_issues": rw_issues,
+                "rewrite_findings": rw_findings,
+                "local_terminology_rules": local_rules,
+                "matched_global_guidance": matched_global,
+                "v2_comparators": v2_comps,
+            })
+
+    drop_reason_enum = [
+        "ungrounded_proper_noun_rename",
+        "speculative_slot_identity_or_possessive",
+        "contradicts_compiled_guidance_or_v2",
+        "conflicting_fragment_rule",
+        "optional_style_preference",
+        "other",
+    ]
+    filter_schema = {
+        "type": "object",
+        "properties": {
+            "decisions": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "idx": {"type": "integer"},
+                        "filter_verdict": {
+                            "type": "string",
+                            "enum": [
+                                "keep_all",
+                                "partial_filter_valid_only",
+                                "false_rewrite_keep_candidate",
+                                "refused",
+                            ],
+                        },
+                        "keep_finding_indices": {"type": "array", "items": {"type": "integer"}},
+                        "drop_finding_indices": {"type": "array", "items": {"type": "integer"}},
+                        "drop_reasons": {
+                            "type": "array",
+                            "items": {"type": "string", "enum": drop_reason_enum},
+                        },
+                        "guidance_note_ko": {"type": "string"},
+                    },
+                    "required": [
+                        "idx",
+                        "filter_verdict",
+                        "keep_finding_indices",
+                        "drop_finding_indices",
+                        "drop_reasons",
+                        "guidance_note_ko",
+                    ],
+                    "additionalProperties": False,
+                },
+            }
+        },
+        "required": ["decisions"],
+        "additionalProperties": False,
+    }
+    instructions = (
+        "You are gpt-6.1-sol performing pre-rewrite finding screening to stop ungrounded proper-noun renames, "
+        "speculative undefined-slot identity/possessive edits, conflicting-fragment rule enforcement, and unnecessary "
+        "stylistic rewrites BEFORE rewriters run. "
+        "For each item, examine rewrite_findings (0-indexed) against source, previous/next, candidate_translation, "
+        "matched_global_guidance (authoritative compiled glossary/rules/slot definitions/conflict warnings), and v2_comparators:\n"
+        "- Classify each finding index into keep_finding_indices (genuine meaning/role inversion, omission, concrete token/formatting error, "
+        "or violation of an attested non-conflicting rule) or drop_finding_indices (ungrounded proper-noun rename contradicting matched_global_guidance/v2, "
+        "guessing a character/possessive role on an undefined substitution slot, conflicting fragment rule, or optional style preference).\n"
+        "- Set filter_verdict='keep_all' if all findings are valid; 'partial_filter_valid_only' if some should be kept and some dropped; "
+        "'false_rewrite_keep_candidate' if ALL findings should be dropped and candidate_translation is acceptable.\n"
+        "- Keep guidance_note_ko concise and strictly grounded in valid kept findings (or state why candidate should stay unchanged)."
+    )
+
+    batches = [all_items[i : i + 10] for i in range(0, len(all_items), 10)]
+
+    def run_filter_batch(chunk: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        payload = {
+            "items": [
+                {
+                    "idx": it["idx"],
+                    "source": it["source"],
+                    "previous": it["previous"],
+                    "next": it["next"],
+                    "candidate_translation": it["candidate_translation"],
+                    "rewrite_issues": it["rewrite_issues"],
+                    "rewrite_findings": it["rewrite_findings"],
+                    "local_terminology_rules": it["local_terminology_rules"],
+                    "matched_global_guidance": it["matched_global_guidance"],
+                    "v2_comparators": it["v2_comparators"],
+                }
+                for it in chunk
+            ]
+        }
+        try:
+            resp = _call_sol_json(
+                endpoint,
+                headers,
+                instructions=instructions,
+                user_payload=payload,
+                schema_name="rewrite_queue_filter_batch",
+                schema=filter_schema,
+            )
+            if resp.get("_refused") or not isinstance(resp.get("decisions"), list):
+                raise ValueError("refused_or_malformed")
+            return resp["decisions"]
+        except Exception:
+            if len(chunk) > 1:
+                out: list[dict[str, Any]] = []
+                for single in chunk:
+                    out.extend(run_filter_batch([single]))
+                return out
+            it = chunk[0]
+            return [{
+                "idx": it["idx"],
+                "filter_verdict": "refused",
+                "keep_finding_indices": list(range(len(it["rewrite_findings"]))),
+                "drop_finding_indices": [],
+                "drop_reasons": [],
+                "guidance_note_ko": "스크리닝 거절/오류로 기존 지시 유지",
+            }]
+
+    decisions_by_idx: dict[int, dict[str, Any]] = {}
+    with ThreadPoolExecutor(max_workers=max(1, max_concurrency)) as pool:
+        futs = [pool.submit(run_filter_batch, b) for b in batches]
+        for fut in as_completed(futs):
+            for dec in fut.result():
+                decisions_by_idx[int(dec["idx"])] = dec
+
+    filters_by_target_id: dict[str, dict[str, Any]] = {}
+    drop_reasons_hist: Counter[str] = Counter()
+    overall_counts: Counter[str] = Counter()
+    for it in all_items:
+        idx = it["idx"]
+        dec = decisions_by_idx.get(idx) or {
+            "filter_verdict": "refused",
+            "keep_finding_indices": list(range(len(it["rewrite_findings"]))),
+            "drop_finding_indices": [],
+            "drop_reasons": [],
+            "guidance_note_ko": "스크리닝 누락으로 기존 지시 유지",
+        }
+        fv = str(dec["filter_verdict"])
+        findings = it["rewrite_findings"]
+        keep_idx = [int(i) for i in (dec.get("keep_finding_indices") or ()) if isinstance(i, int) and 0 <= i < len(findings)]
+        drop_idx = [int(i) for i in (dec.get("drop_finding_indices") or ()) if isinstance(i, int) and 0 <= i < len(findings)]
+        reasons = [str(r) for r in (dec.get("drop_reasons") or ())]
+        filters_by_target_id[it["target_id"]] = {
+            "filter_verdict": fv,
+            "keep_finding_indices": keep_idx,
+            "drop_finding_indices": drop_idx,
+            "keep_valid_findings": [findings[i] for i in keep_idx],
+            "drop_ungrounded_findings": [findings[i] for i in drop_idx],
+            "drop_reasons": reasons,
+            "guidance_note_ko": str(dec.get("guidance_note_ko") or ""),
+            "queue": it["queue"],
+        }
+        overall_counts[fv] += 1
+        per_queue_counts[it["queue"]][fv] += 1
+        for dr in reasons:
+            drop_reasons_hist[dr] += 1
+
+    merged_filters = load_rewrite_finding_filters(work_dir)
+    merged_filters.update(filters_by_target_id)
+    _atomic_write_json(
+        work_dir / REWRITE_FILTERS_RELATIVE,
+        {
+            "schema": REWRITE_FILTERS_SCHEMA,
+            "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+            "filters_by_target_id": merged_filters,
+        },
+    )
+    return {
+        "schema": REWRITE_FILTERS_SCHEMA,
+        "artifact": REWRITE_FILTERS_RELATIVE,
+        "total_screened": len(all_items),
+        "verdict_counts": dict(overall_counts),
+        "drop_reasons": dict(drop_reasons_hist),
+        "per_queue": {k: dict(v) for k, v in per_queue_counts.items()},
     }
 
 
@@ -992,6 +1526,7 @@ def build_subagent_worker_contract(
     system_instructions = _system_instructions(pass_kind, manifest, findings_required=findings_required)
     compiled = load_compiled_guidance(work_dir)
     glossary = load_workspace_glossary(work_dir)
+    rw_filters = load_rewrite_finding_filters(work_dir) if pass_kind == "rewrite" else {}
 
     segments: list[Segment] = []
     per_task_guidance: dict[str, dict[str, dict[str, Any]]] = {}
@@ -1011,9 +1546,25 @@ def build_subagent_worker_contract(
                 continue
             seg = Segment(**seg_dict)
             segments.append(seg)
+            entry_g: dict[str, Any] = {}
             matched = match_guidance_for_segment(seg, compiled_guidance=compiled, glossary=glossary)
             if matched:
-                task_map[row["target_id"]] = matched
+                entry_g.update(matched)
+            if pass_kind == "rewrite":
+                filt = rw_filters.get(row["target_id"])
+                if isinstance(filt, dict) and filt.get("filter_verdict") in {
+                    "partial_filter_valid_only",
+                    "false_rewrite_keep_candidate",
+                }:
+                    entry_g["rewrite_guidance_filter"] = {
+                        "filter_verdict": filt["filter_verdict"],
+                        "keep_valid_findings": filt.get("keep_valid_findings") or [],
+                        "drop_ungrounded_findings": filt.get("drop_ungrounded_findings") or [],
+                        "drop_reasons": filt.get("drop_reasons") or [],
+                        "guidance_note_ko": filt.get("guidance_note_ko") or "",
+                    }
+            if entry_g:
+                task_map[row["target_id"]] = entry_g
         if task_map:
             per_task_guidance[task["file"]] = task_map
 
