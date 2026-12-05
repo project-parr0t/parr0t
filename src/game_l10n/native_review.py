@@ -1738,7 +1738,7 @@ def collect_locked_reviewed_text(
         "result_sha256": result_digest,
         "reviewed": len(rows) - len(drafts),
     }
-    if include_current_safe_drafts:
+    if include_current_safe_drafts or propagate_by_source:
         binding["current_snapshot"] = True
         if reuse_exact_context or prior_packages or pending_output is not None:
             binding["require_selected_files"] = True

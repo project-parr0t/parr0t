@@ -1398,8 +1398,11 @@ class NativeReviewTests(unittest.TestCase):
                 self.assertEqual((summary["reviewed"], summary["propagated_by_source"], summary["accepted_unreviewed"]),
                                  (1, 2, 2))
                 binding = json.loads((root / "deliver/propagated.binding.json").read_bytes())
+                self.assertTrue(binding["current_snapshot"])
                 self.assertEqual(binding["user_accepted"], 2)
                 self.assertTrue((root / binding["acceptance_receipt"]["path"]).is_file())
+                from game_l10n.data_plane_task import _reviewed_package_binding
+                self.assertEqual(_reviewed_package_binding(root, root / "deliver/propagated.binding.json")["user_accepted"], 2)
                 written = [(r.segment_id, r.status, r.acceptance_authority, r.text)
                            for r in read_translation_results(root / "deliver/propagated.json")]
                 self.assertEqual(written, [
