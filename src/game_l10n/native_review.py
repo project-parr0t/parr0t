@@ -4692,6 +4692,10 @@ def collect_native_rewrite(
         if valid:
             LocalizationOrchestrator._set_candidate(result, row["text"])
             result.text = row["text"]
+            while _review_approval_state(
+                work_dir, result, segment=segment, match_result=False
+            )[0] in {"legacy_context_held", "context_mismatch_held"}:
+                result.candidate_generation += 1
             result.metadata["review_tier"] = "strong_pending"
             result.metadata["native_confirmation_pending"] = True
             rewritten_candidate = {

@@ -13,7 +13,7 @@ from game_l10n.native_review import (
     CANDIDATE_METADATA_KEY, _HELD_APPROVAL_CONFIRMATION, _approval_context,
     _bound_result, _issue_review_queue, _pending_segment, _review_approval_path,
     _review_approval_state, audit_review_approval_provenance, collect_native_review,
-    measure_delivery_candidate_coverage,
+    collect_native_rewrite, measure_delivery_candidate_coverage,
 )
 from game_l10n.native_pass import import_native_wave, native_control_step
 from game_l10n.native_runtime import configure_native_runtime
@@ -379,5 +379,121 @@ class HeldApprovalTests(unittest.TestCase):
             tasks = root / result["operations"][0]["output"]
             prepare_native_tasks(root, queue, pending, tasks, pass_kind="review", review_tier="strong",
                                  route_binding={"provider": "native-fixture", "model": "fixture/reviewer", "attempt": 1})
+
+    def test_collect_native_rewrite_skips_colliding_v1_receipts_only(self):
+        from game_l10n.native_review import _lock_review_approvals, _review_queue_parents
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            establish_control_plane_entry(root)
+            model, route, rewrite_route = "fixture/reviewer", "native-fixture", "native-rewrite"
+            configure_native_runtime(root, "codex", {
+                route: model,
+                rewrite_route: model,
+                "native-triager": "fixture/triager",
+            })
+            routing = {
+                "translators": [rewrite_route],
+                "review_triagers": ["native-triager"],
+                "reviewers": [route],
+                "rewriters": [rewrite_route],
+                "review_attempt_limits": {route: 3},
+                "review_model_call_limits": {model: 3},
+            }
+            (root / "game-l10n.json").write_text(json.dumps({"routing": routing}), encoding="utf-8")
+
+            def make_flagged(seg_id, source_text, initial_text):
+                base = review_segment(seg_id)
+                base = replace(
+                    base,
+                    source=source_text,
+                    metadata={
+                        **base.metadata,
+                        CANDIDATE_METADATA_KEY: {
+                            **base.metadata[CANDIDATE_METADATA_KEY],
+                            "text": initial_text,
+                            "generation": 1,
+                            "digest": stable_hash(initial_text),
+                        },
+                    },
+                )
+                res = _bound_result(base)
+                res.attempts = [AttemptRecord("review", route, "rewrite", model=model, ordinal=1, candidate_generation=1)]
+                res.metadata["rewrite_issues"] = ["meaning"]
+                return _pending_segment(base, res), res
+
+            seg_v1, res_v1 = make_flagged("collide-v1", "Source v1", "Initial v1")
+            seg_v2, res_v2 = make_flagged("keep-v2", "Source v2", "Initial v2")
+            seg_v1 = replace(seg_v1, next=seg_v2.source)
+            seg_v2 = replace(seg_v2, previous=seg_v1.source)
+            flagged = [seg_v1, seg_v2]
+            _issue_review_queue(root, flagged, "escalation", "fixture-triage", {})
+            parents = _review_queue_parents(flagged)
+            flagged = [_pending_segment(seg_v1, res_v1), _pending_segment(seg_v2, res_v2)]
+            _issue_review_queue(root, flagged, "rewrite", "fixture-review", parents)
+
+            source, tasks, results = root / "source.jsonl", root / "tasks", root / "results"
+            source.write_text("".join(json.dumps(asdict(s)) + "\n" for s in flagged), encoding="utf-8")
+            prepare_native_tasks(
+                root,
+                source,
+                flagged,
+                tasks,
+                pass_kind="rewrite",
+                route_binding={"provider": rewrite_route, "model": model, "attempt": 1},
+            )
+            results.mkdir()
+            write_semantic_result_rows(
+                results / "task-0001.jsonl",
+                [
+                    {"target_id": seg_v1.id, "status": "success", "text": "Rewritten v1", "issues": []},
+                    {"target_id": seg_v2.id, "status": "success", "text": "Rewritten v2", "issues": []},
+                ],
+                manifest=json.loads((tasks / "manifest.json").read_bytes()),
+            )
+            import_native_wave(root, tasks / "manifest.json", results, 1)
+
+            v1_receipt = _review_approval_path(root, seg_v1.id, seg_v1.source, 2, stable_hash("Rewritten v1"))
+            v1_receipt.parent.mkdir(parents=True, exist_ok=True)
+            v1_receipt.write_text('{"schema":"parr0t.native-review-approval.v1"}', encoding="utf-8")
+            v1_bytes = v1_receipt.read_bytes()
+
+            v2_result = TranslationResult(
+                seg_v2.id,
+                seg_v2.source,
+                "Rewritten v2",
+                "reviewed",
+                translator="fixture-author",
+                candidate_generation=2,
+                candidate_digest=stable_hash("Rewritten v2"),
+                acceptance_authority="reviewer",
+            )
+            _lock_review_approvals(
+                root,
+                [v2_result],
+                contexts=[seg_v2],
+                provenance={"kind": "native_strong_review", "review_tier": "strong"},
+            )
+
+            collected = root / "collected"
+            summary = collect_native_rewrite(root, source, tasks / "manifest.json", collected)
+            self.assertEqual(summary["confirmation_pending"], 2)
+            self.assertEqual(v1_receipt.read_bytes(), v1_bytes)
+
+            queued = {s.id: s for s in read_segments(collected / "confirmation-input.jsonl")}
+            self.assertEqual(_bound_result(queued[seg_v1.id]).candidate_generation, 3)
+            self.assertEqual(_bound_result(queued[seg_v2.id]).candidate_generation, 2)
+
+            confirm_tasks = root / "confirm-tasks"
+            prepare_native_tasks(
+                root,
+                collected / "confirmation-input.jsonl",
+                [queued[seg_v1.id]],
+                confirm_tasks,
+                pass_kind="review",
+                review_tier="strong",
+                route_binding={"provider": route, "model": model, "attempt": 1},
+            )
+
 
 
