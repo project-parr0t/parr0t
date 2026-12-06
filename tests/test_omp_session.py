@@ -27,6 +27,9 @@ class OmpSessionTests(unittest.TestCase):
         self.addCleanup(self.temporary.cleanup)
         self.workspace = Path(self.temporary.name) / "synthetic \ud55c\uae00 & $ workspace"
         self.workspace.mkdir()
+        self.runtime_temp = patch.object(omp_session.tempfile, "gettempdir", return_value=self.temporary.name)
+        self.runtime_temp.start()
+        self.addCleanup(self.runtime_temp.stop)
         (self.workspace / "game-l10n.json").write_text("{}", encoding="utf-8")
         self.model = "provider/exact-model@upstream/route:high"
         self.original_request = (
@@ -108,7 +111,7 @@ class OmpSessionTests(unittest.TestCase):
         self.assertNotIn("--continue", command)
         self.assertNotIn("--resume", command)
         self.assertEqual(Path(command[-1][1:]).read_bytes(), self.original_request)
-        self.assertTrue(Path(command[command.index("--session-dir") + 1]).is_relative_to(self.workspace.resolve()))
+        self.assertFalse(Path(command[command.index("--session-dir") + 1]).is_relative_to(self.workspace.resolve()))
 
     def test_guarded_preview_preserves_strict_arguments(self):
         before = set(self.workspace.rglob("*"))
@@ -249,9 +252,10 @@ class OmpSessionTests(unittest.TestCase):
                 self.assertNotIn("PARR0T_OMP_GUARD_WORKSPACE", kwargs["env"])
                 self.assertNotIn("PARR0T_OMP_PROMPT_WORKSPACE", kwargs["env"])
                 directory = Path(kwargs["env"]["PARR0T_OMP_CONTROL_DIRECTORY"])
-                self.assertEqual(directory.parent, self.workspace.resolve() / ".game-l10n" / "omp-control")
+                self.assertEqual(directory.parent, omp_session._control_runtime_root(self.workspace))
                 self.assertRegex(directory.name, r"^[a-f0-9]{32}$")
                 self.assertEqual(directory / "sessions", Path(spawn.call_args.args[0][6]))
+                self.assertFalse(directory.is_relative_to(self.workspace.resolve()))
                 child.wait.assert_called_once_with()
                 child.poll.assert_not_called()
 
@@ -519,6 +523,34 @@ class OmpSessionTests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertEqual(json.loads(errors.getvalue())["issue_code"], "E_CONTROL_PLANE_HANDOFF_INVALID")
         spawn.assert_not_called()
+
+    def test_live_host_session_and_child_writes_do_not_mutate_workspace_snapshots(self):
+        from game_l10n.sdk_repair import _workspace_files
+
+        command, launch, _ = self.plan()
+        sessions = Path(command[command.index('--session-dir') + 1])
+        sessions.mkdir(parents=True)
+        logs = [sessions / f'root-{index}.jsonl' for index in range(3)]
+        for log in logs:
+            log.write_text('{"event":"registered"}\n', encoding='utf-8')
+        before = _workspace_files(self.workspace.resolve())
+        for log in logs:
+            with log.open('a', encoding='utf-8') as stream:
+                stream.write('{"event":"child_spawned"}\n')
+        for index in range(6):
+            (sessions / f'child-{index}.jsonl').write_text('{"event":"nested_child"}\n', encoding='utf-8')
+        (launch / 'ready.json').write_text('{"registered":true}\n', encoding='utf-8')
+        self.assertEqual(_workspace_files(self.workspace.resolve()), before)
+        self.assertFalse(launch.is_relative_to(self.workspace.resolve()))
+
+    def test_controller_runtime_inside_workspace_is_rejected_without_launch_or_writes(self):
+        before = {path: path.read_bytes() for path in self.workspace.rglob('*') if path.is_file()}
+        with patch.object(omp_session.tempfile, 'gettempdir', return_value=str(self.workspace)), \
+                patch.object(omp_session.subprocess, 'Popen') as spawn:
+            with self.assertRaisesRegex(ValueError, 'E_OMP_CONTROL_RUNTIME_OUTSIDE_WORKSPACE_REQUIRED'):
+                self.plan()
+            spawn.assert_not_called()
+        self.assertEqual(before, {path: path.read_bytes() for path in self.workspace.rglob('*') if path.is_file()})
 
 
 if __name__ == "__main__":

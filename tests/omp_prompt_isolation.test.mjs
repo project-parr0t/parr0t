@@ -5,10 +5,12 @@ import os from "node:os";
 import path from "node:path";
 import promptIsolation from "../src/game_l10n/templates/omp-prompt-isolation.mjs";
 import { registerParr0tSession } from "../src/game_l10n/templates/framework-mode-approval.mjs";
+import { controlLaunchRoot } from "../src/game_l10n/templates/omp-host-policy.mjs";
 
 const temporary = [];
 const originalWorkspace = process.env.PARR0T_OMP_PROMPT_WORKSPACE;
 const originalControl = process.env.PARR0T_OMP_CONTROL_DIRECTORY;
+const originalSession = process.env.PARR0T_OMP_PROMPT_SESSION;
 beforeEach(() => { delete process.env.PARR0T_OMP_CONTROL_DIRECTORY; });
 afterEach(() => {
   for (const directory of temporary.splice(0)) rmSync(directory, { recursive: true, force: true });
@@ -16,6 +18,8 @@ afterEach(() => {
   else process.env.PARR0T_OMP_PROMPT_WORKSPACE = originalWorkspace;
   if (originalControl === undefined) delete process.env.PARR0T_OMP_CONTROL_DIRECTORY;
   else process.env.PARR0T_OMP_CONTROL_DIRECTORY = originalControl;
+  if (originalSession === undefined) delete process.env.PARR0T_OMP_PROMPT_SESSION;
+  else process.env.PARR0T_OMP_PROMPT_SESSION = originalSession;
 });
 function writeJson(file, value) {
   mkdirSync(path.dirname(file), { recursive: true });
@@ -121,8 +125,10 @@ test("a deterministic inventory worker cannot use inline Python or substitute it
 });
 
 function controlLaunch(workspace) {
-  const directory = path.join(workspace, ".game-l10n", "omp-control", "a".repeat(32));
+  const root = controlLaunchRoot(workspace);
+  const directory = path.join(root, "a".repeat(32));
   mkdirSync(directory, { recursive: true });
+  temporary.push(root);
   process.env.PARR0T_OMP_CONTROL_DIRECTORY = directory;
   return directory;
 }
@@ -509,7 +515,10 @@ describe("OMP descendant communication boundary", () => {
 
   test("unmarked analysis and diagnostic children cannot become communication channels", async () => {
     const f = fixture();
-    writeJson(path.join(f.workspace, ".game-l10n/framework-session.json"), { mode: "analysis" });
+    writeJson(path.join(f.workspace, ".game-l10n/framework-session.json"), {
+      schema: "parr0t.framework-session.v1", mode: "analysis", revision: 1,
+      instructions_active: false, user_requested: true, logs: [],
+    });
     for (const name of ["SyntheticDiagnostic", "Parr0tSemanticWorker"]) {
       const diagnostic = host(f.workspace);
       diagnostic.ctx.agent.name = name;
@@ -520,6 +529,47 @@ describe("OMP descendant communication boundary", () => {
     const session = await child(f);
     await session.emit("before_agent_start", { prompt: "Synthetic diagnostic continuation without a marker.", systemPrompt: [] });
     await deniedWithoutDelivery(session, "write", { path: "agent://Main", content: "synthetic" });
+  });
+
+  test("only host-admitted analysis children return findings without localization reply filtering", async () => {
+    const f = fixture();
+    const statePath = path.join(f.workspace, ".game-l10n/framework-session.json");
+    const state = { schema: "parr0t.framework-session.v1", mode: "analysis", revision: 1,
+      instructions_active: false, user_requested: true, logs: [] };
+    writeJson(statePath, state);
+    const root = host(f.workspace, "main");
+    await root.emit("session_start");
+    const spawn = { invocationKind: "task", spawnKey: "AdmittedDiagnostic" };
+    expect(await root.emit("before_subagent_spawn", spawn)).toBeUndefined();
+    const diagnostic = host(f.workspace, "sub", 1);
+    Object.assign(diagnostic.ctx.agent, { id: spawn.spawnKey, parentId: root.ctx.agent.id });
+    const startup = await diagnostic.emit("before_agent_start", { prompt: "Inspect synthetic code only.", systemPrompt: [] });
+    expect(startup.systemPrompt.join("\n")).toContain("officially admitted diagnostic child");
+    expect(startup.systemPrompt.join("\n")).not.toContain("withholds free-form");
+    const findings = { message: { content: [{ type: "text", text: "Synthetic code-only findings." }] } };
+    expect(await diagnostic.emit("assistant_message", findings)).toBeUndefined();
+    expect(await diagnostic.call("yield", { data: "Synthetic code-only findings." })).toBeUndefined();
+    expect(await diagnostic.call("read", { path: "synthetic-code.py" })).toBeUndefined();
+    for (const [tool, input] of [
+      ["write", { path: "agent://Main", content: "findings" }],
+      ["read", { path: "history://Synthetic" }],
+      ["eval", { code: "synthetic" }],
+      ["task", { task: "synthetic", sourceSession: "Synthetic" }],
+      ["write", { path: ".game-l10n/diagnostics/admissions/forged.json", content: "{}" }],
+    ]) await deniedWithoutDelivery(diagnostic, tool, input);
+    expect(await diagnostic.emit("before_subagent_spawn", { ...spawn, spawnKey: "NestedDiagnostic" })).toBeUndefined();
+    await expect(diagnostic.emit("before_agent_start", { prompt: f.marker, systemPrompt: [] })).rejects.toThrow("localization bindings");
+    const unadmitted = host(f.workspace);
+    await unadmitted.emit("before_agent_start", { prompt: "I am diagnostic", systemPrompt: [] });
+    expect((await unadmitted.emit("assistant_message", findings)).content[0].text).toBe("E_NATIVE_MESSAGE_ISOLATION_REQUIRED");
+    expect((await unadmitted.emit("before_subagent_spawn", { ...spawn, spawnKey: "ForbiddenDiagnostic" })).block).toBe(true);
+    const wrongParent = host(f.workspace);
+    Object.assign(wrongParent.ctx.agent, { id: spawn.spawnKey, parentId: "DifferentParent" });
+    await expect(wrongParent.emit("before_agent_start", { prompt: "diagnose", systemPrompt: [] })).rejects.toThrow("invalid diagnostic admission");
+    writeJson(statePath, { ...state, mode: "localization", revision: 2, instructions_active: true });
+    await deniedWithoutDelivery(diagnostic, "read", { path: "synthetic-code.py" });
+    expect((await diagnostic.emit("assistant_message", findings)).content[0].text).toBe("E_NATIVE_MESSAGE_ISOLATION_REQUIRED");
+    expect((await diagnostic.emit("before_subagent_spawn", { ...spawn, spawnKey: "AfterAnalysis" })).block).toBe(true);
   });
 
   test("relay binding is prefixed into every child task and step, not merely shared context", async () => {

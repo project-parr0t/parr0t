@@ -29,7 +29,7 @@ from game_l10n.data_plane_task import (
     seal_data_plane_task,
 )
 from game_l10n.errors import ConfigurationError
-from game_l10n.native_runtime import bind_data_plane_launch, configure_native_runtime, record_native_launch
+from game_l10n.native_runtime import bind_data_plane_launch, configure_native_runtime, native_launch_summary, record_native_launch
 from game_l10n.omp_isolation import ISOLATION_ENV
 from game_l10n.store import stable_hash
 from tests import test_context_claim_binding as context_fixture
@@ -310,6 +310,58 @@ class ContextWorkerExecutionTests(unittest.TestCase):
         self.run_command("finalize-context-fragments")
         self.assertEqual((self.work / self.task["output_artifact"]).read_bytes(), finalized_bytes)
 
+    def test_policy_observation_change_preserves_ended_slots_and_admits_only_finalizer(self) -> None:
+        configure_native_runtime(self.work, "omp", {"native-sol": "fixture/sol"},
+                                 omp_isolation="prompt", host_policy_fingerprint="1" * 64)
+        self.prepare_snapshot("context_analyzer")
+        relay = self.output / "relay.json"
+        bind_data_plane_launch(self.work, relay)
+        original_relay = relay.read_bytes()
+        original_task = self.task_path.read_bytes()
+        contract = json.loads(original_relay)["launch_contract"]
+        record_native_launch(self.work, relay, event="capability-available")
+        fingerprint = hashlib.sha256(original_relay).hexdigest()
+        admissions = self.work / ".game-l10n/native/omp-launch-admissions"
+        admissions.mkdir(parents=True, exist_ok=True)
+        for slot in (1, 2):
+            task = f"worker-{slot}"
+            worker = f"synthetic-relay.slot-{slot}"
+            record_native_launch(self.work, relay, event="worker-started", task=task,
+                                 worker_id=worker, model=contract["model"])
+            record_data_plane_relay_event(self.work, relay, event="worker-started", slot=slot)
+            record_data_plane_relay_event(self.work, relay, event="worker-ended", slot=slot)
+            key = hashlib.sha256(f"{fingerprint}\0{task}".encode()).hexdigest()
+            (admissions / f"{key}.json").write_text(json.dumps({
+                "schema": "parr0t.omp-native-admission.v1", "relay_sha256": fingerprint,
+                "task": task, "parent_id": "synthetic-relay", "worker_id": worker, "state": "ended",
+            }), encoding="utf-8")
+        claim_path, claim = self.claim(1)
+        self.run_command("commit-context-fragment", claim_path=claim_path, result_path=self.result(claim))
+        ledger = next(self.output.glob("relay-*-launch.json"))
+        original_ledger = ledger.read_bytes()
+        configure_native_runtime(self.work, "omp", {}, host_policy_fingerprint="2" * 64)
+        resumed = prepare_data_plane_task(self.work, self.output, worker_role="context_analyzer",
+                                          config=self.config, sdk_activation={"status": "active"})
+        self.assertEqual(resumed["task_id"], self.task["task_id"])
+        bind_data_plane_launch(self.work, self.work / resumed["relay_path"])
+        self.assertEqual(native_launch_summary(self.work, relay)["unstarted_tasks"], ["finalizer"])
+        self.assertEqual(ledger.read_bytes(), original_ledger)
+        self.assertEqual(relay.read_bytes(), original_relay)
+        self.assertEqual(self.task_path.read_bytes(), original_task)
+        record_native_launch(self.work, relay, event="worker-started", task="finalizer",
+                             worker_id="synthetic-recovery.finalizer", model=contract["model"])
+        record_data_plane_relay_event(self.work, relay, event="finalizer-started")
+        finalized = self.run_command("finalize-context-fragments")
+        self.assertEqual((finalized["status"], finalized["success"], finalized["pending"]), ("partial", 1, 1))
+        record_data_plane_relay_event(self.work, relay, event="finalizer-ended")
+        sealed = seal_data_plane_task(self.work, relay)
+        self.assertEqual(sealed["status"], "partial")
+        self.assertEqual(sealed["issue_codes"], ["context_execution_incomplete"])
+        self.assertTrue(sealed["execution"]["complete"])
+        self.assertEqual(sealed["execution"]["terminal_workers"], 2)
+        self.assertEqual(sealed["counts"]["success"], 1)
+        self.assertEqual(sealed["counts"]["pending"], 1)
+
     def test_completed_slot_does_not_wait_for_sibling_admission(self) -> None:
         relay = self.output / "relay.json"
         slots = json.loads(relay.read_text(encoding="utf-8"))["execution_plan"]["required_worker_slots"]
@@ -429,6 +481,38 @@ class ContextWorkerExecutionTests(unittest.TestCase):
         self.assertFalse(sealed["execution"]["finalizer_started"])
         self.assertTrue(sealed["execution"]["finalizer_skipped"])
         self.assertTrue(sealed["execution"]["complete"])
+
+    def test_context_seal_recovers_only_host_observed_ending_events(self) -> None:
+        bind_omp_isolation(self, self.work)
+        configure_native_runtime(self.work, "omp", {"native-sol": "fixture/sol"}, omp_isolation="guarded")
+        self.prepare_snapshot("terminal callback recovery")
+        relay = self.output / "relay.json"
+        bind_data_plane_launch(self.work, relay)
+        contract = json.loads(relay.read_text(encoding="utf-8"))["launch_contract"]
+        name = contract["tasks"][0]
+        record_native_launch(self.work, relay, event="capability-available")
+        record_native_launch(self.work, relay, event="worker-started", task=name,
+                             worker_id="synthetic-ended-child", model=contract["model"])
+        record_data_plane_relay_event(self.work, relay, event="worker-started", slot=1)
+        fingerprint = hashlib.sha256(relay.read_bytes()).hexdigest()
+        key = hashlib.sha256(f"{fingerprint}\0{name}".encode()).hexdigest()
+        admission = self.work / ".game-l10n/native/omp-launch-admissions" / f"{key}.json"
+        admission.parent.mkdir(parents=True, exist_ok=True)
+        record = {"schema": "parr0t.omp-native-admission.v1", "relay_sha256": fingerprint,
+                  "task": name, "state": "started", "worker_id": "synthetic-ended-child"}
+        admission.write_text(json.dumps(record), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "WORKER_ACTIVE"):
+            seal_data_plane_task(self.work, relay, worker_ended=True)
+        admission.write_text(json.dumps({**record, "state": "ending", "worker_id": "wrong-child"}), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "terminal worker identity changed"):
+            seal_data_plane_task(self.work, relay, worker_ended=True)
+        admission.write_text(json.dumps({**record, "state": "ending"}), encoding="utf-8")
+        sealed = seal_data_plane_task(self.work, relay, worker_ended=True)
+        self.assertEqual(sealed["issue_codes"], ["relay_execution_incomplete"])
+        self.assertEqual(sealed["execution"]["started_workers"], 1)
+        self.assertEqual(sealed["execution"]["terminal_workers"], 1)
+        self.assertFalse(sealed["execution"]["finalizer_started"])
+        self.assertEqual(json.loads(admission.read_text(encoding="utf-8"))["state"], "ended")
 
     def test_denied_before_any_worker_start_seals_without_fabricated_children(self) -> None:
         configure_native_runtime(self.work, "codex", {"native-sol": "gpt-6.1-sol"})
@@ -679,7 +763,7 @@ class ContextWorkerExecutionTests(unittest.TestCase):
         relay = json.loads((self.output / "relay.json").read_text(encoding="utf-8"))
         self.assertNotIn("launch_contract", relay)
 
-    def test_fresh_completed_snapshot_runs_only_finalizer_and_reuses_fragments(self) -> None:
+    def test_completed_inventory_scope_change_runs_only_finalizer_and_reuses_fragments(self) -> None:
         self.assert_round_trip()
         fragments = {
             path: path.read_bytes()
@@ -687,7 +771,17 @@ class ContextWorkerExecutionTests(unittest.TestCase):
         }
         old_task = self.task_path.read_bytes()
         old_task_path = self.task_path
+        original_inventory = self.task["source_inventory_fingerprint"]
+        for inventory_path in (self.work / "inputs/primary.json", self.work / "inputs/independent.json"):
+            inventory = json.loads(inventory_path.read_bytes())
+            inventory["implementation_fingerprint"] += "-updated"
+            inventory_path.write_text(json.dumps(inventory), encoding="utf-8")
+        save_inventory_attestation(self.work, self.work / "inputs/primary.json", self.work / "inputs/independent.json")
         self.prepare_snapshot("synthetic completed context")
+        self.assertNotEqual(self.task["source_inventory_fingerprint"], original_inventory)
+        _, manifest = _load_context_manifest(self.work, self.task)
+        self.assertEqual({chunk["binding"]["source_inventory_fingerprint"] for chunk in manifest["chunks"]},
+                         {original_inventory})
         self.assertEqual(self.task["context_parallelism"]["max_workers"], 0)
         self.assertEqual(self.task["context_parallelism"]["pending_chunks"], 0)
         self.run_command("claim-context-chunk", slot=1, success=False)
