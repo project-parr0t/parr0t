@@ -2051,6 +2051,77 @@ class NativeReviewTests(unittest.TestCase):
             self.assertTrue(_review_approval_path(root, "mixed", rows[0].source, 1,
                                                   rows[0].candidate_digest).is_file())
 
+    def test_reopen_mixed_approval_exempts_stale_held_confirmation_on_prepare(self):
+        import contextlib
+        import io
+        from game_l10n.cli import main
+        from game_l10n.control_plane import establish_control_plane_entry
+        from game_l10n.formats import write_results
+        from game_l10n.models import AttemptRecord, Segment, TranslationResult
+        from game_l10n.native_review import (
+            _HELD_APPROVAL_CONFIRMATION, _lock_review_approvals, collect_locked_reviewed_text,
+        )
+        from game_l10n.store import stable_hash
+        from game_l10n.workspace import initialize_workspace
+        from tests.omp_isolation_fixture import bind_omp_isolation
+
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory).resolve()
+            sdk = tmp / "sdk"
+            sdk.mkdir()
+            root = tmp / "workspace"
+            with patch("game_l10n.workspace.inventory_sdk_branches", return_value={
+                "source": "fixture", "fingerprint": "fixture", "candidates": [],
+            }):
+                initialize_workspace(root, sdk, provider_preset="codex-app-deepseek", git_choice="disabled")
+            bind_omp_isolation(self, root)
+            establish_control_plane_entry(root)
+            source = root / "inventory.jsonl"
+            source.write_text('{"id":"mixed","source":"Open the menu"}\n{"id":"clean","source":"Other"}\n',
+                              encoding="utf-8")
+            mixed = TranslationResult(
+                "mixed", "Open the menu", "\ud55c\uae00 \u82b3\u4e43", "reviewed", translator="fixture",
+                candidate_generation=1, candidate_digest=stable_hash("\ud55c\uae00 \u82b3\u4e43"),
+                acceptance_authority="reviewer",
+                attempts=[AttemptRecord("review", "native-luna", "approved", candidate_generation=1)],
+                metadata={_HELD_APPROVAL_CONFIRMATION: {
+                    "initial_manifest": ".game-l10n/native/held-approval-confirmations/old/pass/manifest.json",
+                    "initial_provider": "native-strong-review",
+                    "initial_model": "fixture/judge",
+                }},
+            )
+            clean = TranslationResult(
+                "clean", "Other", "\uae30\ud0c0", "reviewed", translator="fixture",
+                candidate_generation=1, candidate_digest=stable_hash("\uae30\ud0c0"),
+                acceptance_authority="reviewer",
+                attempts=[AttemptRecord("review", "native-luna", "approved", candidate_generation=1)],
+            )
+            write_results(root / "batches/fixture/accepted.json", [mixed, clean])
+            _lock_review_approvals(root, [mixed, clean], contexts=[Segment(r.segment_id, r.source) for r in (mixed, clean)],
+                                   provenance={"kind": "synthetic_fixture"})
+            output = root / "locked.json"
+            with patch("game_l10n.native_review.require_inventory_attestation",
+                       return_value={"primary_fingerprint": "fixture", "user_display_skip": {"pending": 1}}):
+                summary = collect_locked_reviewed_text(root, source, output, target_language="ko",
+                                                       reopen_japanese_mixed=True, glossary=[])
+            queue_path = root / summary["review_queue"]
+            out = io.StringIO()
+            with patch("game_l10n.cli.require_sdk_activation"), contextlib.redirect_stdout(out):
+                self.assertEqual(main([
+                    "native-runtime", "--workspace", str(root), "--host", "omp",
+                    "--model", "native-luna=fixture/exact-triager",
+                    "--model", "native-sol=fixture/exact-primary-judge",
+                ]), 0)
+                out.truncate(0)
+                out.seek(0)
+                code = main([
+                    "prepare-native-pass", "--workspace", str(root), "--input", str(queue_path),
+                    "--pass-kind", "review", "--review-tier", "strong", "--output", "reopen-strong",
+                ])
+            self.assertEqual(code, 0)
+            prepared = json.loads(out.getvalue())
+            self.assertTrue("manifest" in prepared or any(p.get("status") == "native_pass_ready" for p in prepared.get("partitions", [])))
+
     def test_exact_native_model_cap_counts_judges_and_rewrites_together(self):
         from game_l10n.models import AttemptRecord
         from game_l10n.native_review import _bound_result, _pending_segment, partition_native_review_routes

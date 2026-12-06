@@ -1530,8 +1530,9 @@ def prepare_native_tasks(
         from .native_review import (
             _bound_result, _capped_confirmation_ids, _review_admission, _review_candidate_locked, _review_failed_route,
             _native_rewrite_round_limit_reached, _PACKAGED_DRAFT_REVIEW, _packaged_review_limit, _review_model_call_counts,
-            _language_repair_route, _HELD_APPROVAL_CONFIRMATION,
+            _language_repair_route, _HELD_APPROVAL_CONFIRMATION, _JAPANESE_REOPEN, JAPANESE_MIXED_REASON,
             _review_queue_superseded, _rewrite_failed_route, _round_limited_rewrite, partition_native_review_routes,
+            target_language_review_reasons,
         )
 
         stage = ("review-rewrite" if pass_kind == "rewrite"
@@ -1539,8 +1540,13 @@ def prepare_native_tasks(
         queue_routes: dict[str, str] = {}
         review_selection = _review_admission(work_dir, segments, routing, stage=stage, queue_routes=queue_routes)
         for segment in segments:
-            confirmation = _bound_result(segment).metadata.get(_HELD_APPROVAL_CONFIRMATION)
-            if confirmation and stage == "review" and queue_routes.get(segment.id) == "escalation":
+            result = _bound_result(segment)
+            confirmation = result.metadata.get(_HELD_APPROVAL_CONFIRMATION)
+            reopened_jp = (
+                result.metadata.get(_JAPANESE_REOPEN) is True
+                and JAPANESE_MIXED_REASON in target_language_review_reasons(result.text, "ko", segment.metadata)
+            )
+            if confirmation and not reopened_jp and stage == "review" and queue_routes.get(segment.id) == "escalation":
                 if ((confirmation.get("initial_provider"), confirmation.get("initial_model"))
                         != (provider, (route_binding or {}).get("model"))
                         or (not (review_split or {}).get("depth", 0)
