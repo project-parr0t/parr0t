@@ -20,6 +20,18 @@ For a local-only filesystem or Steam package, set workspace configuration `relea
 
 The inventory and results must be validated existing paths within the workspace. `owner` and `license` are explicit required values. The package command validates the selected inventory and ordered result/source/status bindings, generates local integrity evidence, embeds that evidence in the checkpoint, and persists the checkpoint with a derived immutable spec; per-target evidence hashes bind entries to the embedded evidence. Callers do not hand-author hashes or evidence. `local_checkpoint` and `checkpoint_file` cannot be combined, and local generation is rejected when distribution requires the full checkpoint. A translated result is labeled `unreviewed` only when `routing.require_review` is false. `accepted_unreviewed` requires actual user acceptance authority; generation does not create it.
 
+For an older local package with a contradicting OMP dispatch-denial
+receipt, `reviewed-text-package-status` may report `artifact_verified` only
+after verifying the exact worker's host-recorded termination and the ZIP's
+contents against its bound inputs. The original error receipt is retained.
+This reports offline package integrity, not localization completion.
+
+For a verified local partial package, a locked approval from an explicitly
+requested packaged-draft review may reuse its exact current-generation
+`OK`. The checkpoint records a reused advisory verdict under its original
+status and carries the scoped approval separately. It does not represent
+another call or prove independent review.
+
 ## Full release checkpoint
 
 Full release-checkpoint entries record one of three exact states: `reviewed`, user-authorized `accepted_unreviewed`, or `source_preserved`. A translated candidate that was shipped after review failure or review exhaustion must remain `accepted_unreviewed`; it must not be promoted to `reviewed`. A missing or deterministically unsafe candidate remains `source_preserved`. These states allow a later correction or resumed review to touch only the affected targets.

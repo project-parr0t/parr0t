@@ -42,6 +42,8 @@ from .user_request import record_user_request, user_request_binding
 from .coverage import (
     COMPLETION_SCHEMA,
     completion_attestation,
+    inventory_display_skip,
+    record_inventory_display_skip,
     record_runtime_coverage,
     require_inventory_attestation,
     runtime_coverage_state,
@@ -61,6 +63,7 @@ from .data_plane_task import (
     ENGINE_MEDIA_BINDINGS_PURPOSE,
     IMAGE_COHORT_REVIEW_PURPOSE,
     _load_bound_data_plane_relay,
+    accept_incomplete_context,
     claim_context_chunk,
     commit_context_fragment,
     current_data_plane_operational_failure,
@@ -72,6 +75,7 @@ from .data_plane_task import (
     prepare_data_plane_task,
     record_data_plane_failure,
     record_data_plane_relay_event,
+    run_bound_locale_inventory,
     seal_data_plane_task,
 )
 from .failure_queue import (
@@ -119,6 +123,7 @@ from .native_runtime import (
     bind_data_plane_launch, configure_native_runtime, native_runtime, record_native_launch,
     core_runtime as _core_runtime,
 )
+from .user_role_policy import read_user_role_policy
 from .omp_isolation import runtime_isolation, tool_transport_contract
 from .native_host import configure_native_host
 from .native_broker import probe_native_host, run_native_broker
@@ -129,7 +134,6 @@ from .native_resume import native_resume_status, native_translation_failure_coun
 from .native_pass import (
     DEFAULT_MAX_MATERIAL_TOKENS,
     DEFAULT_MAX_RECORDS,
-    DEFAULT_MAX_WORKERS,
     DEFAULT_MIN_RECORDS,
     DEFAULT_REVIEW_MAX_MATERIAL_TOKENS,
     DEFAULT_REVIEW_MAX_RECORDS,
@@ -246,6 +250,11 @@ STATUS_ACTION_CONTRACTS: dict[str, tuple[str, ...]] = {
         "docs/provider-protocol.md",
         "docs/control-plane-contract.md",
     ),
+    "reconcile_context_inventory_scope": (
+        "docs/coverage-gates.md",
+        "docs/provider-protocol.md",
+        "docs/control-plane-contract.md",
+    ),
     "resume_authorized_failure_queue": (
         "docs/coverage-gates.md",
         "docs/fallback-routing.md",
@@ -349,6 +358,7 @@ STATUS_DATA_PLANE_ROLES = {
     "reconcile_inventory_identity_namespace": "inventory_reconciler",
     "resolve_source_inventory_gaps": "inventory_reconciler",
     "analyze_complete_script_context": "context_analyzer",
+    "reconcile_context_inventory_scope": "context_analyzer",
     "verify_requested_ui_image_scope": "image_ui_inventory",
     "run_requested_ui_image_localization": "image_localizer",
 }
@@ -402,6 +412,11 @@ def _status_data_plane_task(work_dir: Path, action: str) -> dict[str, Any] | Non
             "game-l10n record-data-plane-relay-event --workspace <workspace> "
             "--relay <relay-path> --event <event> [--slot <slot>]"
         )
+        if action == "reconcile_context_inventory_scope":
+            task["dispatch_allowed"] = False
+            task["prepare_command"] += " --context-reconcile-only"
+            task["reconciliation_required"] = True
+            task["reuse_policy"] = "validate_exact_fragments_then_dispatch_only_pending_chunks"
     if receipt is not None and receipt.get("status") != "success":
         task["last_receipt"] = receipt
         task["continuation_required"] = True
@@ -488,6 +503,29 @@ def _public_inventory_gate(state: dict[str, Any] | None) -> dict[str, Any]:
     if not isinstance(state, dict):
         return {"status": "not_checked"}
     reconciliation = state.get("reconciliation", {})
+    issues = state.get("issue_codes", [])
+    scope_disagreement = {}
+    if "INVENTORY_SCOPE_CORRECTION_MISMATCH" in issues:
+        proposals = state.get("scope_correction_proposals", [])
+        has_primary = state.get("scope_correction") is not None
+        scope_disagreement = {
+            "primary_proposal": has_primary,
+            "independent_proposal": len(proposals) > int(has_primary),
+            "retired_counts": [item["retired_count"] for item in proposals],
+        }
+        if len(proposals) == 2:
+            primary, independent = proposals
+            methods = sorted([state[f"{role}_method"], state[f"{role}_implementation_fingerprint"]]
+                             for role in ("primary", "independent"))
+            scope_disagreement.update(
+                correction_fingerprints_match=primary["fingerprint"] == independent["fingerprint"],
+                canonical_bases_match=primary["basis_fingerprint"] == independent["basis_fingerprint"],
+                methods_match=all(not item["methods"] or item["methods"] == methods for item in proposals),
+                primary_basis_is_canonical=primary["canonical_method"] == state["primary_method"],
+                primary_implementation_unchanged=(
+                    primary["canonical_implementation"] == state["primary_implementation_fingerprint"]
+                ),
+            )
     return {
         "status": state.get("status"),
         "static_complete": state.get("static_complete") is True,
@@ -501,7 +539,8 @@ def _public_inventory_gate(state: dict[str, Any] | None) -> dict[str, Any]:
         **({"extraction_summary": state["extraction_summary"]}
            if "extraction_summary" in state else {}),
         "gap_score": state.get("gap_score", 0),
-        "issue_codes": list(state.get("issue_codes", [])),
+        "issue_codes": list(issues),
+        **({"scope_disagreement": scope_disagreement} if scope_disagreement else {}),
         "identity_gate": dict(state.get("identity_gate", {})),
         "primary_identity_binding": dict(
             state.get("primary_identity_binding", {})
@@ -570,6 +609,27 @@ def _context_state_valid(
     if payload.get("schema") not in {None, CONTEXT_STATE_SCHEMA}:
         return False
     execution = payload.get("execution")
+    if payload.get("status") == "user_accepted_partial":
+        skip = payload.get("user_context_skip")
+        if not isinstance(execution, dict) or not isinstance(skip, dict):
+            return False
+        total, completed = execution.get("total_parts"), execution.get("completed_parts")
+        parts, skipped = execution.get("parts"), skip.get("skipped_binding_ids")
+        if (
+            payload.get("schema") != CONTEXT_STATE_SCHEMA
+            or execution.get("status") != "user_accepted_partial"
+            or skip.get("authority") != "user_requested"
+            or payload.get("source_inventory_fingerprint") != source_inventory_fingerprint
+            or type(total) is not int or type(completed) is not int or not 0 < completed < total
+            or not isinstance(skipped, list) or len(skipped) != total - completed
+            or not isinstance(parts, list) or len(parts) != completed
+            or not all(isinstance(item, dict) and item.get("status") == "success" for item in parts)
+            or not context_path.is_file()
+        ):
+            return False
+        output_body = context_path.read_bytes()
+        return (payload.get("output_sha256") == hashlib.sha256(output_body).hexdigest()
+                and payload.get("output_size") == len(output_body))
     if payload.get("status") != "success" or not isinstance(execution, dict):
         return False
     total = execution.get("total_parts")
@@ -921,12 +981,22 @@ def _analyze_context(
     routing = config["routing"]
     chain = list(routing.get("context_analyzers") or routing["translators"])
     registry = ProviderRegistry.from_config(config, work_dir)
+    from .context_analysis import CONTEXT_DEDUP_WINDOW_DEFAULT, parse_context_dedup_window
+
+    try:
+        dedup_window = parse_context_dedup_window(
+            routing.get("context_dedup_window", CONTEXT_DEDUP_WINDOW_DEFAULT)
+        )
+    except ValueError:
+        raise ConfigurationError("E_DATA_PLANE_TASK_ROUTE: context dedup window must be between 0 and 8") from None
+
     analyzer = ContextAnalyzer(
         registry,
         chain,
         max_chunk_chars=int(routing.get("context_chunk_chars", 30000)),
         max_workers=int(routing.get("context_max_workers", routing.get("max_workers", 1))),
         context_mode=context_mode or str(config.get("project", {}).get("context_mode", "auto")),
+        dedup_window=dedup_window,
         **_context_localization_inputs(work_dir, config),
     )
     context_relative = config.get("files", {}).get("context_pack", "context/context-pack.json")
@@ -980,6 +1050,7 @@ def _finalize_translation_results(
     inventory_state: dict[str, Any],
     review_required: bool,
     language_binding_state: dict[str, Any],
+    user_accepted_delivery: bool = False,
 ) -> tuple[dict[str, Any], int]:
     config = load_config(work_dir)
     queue = update_failure_queue(
@@ -1002,6 +1073,7 @@ def _finalize_translation_results(
         target_language=language_binding_state["target_language"],
         language_binding=language_binding_state,
         allow_incomplete_artifact=allow_incomplete,
+        user_accepted_delivery=user_accepted_delivery,
     )
     blocking = queue["blocking_count"] > 0 and not completion.get("incomplete_artifact_authorized", False)
     result_artifact = checkpoint if blocking else destination
@@ -1114,7 +1186,7 @@ def cmd_image_localization_policy(args: argparse.Namespace) -> int:
     work_dir = Path(args.workspace).resolve()
     state = record_image_localization_policy(
         work_dir,
-        requested=args.mode == "requested",
+        requested=args.mode in {"requested", "inspect"},
         user_requested=bool(args.user_requested),
         requested_scope=args.scope,
         inspection_only=args.mode == "inspect",
@@ -1148,19 +1220,58 @@ def cmd_verify_image_ui_inventory(args: argparse.Namespace) -> int:
     work_dir = Path(args.workspace).resolve()
     config = load_config(work_dir)
     require_sdk_activation(work_dir, config)
+    discovery_arg = args.candidate_discovery
+    if getattr(args, "recover_snapshot_from", None):
+        relay = _path_in_workspace(work_dir, args.recover_snapshot_from, must_exist=True)
+        _, task = _load_bound_data_plane_relay(work_dir, relay)
+        if (task["worker_role"] != "image_ui_inventory" or task.get("purpose")
+                or task.get("image_inspection_requested_scope")
+                or not task.get("input_image_inventory") or not task.get("input_image_candidates")
+                or discovery_arg):
+            raise ConfigurationError("E_IMAGE_SCOPE_RECOVERY_INVALID")
+        inventory = _path_in_workspace(work_dir, task["input_image_inventory"], must_exist=True)
+        discovery = _path_in_workspace(work_dir, task["input_image_candidates"], must_exist=True)
+        if (hashlib.sha256(inventory.read_bytes()).hexdigest() != task["input_image_inventory_sha256"]
+                or hashlib.sha256(discovery.read_bytes()).hexdigest() != task["input_image_candidates_sha256"]):
+            raise ConfigurationError("E_IMAGE_SCOPE_RECOVERY_INVALID")
+        discovery_arg = str(discovery)
+    else:
+        inventory = _path_in_workspace(work_dir, args.inventory, must_exist=True)
     candidate_discovery = None
-    if args.candidate_discovery:
+    if discovery_arg:
         discovery_path = _path_in_workspace(
-            work_dir, args.candidate_discovery, must_exist=True,
+            work_dir, discovery_arg, must_exist=True,
         )
         candidate_discovery = json.loads(discovery_path.read_text(encoding="utf-8-sig"))
     result = verify_image_ui_inventory(
         work_dir,
-        _path_in_workspace(work_dir, args.inventory, must_exist=True),
+        inventory,
         game_roots=[Path(item) for item in config.get("game_roots", [])],
         candidate_discovery=candidate_discovery,
     )
     print(json.dumps(result, ensure_ascii=False))
+    return 0
+
+
+def cmd_collect_image_cohorts(args: argparse.Namespace) -> int:
+    from .data_plane_task import _collect_image_cohorts
+
+    work_dir = Path(args.workspace).resolve()
+    require_sdk_activation(work_dir, load_config(work_dir))
+    result = _collect_image_cohorts(
+        work_dir, _path_in_workspace(work_dir, args.base_relay, must_exist=True),
+        [_path_in_workspace(work_dir, path, must_exist=True) for path in args.relay],
+    )
+    print(json.dumps(result, ensure_ascii=False))
+    return 0
+
+
+def cmd_image_draft_status(args: argparse.Namespace) -> int:
+    from .data_plane_task import _png_draft_progress
+
+    work_dir = Path(args.workspace).resolve()
+    _, task = _load_bound_data_plane_relay(work_dir, _path_in_workspace(work_dir, args.relay, must_exist=True))
+    print(json.dumps(_png_draft_progress(work_dir, task), ensure_ascii=False))
     return 0
 
 
@@ -1170,6 +1281,120 @@ def cmd_seal_image_review_evidence(args: argparse.Namespace) -> int:
     work_dir = Path(args.workspace).resolve()
     relay = _path_in_workspace(work_dir, args.relay, must_exist=True)
     print(json.dumps(_seal_review_evidence(work_dir, relay), ensure_ascii=True))
+    return 0
+
+
+def cmd_image_preview_status(args: argparse.Namespace) -> int:
+    from .data_plane_task import _cached_preview_discovery
+    from .windows_image_preview import _preview_index_status
+
+    work_dir = Path(args.workspace).resolve()
+    roots = [str(Path(root).resolve()) for root in load_config(work_dir).get("game_roots", [])]
+    discovery, _ = _cached_preview_discovery(work_dir, roots)
+    index = _path_in_workspace(work_dir, args.index, must_exist=True)
+    print(json.dumps(_preview_index_status(work_dir, index, discovery["bound_local_assets"])))
+    return 0
+
+
+def cmd_image_original_scale_status(args: argparse.Namespace) -> int:
+    from .data_plane_task import _data_plane_relay_receipt_path, _selected_image_candidates
+
+    work = Path(args.workspace).resolve()
+    relay, task = _load_bound_data_plane_relay(work, _path_in_workspace(work, args.relay, must_exist=True))
+    renderer = str(Path(__file__).with_name("windows_image_preview.py").resolve())
+    if (task["worker_role"] != "image_ui_inventory" or not task.get("image_cohort_observations")
+            or not any(binding["argv"][0] == renderer and "--original-scale" in binding["argv"][1:]
+                       for binding in task.get("offline_processing", []))):
+        raise ConfigurationError("E_WINDOWS_IMAGE_PREVIEW_NOT_BOUND")
+    selected = _selected_image_candidates(task)
+    receipt_path = _data_plane_relay_receipt_path(work, relay, task)
+    receipt = json.loads(receipt_path.read_bytes()) if receipt_path.is_file() else {}
+    if receipt.get("task_id") != task["task_id"] or not receipt.get("execution", {}).get("complete"):
+        print(json.dumps({"status": "awaiting_receipt", "selected_ordinals": len(selected)}))
+        return 0
+    index = work / ".game-l10n/data-plane/windows-image-detail" / task["task_id"] / "index.json"
+    if index.resolve() != index:
+        raise ConfigurationError("E_WINDOWS_IMAGE_PREVIEW_BINDING_INVALID")
+    if not index.is_file():
+        print(json.dumps({"status": "renderer_output_absent", "selected_ordinals": len(selected)}))
+        return 0
+    allowed = {"original_scale", "decode_failed", "changed", "too_large", "animated"}
+    if any("--blank-proof" in binding["argv"] for binding in task["offline_processing"]):
+        allowed |= {"constant_raster", "nonuniform_raster"}
+    seen = set()
+    counts = {}
+    for row in json.loads(index.read_bytes())["assets"]:
+        ordinal, status = row.get("ordinal"), row.get("status")
+        if type(ordinal) is not int or ordinal not in selected or ordinal in seen or status not in allowed:
+            raise ConfigurationError("E_WINDOWS_IMAGE_PREVIEW_BINDING_INVALID")
+        seen.add(ordinal)
+        if status == "original_scale":
+            name = f"ordinal-{ordinal:04d}.png"
+            path = index.parent / name
+            if row.get("file") != name or path.resolve() != path or not path.is_file():
+                status = "original_scale_file_missing"
+        counts[status] = counts.get(status, 0) + 1
+    if seen != selected.keys():
+        raise ConfigurationError("E_WINDOWS_IMAGE_PREVIEW_BINDING_INVALID")
+    print(json.dumps({"status": "rendered", "selected_ordinals": len(selected), "counts": counts}))
+    return 0
+
+
+def cmd_image_vector_preview_status(args: argparse.Namespace) -> int:
+    from .data_plane_task import _data_plane_relay_receipt_path, _selected_image_candidates
+    from .static_svg_preview import UNSUPPORTED_KINDS
+
+    work = Path(args.workspace).resolve()
+    relay, task = _load_bound_data_plane_relay(work, _path_in_workspace(work, args.relay, must_exist=True))
+    renderer = str(Path(__file__).with_name("static_svg_preview.py").resolve())
+    if (task["worker_role"] != "image_ui_inventory" or not task.get("image_candidate_ordinals")
+            or not any(binding["argv"][0] == renderer for binding in task.get("offline_processing", []))):
+        raise ConfigurationError("E_STATIC_SVG_PREVIEW_NOT_BOUND")
+    selected = _selected_image_candidates(task)
+    receipt_path = _data_plane_relay_receipt_path(work, relay, task)
+    receipt = json.loads(receipt_path.read_bytes()) if receipt_path.is_file() else {}
+    if receipt.get("task_id") != task["task_id"] or not receipt.get("execution", {}).get("complete"):
+        print(json.dumps({"status": "awaiting_receipt", "selected_ordinals": len(selected)}))
+        return 0
+    index = work / ".game-l10n/data-plane/static-svg-preview" / task["task_id"] / "index.json"
+    if index.resolve() != index:
+        raise ConfigurationError("E_STATIC_SVG_PREVIEW_NOT_BOUND")
+    if not index.is_file():
+        print(json.dumps({"status": "renderer_output_absent", "selected_ordinals": len(selected)}))
+        return 0
+    data = json.loads(index.read_bytes())
+    seen = set()
+    rendered = set()
+    counts = {}
+    unsupported: dict[str, list[int]] = {}
+    for row in data["assets"]:
+        ordinal, status = row.get("ordinal"), row.get("status")
+        if (type(ordinal) is not int or ordinal not in selected or ordinal in seen
+                or status not in ("previewed", "unsupported_svg", "source_changed")):
+            raise ConfigurationError("E_STATIC_SVG_PREVIEW_NOT_BOUND")
+        seen.add(ordinal)
+        if status == "previewed":
+            rendered.add(ordinal)
+        if status == "unsupported_svg":
+            reason = row.get("reason", "unspecified")
+            if reason != "unspecified" and reason not in UNSUPPORTED_KINDS:
+                raise ConfigurationError("E_STATIC_SVG_PREVIEW_NOT_BOUND")
+            unsupported.setdefault(reason, []).append(ordinal)
+        counts[status] = counts.get(status, 0) + 1
+    for i, sheet in enumerate(data["sheets"], 1):
+        expected = f"sheet-{i:03d}.svg"
+        path = index.parent / expected
+        if (sheet.get("file") != expected or path.resolve() != path or not path.is_file()
+                or not isinstance(sheet.get("ordinals"), list) or not 1 <= len(sheet["ordinals"]) <= 6):
+            raise ConfigurationError("E_STATIC_SVG_PREVIEW_NOT_BOUND")
+        for ordinal in sheet["ordinals"]:
+            if type(ordinal) is not int or ordinal not in rendered:
+                raise ConfigurationError("E_STATIC_SVG_PREVIEW_NOT_BOUND")
+            rendered.remove(ordinal)
+    if seen != selected.keys() or rendered:
+        raise ConfigurationError("E_STATIC_SVG_PREVIEW_NOT_BOUND")
+    print(json.dumps({"status": "rendered", "selected_ordinals": len(selected), "counts": counts,
+                      "unsupported_ordinals_by_reason": unsupported}))
     return 0
 
 
@@ -1480,13 +1705,35 @@ def cmd_correction_ui(args: argparse.Namespace) -> int:
 def cmd_verify_inventory(args: argparse.Namespace) -> int:
     work_dir = Path(args.workspace).resolve()
     require_sdk_activation(work_dir, load_config(work_dir))
-    primary = _path_in_workspace(work_dir, args.primary, must_exist=True)
-    independent = _path_in_workspace(work_dir, args.independent, must_exist=True)
+    if args.current_pair:
+        if args.primary or args.independent:
+            raise ValueError("--current-pair cannot be combined with explicit paths")
+        require_control_plane_ready(work_dir)
+        saved = json.loads((work_dir / ".game-l10n/inventory-attestation.json").read_bytes())
+        primary, independent = (_path_in_workspace(work_dir, saved[f"{role}_path"], must_exist=True)
+                                for role in ("primary", "independent"))
+        bindings = saved["constraint_inputs"][:2]
+        if [item["path"] for item in bindings] != [str(primary), str(independent)]:
+            raise ConfigurationError("E_INVENTORY_CACHED_PAIR_STALE")
+        for item, path in zip(bindings, (primary, independent), strict=True):
+            with path.open("rb") as source:
+                if hashlib.file_digest(source, "sha256").hexdigest() != item["sha256"]:
+                    raise ConfigurationError("E_INVENTORY_CACHED_PAIR_STALE")
+    else:
+        if not args.primary or not args.independent:
+            raise ValueError("--primary and --independent are both required without --current-pair")
+        primary = _path_in_workspace(work_dir, args.primary, must_exist=True)
+        independent = _path_in_workspace(work_dir, args.independent, must_exist=True)
     if primary == independent:
         raise ValueError("Primary and independent inventory files must differ")
     state = save_inventory_attestation(work_dir, primary, independent)
-    print(json.dumps(state))
-    return 0 if state["static_complete"] else 1
+    if args.accept_unresolved_display:
+        state = {**state, "user_display_skip": record_inventory_display_skip(work_dir, state)}
+    public = _public_inventory_gate(state) if args.current_pair else state
+    if args.current_pair and "user_display_skip" in state:
+        public.update(primary_path=str(primary), user_display_skip=state["user_display_skip"])
+    print(json.dumps(public))
+    return 0 if state["static_complete"] or "user_display_skip" in state else 1
 
 
 def cmd_record_runtime_coverage(args: argparse.Namespace) -> int:
@@ -1597,6 +1844,8 @@ def cmd_native_pass_step(args: argparse.Namespace) -> int:
         require_runtime=True,
         resume_relay=getattr(args, "resume_relay", False),
         confirm_rewrite_workers_stopped=args.confirm_rewrite_workers_stopped,
+        omp_handoff_width=args.omp_handoff_width,
+        closed_omp_relay_owner=getattr(args, "closed_omp_relay_owner", None),
     )
     print(json.dumps(result, ensure_ascii=False))
     return 0
@@ -1651,10 +1900,96 @@ def cmd_validate_control_envelope(args: argparse.Namespace) -> int:
 
 
 def cmd_check_extractor_preparation(args: argparse.Namespace) -> int:
+    from .data_plane_task import _atomic_json
+
     work_dir = Path(args.workspace).resolve()
-    result = check_extractor_preparation(
-        work_dir, _path_in_workspace(work_dir, args.relay, must_exist=True)
-    )
+    relay_path = _path_in_workspace(work_dir, args.relay, must_exist=True)
+    result = None
+    relay, task = _load_bound_data_plane_relay(work_dir, relay_path)
+    envelope_path = _path_in_workspace(work_dir, relay["expected_envelope"])
+    if envelope_path != work_dir / task["output_envelope"]:
+        raise ConfigurationError("E_EXTRACTOR_PREPARATION_PENDING")
+    verification_only = task.get("display_inventory_preparation", {}).get("verification_only") is True
+    if verification_only and ("launch_contract" in relay or envelope_path.exists()):
+        raise ConfigurationError("E_EXTRACTOR_PREPARATION_PENDING: verification relay already used or has a worker")
+    try:
+        result = check_extractor_preparation(work_dir, relay_path)
+    except ConfigurationError as exc:
+        if not verification_only:
+            raise
+        failure = envelope_path.with_name(envelope_path.name.replace("control-envelope.", "preparation-failure.", 1))
+        _atomic_json(failure, {"task_id": task["task_id"], "fixture_error": str(exc)})
+        _atomic_json(envelope_path, {
+            "schema": "parr0t.control-envelope.v2", "worker_role": task["worker_role"],
+            "stage": task["stage"], "status": "error", "target_ids": [],
+            "counts": {"total": 1, "success": 0, "error": 1, "pending": 0},
+            "issue_codes": ["integrity_invalid"],
+            "artifact_paths": [task["output_artifact"], failure.relative_to(work_dir).as_posix()],
+            "queue_transitions": [], "route_evidence_path": "",
+        })
+    if result is not None and result["status"] == "ready":
+        cases = result["counts"]["cases"]
+        envelope = {
+            "schema": "parr0t.control-envelope.v2", "worker_role": task["worker_role"],
+            "stage": task["stage"], "status": "success", "target_ids": [],
+            "counts": {"total": cases, "success": cases, "error": 0, "pending": 0},
+            "issue_codes": [], "artifact_paths": [result["attestation_path"]],
+            "queue_transitions": [], "route_evidence_path": "",
+        }
+        if envelope_path.is_file() and json.loads(envelope_path.read_bytes()) != envelope:
+            raise ConfigurationError("E_EXTRACTOR_PREPARATION_PENDING")
+        if not envelope_path.exists():
+            _atomic_json(envelope_path, envelope)
+    if verification_only:
+        result = seal_data_plane_task(work_dir, relay_path, worker_ended=True)
+    print(json.dumps(result, ensure_ascii=False))
+    return 0
+
+
+def cmd_sdk_repair_scope_status(args: argparse.Namespace) -> int:
+    from .sdk_repair import _END_GATES, _scope_defaults, repair_scope_status
+
+    try:
+        work = Path(args.workspace).resolve()
+        result = repair_scope_status(work, _path_in_workspace(work, args.relay, must_exist=True))
+    except (GameL10nError, OSError, ValueError, TypeError, KeyError, AttributeError):
+        print(json.dumps(_scope_defaults()))
+        return 1
+    print(json.dumps(result))
+    return 0 if all(result[key] for key in _END_GATES if key != "repair_artifact_absent") else 1
+
+
+def cmd_recover_completed_sdk_repair_seal(args: argparse.Namespace) -> int:
+    from .sdk_repair import _scope_defaults, recover_completed_repair_seal, repair_scope_status
+
+    work = Path(args.workspace).resolve()
+    relay = None
+    try:
+        relay = _path_in_workspace(work, args.relay, must_exist=True)
+        result = recover_completed_repair_seal(work, relay)
+    except (GameL10nError, OSError, ValueError, TypeError, KeyError, AttributeError):
+        print(json.dumps(repair_scope_status(work, relay) if relay is not None else _scope_defaults()))
+        return 1
+    print(json.dumps(result))
+    return 0
+
+
+def cmd_prepare_sdk_repair_recovery_request(args: argparse.Namespace) -> int:
+    from .sdk_repair import prepare_recovery_request
+
+    work = Path(args.workspace).resolve()
+    relay = _path_in_workspace(work, args.relay, must_exist=True)
+    result = prepare_recovery_request(work, relay, output=args.output)
+    print(json.dumps(result))
+    return 0
+
+
+def cmd_recover_image_candidate_check(args: argparse.Namespace) -> int:
+    from .extractor_preparation import recover_image_candidate_check
+
+    work_dir = Path(args.workspace).resolve()
+    relay = _path_in_workspace(work_dir, args.relay, must_exist=True)
+    result = recover_image_candidate_check(work_dir, relay, load_config(work_dir))
     print(json.dumps(result, ensure_ascii=False))
     return 0
 
@@ -1662,15 +1997,174 @@ def cmd_check_extractor_preparation(args: argparse.Namespace) -> int:
 def cmd_prepare_data_plane_task(args: argparse.Namespace) -> int:
     work_dir = Path(args.workspace).resolve()
     config = load_config(work_dir)
+    if getattr(args, "context_reconcile_only", False):
+        from .data_plane_task import _context_reconciliation_report
+
+        allowed = {"command", "func", "workspace", "worker_role", "output", "context_reconcile_only"}
+        if (args.worker_role != "context_analyzer" or any(
+                value not in (None, False, "", []) for key, value in vars(args).items() if key not in allowed)):
+            raise ConfigurationError("E_CONTEXT_RECONCILIATION_OPTIONS: report only accepts a context task directory")
+        output = _path_in_workspace(work_dir, args.output) if args.output else data_plane_receipt_path(
+            work_dir, "context_analyzer").parent
+        try:
+            result = _context_reconciliation_report(work_dir, config, output)
+        except (GameL10nError, ValueError, OSError, KeyError, TypeError):
+            raise ConfigurationError("E_CONTEXT_RECONCILIATION_INVALID") from None
+        print(json.dumps(result, ensure_ascii=False))
+        return 0
     runtime_isolation(work_dir, native_runtime(work_dir, required=True))
     purpose = getattr(args, "purpose", "")
     if not purpose and getattr(args, "image_review_from", None):
         purpose = IMAGE_COHORT_REVIEW_PURPOSE
+    if not purpose and getattr(args, "image_revision_from", None):
+        purpose = IMAGE_COHORT_REVISION_PURPOSE
+    if request_path := getattr(args, "sdk_request", None):
+        from .sdk_operations import prepare_operation
+        request = json.loads(_path_in_workspace(work_dir, request_path, must_exist=True).read_bytes())
+        if isinstance(request, dict) and "repair" in request:
+            from .sdk_repair import require_repair_sdk_identity
+            activation = require_repair_sdk_identity(work_dir, config)
+        else:
+            activation = require_sdk_activation(work_dir, config)
+        options = prepare_operation(work_dir, activation, request,
+                                    {key: value for key, value in vars(args).items() if key != "func"})
+        config = {**config, "_sdk_operation": options}
+    if reviewed_input := getattr(args, "reviewed_text_input", None):
+        from .data_plane_task import VERIFIED_PARTIAL_PACKAGE_PURPOSE
+
+        if not (purpose == VERIFIED_PARTIAL_PACKAGE_PURPOSE
+                or (purpose == EXTRACTOR_PREPARATION_PURPOSE and args.prepare_display_application)):
+            raise ConfigurationError("E_REVIEWED_TEXT_PACKAGE_PURPOSE")
+        config = {**config, "_reviewed_text_input": str(_path_in_workspace(work_dir, reviewed_input, must_exist=True))}
+    repair = getattr(args, "reviewed_pack_repair_from", None)
+    if repair:
+        from .data_plane_task import VERIFIED_PARTIAL_PACKAGE_PURPOSE, _data_plane_relay_receipt_path
+
+        if not (reviewed_input and purpose == EXTRACTOR_PREPARATION_PURPOSE and args.prepare_display_application):
+            raise ConfigurationError("E_REVIEWED_TEXT_PACKAGE_PURPOSE")
+        previous = _path_in_workspace(work_dir, repair, must_exist=True)
+        relay, task = _load_bound_data_plane_relay(work_dir, previous)
+        receipt_path = _data_plane_relay_receipt_path(work_dir, relay, task)
+        receipt = json.loads(receipt_path.read_bytes())
+        bound = json.loads(Path(config["_reviewed_text_input"]).read_bytes())
+        package = task.get("verified_partial_package", {})
+        if (task.get("purpose") != VERIFIED_PARTIAL_PACKAGE_PURPOSE or package.get("reviewed_only") is not True
+                or receipt.get("task_id") != task["task_id"] or receipt.get("status") != "error"
+                or receipt.get("execution", {}).get("complete") is not True
+                or any(package.get(key) != value for key, value in bound.items())):
+            raise ConfigurationError("E_REVIEWED_TEXT_PACKAGE_REPAIR_BINDING")
+        config = {**config, "_reviewed_pack_repair": {
+            "relay": previous.relative_to(work_dir).as_posix(),
+            "receipt": receipt_path.relative_to(work_dir).as_posix(),
+            "receipt_sha256": hashlib.sha256(receipt_path.read_bytes()).hexdigest(),
+            "artifact_present": _path_in_workspace(work_dir, task["output_artifact"]).is_file(),
+        }}
+    if getattr(args, "verify_locale_display_coverage", False):
+        if purpose != LOCALE_PROBE_PURPOSE:
+            raise ConfigurationError("E_LOCALE_DISPLAY_COVERAGE_PROBE_REQUIRED")
+        config = {**config, "_verify_locale_display_coverage": True}
+    if getattr(args, "prepare_display_inventory", False):
+        if purpose != EXTRACTOR_PREPARATION_PURPOSE or args.prepare_locale_adapter or args.prepare_display_application:
+            raise ConfigurationError("E_DISPLAY_INVENTORY_PREPARATION_PURPOSE")
+        config = {**config, "_prepare_display_inventory": True}
+    if family := getattr(args, "display_repair_family", None):
+        if not args.prepare_display_inventory or args.verify_prepared_display_drivers:
+            raise ConfigurationError("E_DISPLAY_REPAIR_FAMILY_REQUIRES_RESIDUAL_PREPARATION")
+        config = {**config, "_display_repair_family": family}
+    if getattr(args, "verify_prepared_display_drivers", False):
+        if not args.prepare_display_inventory:
+            raise ConfigurationError("E_DISPLAY_INVENTORY_PREPARATION_PURPOSE")
+        config = {**config, "_verify_prepared_display_drivers": True}
+    if dialogue_relay := getattr(args, "missing_dialogue_cohort_from", None):
+        if args.worker_role != "context_analyzer" or purpose:
+            raise ConfigurationError("E_CONTEXT_COHORT_BINDING")
+        config = {**config, "_missing_dialogue_cohort": _read_missing_dialogue_cohort(
+            work_dir, _path_in_workspace(work_dir, dialogue_relay, must_exist=True))}
+    if cached_context := getattr(args, "retain_priority_context_workset", None):
+        cohort = config.get("_missing_dialogue_cohort")
+        if not cohort:
+            raise ConfigurationError("E_CONTEXT_COHORT_BINDING")
+        path = _path_in_workspace(work_dir, cached_context, must_exist=True)
+        payload = json.loads(path.read_bytes())
+        if payload.get("schema") != "parr0t.context-qualified-workset.v1":
+            raise ConfigurationError("E_CONTEXT_WORKSET_PREDECESSOR_INVALID")
+        hashes = {row.id: hashlib.sha256(row.source.encode("utf-8")).hexdigest() for row in read_segments(path)}
+        if any(cohort["targets"].get(key) != digest for key, digest in hashes.items()):
+            raise ConfigurationError("E_CONTEXT_WORKSET_PREDECESSOR_SOURCE_CHANGED")
+        config = {**config, "_missing_dialogue_prior_context": hashes}
+    if getattr(args, "residual_context_seeds", False):
+        cohort = config.get("_missing_dialogue_cohort", {})
+        if not cohort.get("surface_groups"):
+            raise ConfigurationError("E_CONTEXT_COHORT_BINDING")
+        targets = _cohort_context_representatives(cohort, config.get("_missing_dialogue_prior_context", {}))
+        if not targets:
+            print(json.dumps({"status": "no_new_context_targets", "targets": 0}))
+            return 0
+        config = {**config, "_missing_dialogue_cohort": {
+            **cohort, "targets": targets, "sha256": stable_hash([cohort["sha256"], "context-seeds", targets]),
+        }, "_missing_dialogue_prior_context": {}}
+    if proof := getattr(args, "context_recovery_wave", None):
+        if args.worker_role != "context_analyzer" or purpose:
+            raise ConfigurationError("E_CONTEXT_RECOVERY_PROOF_INVALID")
+        config = {**config, "_context_recovery_wave": _path_in_workspace(work_dir, proof, must_exist=True)}
+    if getattr(args, "compact_failed_context_input", False):
+        if args.worker_role != "context_analyzer" or purpose or getattr(args, "context_recovery_wave", None):
+            raise ConfigurationError("E_CONTEXT_INPUT_REPAIR_INVALID")
+        config = {**config, "_compact_failed_context_input": True}
+    if getattr(args, "user_requested_context_fallback", False):
+        if (args.worker_role != "context_analyzer" or purpose or not config.get("_missing_dialogue_cohort")
+                or config.get("_compact_failed_context_input")):
+            raise ConfigurationError("E_CONTEXT_FALLBACK_SCOPE_INVALID")
+        config = {**config, "_user_requested_context_fallback": True}
+    if getattr(args, "run_deterministic_inventory_in_relay", False):
+        config = {**config, "_run_deterministic_inventory_in_relay": True}
+    if getattr(args, "context_agreed_work_cohort", False):
+        if args.worker_role != "context_analyzer" or purpose:
+            raise ConfigurationError("E_CONTEXT_TASK_INVALID: work-only cohorts are limited to context analysis")
+        config = {**config, "_context_agreed_work_cohort": True}
     activation = None
     if args.worker_role != "source_probe" or purpose:
-        activation = require_sdk_activation(work_dir, config)
+        if config.get("_sdk_operation", {}).get("repair_admission"):
+            from .sdk_repair import require_repair_sdk_identity
+            activation = require_repair_sdk_identity(work_dir, config)
+        else:
+            activation = require_sdk_activation(work_dir, config)
     default_output = data_plane_receipt_path(work_dir, args.worker_role, purpose=purpose).parent
+    if getattr(args, "prepare_display_application", False):
+        default_output = default_output.with_name("display_application_preparation")
     output_value = args.output or str(default_output)
+    refresh_media = getattr(args, "refresh_engine_media_assets_from", None)
+    if config.get("_sdk_operation", {}).get("inspection_assets"):
+        inspection_assets = [_source_path(work_dir, path, config)
+                             for path in config["_sdk_operation"]["inspection_assets"]]
+    elif prior_media := (getattr(args, "reuse_engine_media_assets_from", None) or refresh_media):
+        from .data_plane_task import _data_plane_relay_receipt_path
+
+        if args.worker_role != "image_ui_inventory" or purpose != ENGINE_MEDIA_BINDINGS_PURPOSE:
+            raise ConfigurationError("E_ENGINE_MEDIA_SEED_CANDIDATES_REQUIRED")
+        prior = _path_in_workspace(work_dir, prior_media, must_exist=True)
+        old_relay, old_task = _load_bound_data_plane_relay(work_dir, prior)
+        receipt = json.loads(_data_plane_relay_receipt_path(work_dir, old_relay, old_task).read_bytes())
+        if (old_task.get("purpose") != purpose or receipt.get("task_id") != old_task["task_id"]
+                or not receipt.get("execution", {}).get("complete")
+                or (not refresh_media and (receipt.get("status") not in {"partial", "success"}
+                    or old_task["output_artifact"] not in receipt.get("artifact_paths", [])))):
+            raise ConfigurationError("E_ENGINE_MEDIA_SEED_CANDIDATES_REQUIRED")
+        if refresh_media and old_task["sdk_activation"].get("target") != activation.get("target"):
+            raise ConfigurationError("E_ENGINE_MEDIA_SEED_SDK_MISMATCH")
+        inspection_assets = [Path(row["path"]) for row in old_task["bound_local_assets"]]
+        if any(path.resolve() != path or not path.is_file() for path in inspection_assets):
+            raise ConfigurationError("E_ENGINE_MEDIA_BINDINGS_INVALID")
+        if refresh_media:
+            inspection_assets = [_source_path(work_dir, str(path), config) for path in inspection_assets]
+        elif any(hashlib.sha256(path.read_bytes()).hexdigest() != row["sha256"]
+                 for path, row in zip(inspection_assets, old_task["bound_local_assets"], strict=True)):
+            raise ConfigurationError("E_ENGINE_MEDIA_BINDINGS_INVALID")
+    else:
+        inspection_assets = (
+            [_source_path(work_dir, value, config) for value in args.inspection_asset]
+            if args.inspection_asset else None
+        )
     result = prepare_data_plane_task(
         work_dir,
         _path_in_workspace(work_dir, output_value),
@@ -1688,10 +2182,7 @@ def cmd_prepare_data_plane_task(args: argparse.Namespace) -> int:
             else None
         ),
         content_source_scope=getattr(args, "content_source_scope", None) or "",
-        inspection_assets=(
-            [_source_path(work_dir, value, config) for value in args.inspection_asset]
-            if args.inspection_asset else None
-        ),
+        inspection_assets=inspection_assets,
         offline_processing=(
             json.loads(_path_in_workspace(work_dir, args.offline_processing, must_exist=True).read_text(encoding="utf-8"))
             if args.offline_processing else None
@@ -1705,8 +2196,14 @@ def cmd_prepare_data_plane_task(args: argparse.Namespace) -> int:
         if getattr(args, "image_preview_index", None) else None,
         image_preview_sheets=getattr(args, "image_preview_sheet", None),
         image_preview_ordinals=getattr(args, "image_preview_ordinal", None),
+        image_candidate_ordinals=getattr(args, "image_candidate_ordinal", None),
+        image_draft_plan_from=_path_in_workspace(work_dir, args.image_draft_plan_from, must_exist=True)
+        if getattr(args, "image_draft_plan_from", None) else None,
+        image_draft_asset_ordinals=getattr(args, "image_draft_asset_ordinal", None),
         image_review_from=_path_in_workspace(work_dir, args.image_review_from, must_exist=True)
         if getattr(args, "image_review_from", None) else None,
+        image_revision_from=_path_in_workspace(work_dir, args.image_revision_from, must_exist=True)
+        if getattr(args, "image_revision_from", None) else None,
     )
     if (
         args.worker_role == "image_ui_inventory"
@@ -1727,11 +2224,10 @@ def cmd_prepare_data_plane_task(args: argparse.Namespace) -> int:
             work_dir, EXTRACTOR_PREPARATION_ACTION,
         )
     if result.get("status") == "ready":
-        bind_data_plane_launch(work_dir, work_dir / result["relay_path"])
-        result.update(
-            relay_prompt_line="PARR0T_OMP_RELAY=" + result["relay_path"],
-            worker_prompt_policy="include_launch_contract_worker_prompt_and_any_worker_prompt_line_verbatim_in_each_task",
-        )
+        result["relay_prompt_line"] = "PARR0T_OMP_RELAY=" + result["relay_path"]
+        if "local_worker_argv" not in result:
+            bind_data_plane_launch(work_dir, work_dir / result["relay_path"])
+            result["worker_prompt_policy"] = "include_launch_contract_worker_prompt_and_any_worker_prompt_line_verbatim_in_each_task"
         runtime = native_runtime(work_dir)
         if runtime["host"] == "omp" and runtime.get("transport", "collaboration") == "collaboration":
             result["tool_transport"] = tool_transport_contract(
@@ -1745,7 +2241,177 @@ def cmd_prepare_data_plane_task(args: argparse.Namespace) -> int:
                     str(work_dir), "--relay", result["relay_path"],
                 ],
             )
+    if repair:
+        result["prior_pack_artifact_present"] = config["_reviewed_pack_repair"]["artifact_present"]
     print(json.dumps(result, ensure_ascii=False))
+    return 0
+
+
+def _sealed_sdk_operation(work_dir: Path, relay_path: Path) -> tuple[dict, dict, Path]:
+    from .data_plane_task import _data_plane_relay_receipt_path
+    from .sdk_operations import operation_metadata
+
+    require_control_plane_ready(work_dir)
+    relay, task = _load_bound_data_plane_relay(work_dir, relay_path)
+    receipt = json.loads(_data_plane_relay_receipt_path(work_dir, relay, task).read_bytes())
+    if (not task.get("sdk_operation") or receipt.get("task_id") != task["task_id"]
+            or receipt.get("status") not in {"success", "partial"}
+            or receipt.get("execution", {}).get("complete") is not True
+            or task["output_artifact"] not in receipt.get("artifact_paths", ())):
+        raise ConfigurationError("E_SDK_OPERATION_RECOVERY_REQUIRED")
+    artifact = _path_in_workspace(work_dir, task["output_artifact"], must_exist=True)
+    metadata = operation_metadata(work_dir, task)
+    if receipt.get("sdk_metadata_sha256") != stable_hash(metadata):
+        raise ConfigurationError("E_SDK_OPERATION_METADATA_INVALID")
+    return task, metadata, artifact
+
+
+def cmd_sdk_operation_status(args: argparse.Namespace) -> int:
+    _, metadata, artifact = _sealed_sdk_operation(
+        Path(args.workspace).resolve(),
+        _path_in_workspace(Path(args.workspace).resolve(), args.relay, must_exist=True),
+    )
+    print(json.dumps({"metadata": metadata, "artifact": str(artifact)}))
+    return 0
+
+
+def _cohort_context_representatives(cohort, qualified):
+    sources = cohort["targets"]
+    return {ids[0]: sources[ids[0]] for ids in cohort["surface_groups"].values()
+            if not any(qualified.get(target) == sources[target] for target in ids)}
+
+
+def _read_missing_dialogue_cohort(work_dir: Path, relay_path: Path) -> dict:
+    require_control_plane_ready(work_dir)
+    task, report, artifact = _sealed_sdk_operation(work_dir, relay_path)
+    proof = report.get("work_cohort")
+    if not proof:
+        raise ConfigurationError("E_CONTEXT_COHORT_BINDING")
+    path = _path_in_workspace(work_dir, str(artifact.with_suffix(".missing-dialogue.json")), must_exist=True)
+    raw = path.read_bytes()
+    subset = json.loads(raw)
+    state = json.loads((work_dir / ".game-l10n/inventory-attestation.json").read_bytes())
+    if (hashlib.sha256(raw).hexdigest() != proof["sha256"] or subset["task_id"] != task["task_id"]
+            or len(subset["targets"]) != proof["targets"]
+            or str(_path_in_workspace(work_dir, subset["inventory"], must_exist=True)) != state["primary_path"]
+            or subset["inventory_sha256"] != state["constraint_inputs"][0]["sha256"]):
+        raise ConfigurationError("E_CONTEXT_COHORT_BINDING")
+    return {**subset, "sha256": proof["sha256"]}
+
+
+def _reviewed_text_artifact_path(
+    work_dir: Path, relay_path: Path, task: dict, receipt: dict, *, first_review: bool = False,
+) -> Path | None:
+    from zipfile import BadZipFile
+
+    from .data_plane_task import _check_reviewed_text_archive, _check_reviewed_text_archive_integrity
+    from .native_runtime import native_launch_evidence, require_native_workers_ended
+
+    artifact = task["output_artifact"]
+    if receipt["status"] == "success":
+        if receipt.get("artifact_paths") != [artifact]:
+            raise ConfigurationError("E_REVIEWED_TEXT_PACKAGE_BINDING")
+        return _path_in_workspace(work_dir, artifact, must_exist=True)
+    if receipt["status"] != "error":
+        return None
+    if receipt["issue_codes"] == ["E_NATIVE_WORKER_MODEL_UNAVAILABLE"]:
+        launch = native_launch_evidence(work_dir, relay_path)
+        if (launch["host"] != "omp" or launch["model_failure_code"] != "host_dispatch_denied"
+                or launch["issue_codes"] != receipt["issue_codes"]
+                or launch["started_workers"] != 1 or launch["expected_workers"] != 1):
+            return None
+    elif receipt["issue_codes"] != ["malformed_response"]:
+        return None
+    # A malformed worker envelope does not invalidate an independently bound
+    # package. Recover only the verified artifact; preserve the error receipt.
+    candidate = _path_in_workspace(work_dir, artifact)
+    if not candidate.is_file():
+        return None
+    try:
+        require_native_workers_ended(work_dir, relay_path, require_terminal_evidence=True)
+        check = _check_reviewed_text_archive_integrity if first_review else _check_reviewed_text_archive
+        check(work_dir, candidate, task["verified_partial_package"])
+    except (BadZipFile, ConfigurationError, OSError, ValueError):
+        return None
+    return candidate
+
+
+def cmd_reviewed_text_package_status(args: argparse.Namespace) -> int:
+    from .data_plane_task import VERIFIED_PARTIAL_PACKAGE_PURPOSE, _data_plane_relay_receipt_path
+
+    work_dir = Path(args.workspace).resolve()
+    require_control_plane_ready(work_dir)
+    relay_path = _path_in_workspace(work_dir, args.relay, must_exist=True)
+    relay, task = _load_bound_data_plane_relay(work_dir, relay_path)
+    receipt = json.loads(_data_plane_relay_receipt_path(work_dir, relay, task).read_bytes())
+    if (task.get("purpose") != VERIFIED_PARTIAL_PACKAGE_PURPOSE
+            or not (task.get("verified_partial_package", {}).get("reviewed_only")
+                    or task.get("verified_partial_package", {}).get("user_accepted"))
+            or receipt.get("task_id") != task["task_id"]
+            or receipt.get("execution", {}).get("complete") is not True):
+        raise ConfigurationError("E_REVIEWED_TEXT_PACKAGE_BINDING")
+    output = {"status": receipt["status"], "issues": receipt["issue_codes"]}
+    binding = task["verified_partial_package"]
+    required_results = getattr(args, "required_reviewed_results", None)
+    if required_results and binding.get("current_snapshot") is not True:
+        raise ConfigurationError("E_REQUIRED_REVIEWED_COMPARE_SNAPSHOT_REQUIRED")
+    package_path = _reviewed_text_artifact_path(work_dir, relay_path, task, receipt)
+    if package_path is not None and receipt["status"] != "success":
+        output.update(status="artifact_verified", receipt_status="error")
+    if package_path is not None:
+        with package_path.open("rb") as stream:
+            package_sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
+        # Report counts from the ZIP, not loosely related review queues.
+        if binding.get("current_snapshot") is True:
+            from zipfile import ZipFile
+            from .release_checkpoint import CHECKPOINT_NAME
+
+            with ZipFile(package_path) as archive:
+                entries = json.loads(archive.read(CHECKPOINT_NAME))["entries"]
+            reviewed = sum(row["status"] == "reviewed" for row in entries)
+            output.update(package=str(package_path), sha256=package_sha256, reviewed=reviewed,
+                          user_accepted=len(entries) - reviewed, unavailable_source_candidates=(
+                              binding["reviewed"] + binding.get("user_accepted", 0) - len(entries)
+                          ))
+            if required_results:
+                from .native_review import _approved_package_row
+                from .release_checkpoint import _required_reviewed_counts
+
+                required = read_translation_results(
+                    _path_in_workspace(work_dir, required_results, must_exist=True))
+                if (not required or len({row.segment_id for row in required}) != len(required)
+                        or any(row.status != "reviewed" or not _approved_package_row(work_dir, row, {})
+                               for row in required)):
+                    raise ConfigurationError("E_REQUIRED_REVIEWED_RESULTS_INVALID")
+                coverage = _required_reviewed_counts(entries, required)
+                output.update(coverage)
+                if coverage["required_applied"] != coverage["required_reviewed"]:
+                    output.update(status="error", issues=[*output["issues"], "E_REQUIRED_REVIEWED_NOT_PACKAGED"])
+        else:
+            output.update(package=str(package_path), sha256=package_sha256, reviewed=binding["reviewed"])
+            if user_accepted := binding.get("user_accepted"):
+                output["user_accepted"] = user_accepted
+    elif receipt["status"] == "error":
+        path = _path_in_workspace(work_dir, task["output_envelope"]).with_name("pack-build-failure.json")
+        if path.resolve() != path:
+            raise ConfigurationError("E_REVIEWED_TEXT_PACKAGE_BINDING")
+        if path.is_file():
+            failure = json.loads(path.read_bytes())
+            if failure.get("task_id") != task["task_id"]:
+                raise ConfigurationError("E_REVIEWED_TEXT_PACKAGE_BINDING")
+            code = str(failure.get("detail", "")).partition(":")[0]
+            allowed = {
+                "E_REVIEWED_PACK_PATH", "E_REVIEWED_PACK_SOURCE_CHANGED", "E_REVIEWED_PACK_UNBOUND_ROUTE",
+                "E_REVIEWED_PACK_INVENTORY_CHANGED", "E_REVIEWED_PACK_CANDIDATES_CHANGED",
+                "E_REVIEWED_PACK_NO_VERIFIED_ORIGINALS",
+                "E_REVIEWED_PACK_OPERAND", "E_REVIEWED_PACK_CONTROL_CHANGED", "E_REVIEWED_PACK_ROUNDTRIP",
+                "E_REVIEWED_PACK_RELAY", "E_REVIEWED_PACK_POLICY", "E_REVIEWED_PACK_INVENTORY",
+                "E_REVIEWED_PACK_SELECTION", "E_REVIEWED_PACK_APPROVAL", "E_REVIEWED_PACK_OUTPUT",
+                "E_REVIEWED_PACK_SOURCE", "replacement is not an eligible display target",
+                "protected control sequence changed",
+            }
+            output["build_failure"] = code if code in allowed else "unclassified_local_build_failure"
+    print(json.dumps(output))
     return 0
 
 
@@ -1763,7 +2429,21 @@ def cmd_engine_media_bindings_status(args: argparse.Namespace) -> int:
     receipt_path = data_plane_receipt_path(work_dir, "image_ui_inventory", purpose=purpose)
     public = current_data_plane_receipt(work_dir, "image_ui_inventory", purpose=purpose)
     if public is None or public["status"] not in {"success", "partial"}:
-        print(json.dumps({"status": "pending", "receipt": public}, ensure_ascii=False))
+        envelope = _path_in_workspace(work_dir, task["output_envelope"])
+        artifact = _path_in_workspace(work_dir, task["output_artifact"])
+        envelope_json_valid = False
+        if envelope.is_file():
+            try:
+                json.loads(envelope.read_text(encoding="utf-8"))
+                envelope_json_valid = True
+            except json.JSONDecodeError:
+                pass
+        print(json.dumps({"status": "pending", "receipt": public, "probe_output": {
+            "envelope_exists": envelope.is_file(), "envelope_json_valid": envelope_json_valid,
+            "artifact_exists": artifact.is_file(),
+            "receipt_matches_task": bool(public is not None and
+                json.loads(receipt_path.read_text(encoding="utf-8")).get("task_id") == relay["task_id"]),
+        }}, ensure_ascii=False))
         return 0
     receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
     artifact = _path_in_workspace(work_dir, task["output_artifact"], must_exist=True)
@@ -1809,6 +2489,9 @@ def cmd_engine_media_bindings_status(args: argparse.Namespace) -> int:
 
 def cmd_native_runtime(args: argparse.Namespace) -> int:
     work_dir = Path(args.workspace).resolve()
+    show_operational_policy = getattr(args, "operational_policy", False)
+    if show_operational_policy and args.host:
+        raise ConfigurationError("E_NATIVE_RUNTIME_INVALID: --operational-policy is read-only")
     if args.host:
         models = {}
         for binding in args.model or []:
@@ -1828,14 +2511,28 @@ def cmd_native_runtime(args: argparse.Namespace) -> int:
             role_models=role_models,
             user_requested_models=getattr(args, "user_requested_models", False),
             host_policy_fingerprint=getattr(args, "host_policy_fingerprint", None),
+            retired_routes=tuple(getattr(args, "retire_route", ()) or ()),
         )
     else:
         if (args.model or getattr(args, "role_model", None)
+                or getattr(args, "retire_route", None)
                 or getattr(args, "user_requested_models", False)
                 or getattr(args, "transport", None) or getattr(args, "omp_isolation", None)
                 or getattr(args, "host_policy_fingerprint", None)):
             raise ValueError("E_NATIVE_RUNTIME_INVALID: model overrides require --host")
         result = native_runtime(work_dir, required=True)
+        if show_operational_policy:
+            from .native_runtime import active_execution_environment_policy
+
+            result = {
+                "host": result["host"],
+                "omp_isolation": result.get("omp_isolation"),
+                "execution_environment_policy": active_execution_environment_policy(work_dir),
+                "translation_route_plan": _native_translation_retry_plan(work_dir, load_config(work_dir)),
+            }
+        role_policy = read_user_role_policy(work_dir)
+        if role_policy["locked_roles"] or role_policy["denied_model_prefixes"]:
+            result = {**result, "user_role_policy": role_policy}
     print(json.dumps(result, ensure_ascii=False))
     return 0
 
@@ -1843,14 +2540,31 @@ def cmd_native_runtime(args: argparse.Namespace) -> int:
 def cmd_native_model_match(args: argparse.Namespace) -> int:
     from .native_host import match_omp_model
 
-    result = match_omp_model(Path(args.workspace).resolve(), args.requested,
-                             provider=args.provider, eligible=args.eligible_model)
+    result = match_omp_model(Path(args.workspace).resolve(), args.requested or "",
+                             provider=args.provider, eligible=args.eligible_model,
+                             default_role=getattr(args, "default_role", None))
     print(json.dumps(result, ensure_ascii=False))
     return 0
 
 
 def cmd_configure_native_host(args: argparse.Namespace) -> int:
-    result = configure_native_host(Path(args.workspace).resolve(), args.host, args.endpoint, args.api_key_env)
+    from .native_host import HOST_PROTOCOL, NEON_OPENCODEX_PROTOCOL
+    from .neon_host import DEFAULT_OPENCODEX_ENDPOINT
+
+    protocol = (
+        NEON_OPENCODEX_PROTOCOL
+        if getattr(args, "protocol", "native-host-api") == "neon-opencodex-proxy"
+        else HOST_PROTOCOL
+    )
+    endpoint = args.endpoint or (
+        DEFAULT_OPENCODEX_ENDPOINT if protocol == NEON_OPENCODEX_PROTOCOL else None
+    )
+    if not endpoint:
+        raise ConfigurationError("E_NATIVE_HOST_PROFILE_INVALID: --endpoint is required")
+    result = configure_native_host(
+        Path(args.workspace).resolve(), args.host, endpoint, args.api_key_env,
+        protocol=protocol, max_workers=getattr(args, "max_workers", None),
+    )
     print(json.dumps(result))
     return 0
 
@@ -1872,6 +2586,158 @@ def cmd_run_native_broker(args: argparse.Namespace) -> int:
     with live_processing_ui(operation="native_broker", total_records=metadata["records"]) as progress:
         result = run_native_broker(work_dir, relay, progress=progress.update)
     print(json.dumps(result, ensure_ascii=False))
+    return 0
+
+
+def cmd_run_neon_pass(args: argparse.Namespace) -> int:
+    work_dir = Path(args.workspace).resolve()
+    config = load_config(work_dir)
+    require_sdk_activation(work_dir, config)
+    manifest = _path_in_workspace(work_dir, args.manifest, must_exist=True)
+    results_dir = _path_in_workspace(work_dir, args.results_dir)
+    max_waves = args.max_waves
+    if max_waves is not None and max_waves < 1:
+        raise ConfigurationError("E_NATIVE_NEON_MAX_WAVES_INVALID")
+    waves_executed = 0
+    receipts: list[dict[str, Any]] = []
+    subagent_handoff: dict[str, Any] | None = None
+    while True:
+        step = native_control_step(
+            work_dir, manifest, results_dir,
+            require_relay_receipt=True, require_runtime=True,
+        )
+        relay_info = step.get("relay") or {}
+        if step["action"] != "dispatch_isolated_wave_relay":
+            break
+        if relay_info.get("executor") != "native-host-api" or not relay_info.get("dispatch"):
+            break
+        if max_waves is not None and waves_executed >= max_waves:
+            break
+        relay_path = _path_in_workspace(work_dir, relay_info["dispatch"], must_exist=True)
+        sealed = run_native_broker(work_dir, relay_path, poll_seconds=0)
+        if sealed.get("status") == "subagent_dispatch_required":
+            subagent_handoff = sealed
+            break
+        receipts.append({
+            "wave": step["wave"],
+            "receipt": sealed.get("receipt"),
+            "status": sealed.get("status"),
+            "issue_codes": sealed.get("issue_codes", []),
+            "timing": sealed.get("timing"),
+        })
+        waves_executed += 1
+        if sealed.get("status") == "pending" or sealed.get("issue_codes"):
+            step = native_control_step(
+                work_dir, manifest, results_dir,
+                require_relay_receipt=True, require_runtime=True,
+            )
+            break
+    payload = {
+        "schema": "parr0t.neon-pass-run.v1",
+        "waves_executed": waves_executed,
+        "receipts": receipts,
+        "final_step": step,
+    }
+    if subagent_handoff is not None:
+        payload["subagent_dispatch_required"] = subagent_handoff
+    print(json.dumps(payload, ensure_ascii=False))
+    return 0 if subagent_handoff is not None or step["action"] in {"aggregate_completed_pass", "dispatch_isolated_wave_relay"} else 1
+
+
+def cmd_compile_terminology_guidance(args: argparse.Namespace) -> int:
+    from .terminology_guidance import audit_review_context_readiness, compile_terminology_guidance
+
+    work_dir = Path(args.workspace).resolve()
+    config = load_config(work_dir)
+    require_sdk_activation(work_dir, config)
+    if args.check_only:
+        payload = audit_review_context_readiness(work_dir)
+    else:
+        payload = compile_terminology_guidance(
+            work_dir,
+            resolve_conflicts_via_sol=bool(args.resolve_conflicts_via_sol),
+            extract_proper_nouns_via_sol=bool(args.extract_proper_nouns_via_sol),
+            promote_safe_glossary=bool(args.promote_safe_glossary),
+        )
+    print(json.dumps(payload, ensure_ascii=False))
+    return 0
+
+
+def cmd_filter_rewrite_queue(args: argparse.Namespace) -> int:
+    from .terminology_guidance import filter_rewrite_queues
+
+    work_dir = Path(args.workspace).resolve()
+    config = load_config(work_dir)
+    require_sdk_activation(work_dir, config)
+    payload = filter_rewrite_queues(
+        work_dir,
+        [Path(p) for p in args.input],
+        max_concurrency=int(args.max_concurrency),
+    )
+    print(json.dumps(payload, ensure_ascii=False))
+    return 0
+
+
+def cmd_render_progress_dashboard(args: argparse.Namespace) -> int:
+    from .antigravity_sdk import record_activity_event, render_progress_dashboard
+
+    work_dir = Path(args.workspace).resolve()
+    if args.log_stage and args.log_event:
+        record_activity_event(
+            work_dir,
+            stage=args.log_stage,
+            event=args.log_event,
+            status=args.log_status,
+        )
+    elif args.log_stage or args.log_event:
+        raise ConfigurationError("E_ANTIGRAVITY_ACTIVITY_ARGS: provide both --log-stage and --log-event")
+    result = render_progress_dashboard(
+        work_dir,
+        html_out=(Path(args.html_out).resolve() if args.html_out else None),
+        md_out=(Path(args.md_out).resolve() if args.md_out else None),
+        state_out=(Path(args.state_out).resolve() if args.state_out else None),
+        log_out=(Path(args.log_out).resolve() if args.log_out else None),
+        state_url=args.state_url,
+        log_url=args.log_url,
+        api_url=args.api_url,
+        api_logs_url=args.api_logs_url,
+        api_limits_url=args.api_limits_url,
+        api_streams_url=args.api_streams_url,
+        poll_ms=int(args.poll_ms),
+        refresh_unique=bool(args.refresh_unique_cache),
+        approved_binding=(Path(args.approved_binding) if args.approved_binding else None),
+    )
+    print(json.dumps(result, ensure_ascii=False))
+    return 0
+
+
+def cmd_watch_progress_dashboard(args: argparse.Namespace) -> int:
+    from .antigravity_sdk import watch_progress_dashboard
+
+    work_dir = Path(args.workspace).resolve()
+    state_out = Path(args.state_out).resolve() if args.state_out else None
+    log_out = Path(args.log_out).resolve() if args.log_out else None
+    html_out = Path(args.html_out).resolve() if args.html_out else None
+    md_out = Path(args.md_out).resolve() if args.md_out else None
+
+    def _emit_start(payload: dict[str, object]) -> None:
+        if args.max_ticks == 0:
+            print(json.dumps(payload, ensure_ascii=False), flush=True)
+
+    result = watch_progress_dashboard(
+        work_dir,
+        state_out=state_out,
+        log_out=log_out,
+        html_out=html_out,
+        md_out=md_out,
+        interval_seconds=float(args.interval_seconds),
+        resume_refresh_seconds=float(args.resume_refresh_seconds),
+        max_ticks=int(args.max_ticks),
+        serve_http=bool(args.serve_http),
+        http_port=int(args.http_port),
+        on_start=_emit_start,
+    )
+    print(json.dumps(result, ensure_ascii=False), flush=True)
     return 0
 
 
@@ -1931,6 +2797,83 @@ def cmd_commit_context_fragment(args: argparse.Namespace) -> int:
     return 0
 
 
+def _verified_completed_review_sources(work_dir: Path, config: dict) -> dict[str, str]:
+    completion, issue = _read_status_object(
+        work_dir / ".game-l10n/completion-attestation.json", label="COMPLETION_ATTESTATION",
+        expected_schema=COMPLETION_SCHEMA,
+    )
+    if (issue or completion is None or not _completion_state_valid(completion)
+            or not completion["semantic_completion"]
+            or completion["target_language"]["binding"] != language_binding(work_dir, config)
+            or _completion_result_issue(work_dir, completion)):
+        raise ConfigurationError("E_CONTEXT_WORKSET_PRIOR_REVIEW_UNVERIFIED")
+    results = read_translation_results(Path(completion["result_artifact"]["path"]))
+    return {row.segment_id: row.source for row in results
+            if row.status == "reviewed" and row.acceptance_authority == "reviewer"
+            and row.candidate_digest == stable_hash(row.text)}
+
+
+def _retained_review_sources(args, work_dir, config):
+    from .data_plane_task import _reviewed_package_binding
+    from .native_review import _approved_package_row
+
+    retained = (_verified_completed_review_sources(work_dir, config)
+                if getattr(args, "retain_completed_review", False) else {})
+    for name in getattr(args, "retain_approved_results", ()):
+        path = _path_in_workspace(work_dir, name, must_exist=True)
+        binding = _reviewed_package_binding(work_dir, path.with_suffix(".binding.json"))
+        if work_dir / binding["result"] != path or binding.get("user_accepted"):
+            raise ConfigurationError("E_REVIEWED_TEXT_PACKAGE_INPUT")
+        rows = read_translation_results(path)
+        if len(rows) != binding["reviewed"] or len({row.segment_id for row in rows}) != len(rows):
+            raise ConfigurationError("E_REVIEWED_TEXT_PACKAGE_INPUT")
+        for row in rows:
+            if row.status != "reviewed" or not _approved_package_row(work_dir, row, {}):
+                raise ConfigurationError("E_REVIEWED_TEXT_PACKAGE_INPUT")
+            if row.segment_id in retained and retained[row.segment_id] != row.source:
+                raise ConfigurationError("E_CONTEXT_WORKSET_PREDECESSOR_SOURCE_CHANGED")
+            retained[row.segment_id] = row.source
+    return retained
+
+
+def cmd_export_context_workset(args: argparse.Namespace) -> int:
+    from .data_plane_task import export_context_workset, export_deterministic_ui_workset
+    from .native_followup import verified_native_translation_sources
+
+    work_dir = Path(args.workspace).resolve()
+    config = load_config(work_dir)
+    if relay := getattr(args, "missing_dialogue_cohort_from", None):
+        if args.deterministic_ui_only:
+            raise ConfigurationError("E_CONTEXT_COHORT_BINDING")
+        config = {**config, "_missing_dialogue_cohort": _read_missing_dialogue_cohort(
+            work_dir, _path_in_workspace(work_dir, relay, must_exist=True))}
+    if context_relay := getattr(args, "context_relay", None):
+        config = {**config, "_context_workset_relay": _path_in_workspace(work_dir, context_relay, must_exist=True)}
+    retained = _retained_review_sources(args, work_dir, config)
+    for value in getattr(args, "previous_native_pass", ()):
+        manifest = _path_in_workspace(work_dir, value, must_exist=True)
+        for target, source in verified_native_translation_sources(work_dir, manifest).items():
+            if target in retained and retained[target] != source:
+                raise ConfigurationError("E_CONTEXT_WORKSET_PREDECESSOR_SOURCE_CHANGED")
+            retained[target] = source
+    output = _path_in_workspace(work_dir, args.output)
+    previous = [_path_in_workspace(work_dir, path, must_exist=True) for path in args.previous]
+    if args.deterministic_ui_only:
+        final = export_deterministic_ui_workset(
+            work_dir, output, retained=retained, previous=previous,
+            context_relay=config.get("_context_workset_relay"),
+        )
+    else:
+        final = export_context_workset(
+            work_dir, output, retained=retained, previous=previous, config=config,
+            include_committed_active=args.include_committed_active,
+        )
+    print(json.dumps(final, ensure_ascii=False))
+    return 0
+
+
+
+
 def cmd_finalize_context_fragments(args: argparse.Namespace) -> int:
     work_dir = Path(args.workspace).resolve()
     result = finalize_context_fragments(
@@ -1939,6 +2882,25 @@ def cmd_finalize_context_fragments(args: argparse.Namespace) -> int:
     )
     print(json.dumps(result, ensure_ascii=False))
     return 0 if result["status"] in {"success", "partial"} else 1
+
+
+def cmd_accept_incomplete_context(args: argparse.Namespace) -> int:
+    work_dir = Path(args.workspace).resolve()
+    require_sdk_activation(work_dir, load_config(work_dir))
+    result = accept_incomplete_context(work_dir, expected_missing=args.expected_missing)
+    print(json.dumps(result, ensure_ascii=False))
+    return 0
+
+
+
+
+def _cmd_context_claim_status(args: argparse.Namespace) -> int:
+    from .data_plane_task import _context_claim_status
+
+    work_dir = Path(args.workspace).resolve()
+    relay = _path_in_workspace(work_dir, args.relay, must_exist=True)
+    print(json.dumps(_context_claim_status(work_dir, relay)))
+    return 0
 
 
 def cmd_seal_data_plane_task(args: argparse.Namespace) -> int:
@@ -1953,6 +2915,13 @@ def cmd_seal_data_plane_task(args: argparse.Namespace) -> int:
     # a successfully recorded outcome, not a CLI failure that authorizes a
     # relay to improvise prose or retry outside the core contract.
     return 0 if args.worker_ended or result["status"] in {"success", "partial"} else 1
+
+
+def cmd_run_bound_locale_inventory(args: argparse.Namespace) -> int:
+    work_dir = Path(args.workspace).resolve()
+    result = run_bound_locale_inventory(work_dir, _path_in_workspace(work_dir, args.relay, must_exist=True))
+    print(json.dumps(result, ensure_ascii=False))
+    return 0
 
 
 def cmd_control_plane_status(args: argparse.Namespace) -> int:
@@ -2050,22 +3019,48 @@ def cmd_user_request(args: argparse.Namespace) -> int:
 
 
 def cmd_framework_status(args: argparse.Namespace) -> int:
-    print(json.dumps({
-        "framework_session": framework_session_state(Path(args.workspace).resolve()),
+    work_dir = Path(args.workspace).resolve()
+    payload: dict[str, Any] = {
+        "framework_session": framework_session_state(work_dir),
         "core_runtime": _core_runtime(),
-    }, ensure_ascii=False))
+    }
+    role_policy = read_user_role_policy(work_dir)
+    if role_policy["locked_roles"] or role_policy["denied_model_prefixes"]:
+        payload["user_role_policy"] = role_policy
+    print(json.dumps(payload, ensure_ascii=False))
     return 0
 
 
 def cmd_framework_mode(args: argparse.Namespace) -> int:
-    approval = read_framework_approval(getattr(sys.stdin, "buffer", sys.stdin)) if args.approval_stdin else None
-    result = change_framework_mode(
-        Path(args.workspace).resolve(), args.mode,
-        user_requested=args.user_requested,
-        logs=[Path(value) for value in args.log],
-        omp_subagents=args.omp_subagent,
-        approval=approval,
-    )
+    work_dir = Path(args.workspace).resolve()
+    neon_session = getattr(args, "neon_root_session", None)
+    if neon_session is not None and (args.approval_stdin or args.omp_subagent):
+        raise ConfigurationError(
+            "E_FRAMEWORK_APPROVAL_INVALID: --neon-root-session cannot be combined with OMP approval options"
+        )
+    logs = [Path(value) for value in args.log]
+    temp_record: Path | None = None
+    if neon_session is not None:
+        if not args.user_requested:
+            raise ConfigurationError("E_FRAMEWORK_USER_REQUEST_REQUIRED: explicit user request required")
+        from .neon_host import issue_neon_framework_approval
+
+        approval, temp_record = issue_neon_framework_approval(
+            work_dir, args.mode, session_id=neon_session, logs=logs,
+        )
+    else:
+        approval = read_framework_approval(getattr(sys.stdin, "buffer", sys.stdin)) if args.approval_stdin else None
+    try:
+        result = change_framework_mode(
+            work_dir, args.mode,
+            user_requested=args.user_requested,
+            logs=logs,
+            omp_subagents=args.omp_subagent,
+            approval=approval,
+        )
+    finally:
+        if temp_record is not None:
+            temp_record.unlink(missing_ok=True)
     result["core_runtime"] = _core_runtime()
     if args.mode == "analysis":
         result.update(_analysis_contracts())
@@ -2084,8 +3079,42 @@ def _prepare_native_pass(args: argparse.Namespace) -> dict[str, Any]:
     config = load_config(work_dir)
     require_sdk_activation(work_dir, config)
     source = _path_in_workspace(work_dir, args.input, must_exist=True)
+    retained = _retained_review_sources(args, work_dir, config)
+    export_pending = getattr(args, "export_pending_input", None)
+    segments = None
+    if retained or export_pending:
+        review_input = args.pass_kind in {"triage", "strong_review", "review", "rewrite"}
+        if review_input:
+            from .models import Segment
+            from .native_followup import _read_jsonl
+            serialized = (_read_jsonl(source) if source.suffix == ".jsonl"
+                          else json.loads(source.read_bytes())["segments"])
+            segments = [Segment(**row) for row in serialized]
+        else:
+            segments = read_segments(source)
+        if export_pending:
+            if not review_input or not getattr(args, "retain_approved_results", ()):
+                raise ConfigurationError("E_NATIVE_REVIEW_EVIDENCE_INVALID")
+            from .native_review import _review_admission
+            _review_admission(work_dir, segments, config.get("routing", {}), stage=None)
+        original_count = len(segments)
+        segments = [row for row in segments if retained.get(row.id) != row.source]
+        if export_pending:
+            from .native_followup import _atomic_json
+            pending_path = _path_in_workspace(work_dir, export_pending)
+            if pending_path.exists() or pending_path.suffix != ".json":
+                raise ConfigurationError("E_NATIVE_REVIEW_OUTPUT_INVALID")
+            _atomic_json(pending_path, {"schema": "parr0t.native-review-queue.v1", "adjacency": "bound",
+                                        "segments": [asdict(row) for row in segments]})
+            return {"workset": pending_path.relative_to(work_dir).as_posix(), "records": len(segments),
+                    "retained_reviewed_targets": original_count - len(segments), "dispatch_ready": False}
+        if not segments:
+            return {"status": "no_pending_targets", "records": 0, "tasks": 0, "dispatch_ready": False,
+                    "retained_reviewed_targets": original_count}
     extra_fallback = getattr(args, "user_requested_additional_fallback_review", False)
-    output = None if extra_fallback else _path_in_workspace(work_dir, args.output)
+    extra_rewrite = getattr(args, "user_requested_additional_fallback_rewrite", False)
+    packing_only = getattr(args, "packing_only", False)
+    output = None if extra_fallback or extra_rewrite or packing_only else _path_in_workspace(work_dir, args.output)
     execution = config.get("execution", {})
     requested_pass_kind = args.pass_kind
     if requested_pass_kind in {"triage", "strong_review"}:
@@ -2108,17 +3137,68 @@ def _prepare_native_pass(args: argparse.Namespace) -> dict[str, Any]:
     custom_native_mode = config.get("provider_preset") == "custom"
     declared_native_roles = native_role_models(config)
     ordered_native_review = bool(declared_native_roles) and pass_kind in {"review", "rewrite"}
-    segments = read_segments(source)
+    if segments is None:
+        segments = read_segments(source)
+    if pass_kind == "review" and not (extra_fallback or extra_rewrite or packing_only):
+        from .native_review import _current_context_first_review_task_output
+        canonical = _current_context_first_review_task_output(work_dir, source, segments)
+        if canonical is not None:
+            output = canonical
+    if packing_only:
+        if pass_kind != "rewrite":
+            raise ConfigurationError("Packing-only measurement currently requires --pass-kind rewrite")
+        from .native_pass import _pack_native_batches
+        from .native_review import _review_admission, _review_candidate_locked, _review_queue_superseded
+
+        _review_admission(work_dir, segments, config["routing"], stage="review-rewrite")
+        pending = [segment for segment in segments
+                   if not _review_candidate_locked(work_dir, segment)
+                   and not _review_queue_superseded(work_dir, segment)]
+        max_records = (args.max_records if args.max_records is not None
+                       else int(execution.get("native_review_shard_records", DEFAULT_REVIEW_MAX_RECORDS)))
+        min_records = (args.min_records if args.min_records is not None
+                       else min(int(execution.get("native_review_shard_min_records", DEFAULT_REVIEW_MIN_RECORDS)), max_records))
+        max_material_tokens = (args.max_material_tokens if args.max_material_tokens is not None
+                               else int(execution.get("native_review_shard_material_tokens", DEFAULT_REVIEW_MAX_MATERIAL_TOKENS)))
+        if (type(max_records) is not int or max_records < 1
+                or type(min_records) is not int or not 1 <= min_records <= max_records
+                or type(max_material_tokens) is not int or max_material_tokens < 1):
+            raise ConfigurationError("Packing bounds must be positive with min_records <= max_records")
+        batches = _pack_native_batches(
+            pending, pass_kind=pass_kind, task_max_records=max_records,
+            task_min_records=min_records, task_max_material_tokens=max_material_tokens,
+        )
+        sizes = [len(batch) for batch in batches]
+        return {"mode": "packing_only", "dispatch_ready": False,
+                "route_admission": "not_evaluated", "records": len(pending),
+                "skipped_locked_or_superseded": len(segments) - len(pending),
+                "tasks": len(batches), "task_sizes": sizes,
+                "max_records": max_records, "min_records": min_records,
+                "max_material_tokens": max_material_tokens, "started_model_workers": 0}
     review_selection = None
+    review_queue_routes: dict[str, str] = {}
+    tone_review = False
     if pass_kind in {"review", "rewrite"}:
-        from .native_review import _review_admission
+        from .native_review import REVIEW_STATE_KEY, _PACKAGED_DRAFT_REVIEW, _review_admission
 
         stage = ("review-rewrite" if pass_kind == "rewrite"
                  else "review-triage" if args.review_tier == "triage" else "review")
-        review_selection = _review_admission(work_dir, segments, config.get("routing", {}), stage=stage)
-    if extra_fallback and (
-        pass_kind != "review" or args.review_tier != "strong" or not ordered_native_review
-        or args.native_provider is not None or args.route_attempt is not None
+        review_selection = _review_admission(
+            work_dir, segments, config.get("routing", {}), stage=stage, queue_routes=review_queue_routes,
+        )
+        tone_flags = [
+            (segment.metadata.get(REVIEW_STATE_KEY, {}).get("metadata", {})
+             .get(_PACKAGED_DRAFT_REVIEW, {}).get("kind") == "dialogue-tone")
+            for segment in segments
+        ]
+        tone_review = any(tone_flags)
+        if tone_review and (not all(tone_flags) or stage == "review-triage" or extra_fallback or extra_rewrite
+                            or not config["routing"].get("review_triagers")):
+            raise ConfigurationError("E_DIALOGUE_TONE_REVIEW_SCOPE")
+    if (extra_fallback or extra_rewrite) and (
+        (pass_kind != "rewrite" if extra_rewrite else pass_kind != "review" or args.review_tier != "strong")
+        or not ordered_native_review
+        or (args.native_provider is not None and not extra_rewrite) or args.route_attempt is not None
         or args.content_source_grant is not None or args.content_source_scope is not None
     ):
         raise ConfigurationError("E_ADDITIONAL_FALLBACK_SCOPE_INVALID")
@@ -2164,7 +3244,7 @@ def _prepare_native_pass(args: argparse.Namespace) -> dict[str, Any]:
             if args.review_tier is not None or provider not in limits or not 1 <= attempt <= limits[provider]:
                 raise ConfigurationError("E_NATIVE_ROUTE_INVALID: translation route/attempt is not configured")
         else:
-            from .native_review import partition_native_review_routes
+            from .native_review import _capped_confirmation_ids, partition_native_review_routes
             routing = config.get("routing", {})
             if pass_kind == "review":
                 if args.review_tier not in {"triage", "strong"}:
@@ -2176,31 +3256,55 @@ def _prepare_native_pass(args: argparse.Namespace) -> dict[str, Any]:
                 if args.review_tier is not None:
                     raise ConfigurationError("E_NATIVE_REVIEW_TIER_INVALID")
                 role, stage, tier_limit = "rewriters", "review-rewrite", None
+            route_models = {
+                **{item["name"]: item["model"] for item in config.get("providers", [])
+                   if isinstance(item.get("model"), str) and item["model"]},
+                **runtime_models,
+            }
             groups = partition_native_review_routes(
-                segments, routing.get(role, []), stage=stage, route_models={
-                    **{item["name"]: item["model"] for item in config.get("providers", [])
-                       if isinstance(item.get("model"), str) and item["model"]},
-                    **runtime_models,
-                },
+                segments, routing.get(role, []), stage=stage, route_models=route_models,
                 attempt_limits=routing.get("review_attempt_limits", {}), tier_limit=tier_limit,
                 candidate_model_routes=routing.get("review_candidate_model_routes"),
+                model_limits=routing.get("review_model_call_limits", {}),
             )
-            if extra_fallback:
+            judge_fallback = NATIVE_ROLE_ROUTES["review-fallback"]
+            capped_confirmations = _capped_confirmation_ids(
+                groups.get(judge_fallback, []), review_queue_routes, judge_fallback, routing, route_models,
+            ) if stage == "review" else set()
+            if capped_confirmations and not extra_fallback:
+                raise ConfigurationError("E_NATIVE_CONFIRMATION_MODEL_LIMIT_REACHED")
+            if extra_fallback or extra_rewrite:
                 from .review_policy import _record_additional_fallback_review
-                from .native_review import _review_candidate_locked, _review_failed_route, _review_queue_superseded
+                from .native_review import (
+                    _review_candidate_locked, _review_failed_route, _review_queue_superseded,
+                    _rewrite_failed_route, _round_limited_rewrite,
+                )
 
-                fallback = NATIVE_ROLE_ROUTES["review-fallback"]
-                if (list(groups) != [""] or not segments
-                        or fallback not in routing.get("reviewers", [])[1:]
-                        or fallback not in runtime_models
-                        or any(not _review_failed_route(item, fallback, runtime_models[fallback])
-                               for item in segments)
+                routes = routing.get("rewriters", []) if extra_rewrite else routing.get("reviewers", [])[1:]
+                if extra_rewrite and args.native_provider is not None and args.native_provider not in routes:
+                    raise ConfigurationError("E_ADDITIONAL_FALLBACK_SCOPE_INVALID")
+                fallback = (
+                    args.native_provider
+                    if extra_rewrite and args.native_provider in routes
+                    else (NATIVE_ROLE_ROUTES["rewrite"] if extra_rewrite else judge_fallback)
+                )
+                failed_route = _rewrite_failed_route if extra_rewrite else _review_failed_route
+                model = runtime_models.get(fallback, "")
+                exhausted = list(groups) == [""] and all(failed_route(item, fallback, model) for item in segments)
+                round_limited = extra_rewrite and list(groups) == [fallback] and all(
+                    _round_limited_rewrite(item, fallback, model, routing, runtime_models) for item in segments
+                )
+                capped_confirmation = extra_fallback and len(capped_confirmations) == len(segments)
+                if (not segments or fallback not in routes or not model
+                        or not (exhausted or round_limited or capped_confirmation)
                         or (routing.get("review_triagers")
                             and any(_review_candidate_locked(work_dir, item)
                                     or _review_queue_superseded(work_dir, item)
                                     for item in segments))):
                     raise ConfigurationError("E_ADDITIONAL_FALLBACK_SCOPE_INVALID: require exhausted targets and a bound fallback")
-                output = _record_additional_fallback_review(work_dir, segments, fallback, runtime_models[fallback])
+                output = _record_additional_fallback_review(
+                    work_dir, segments, fallback, runtime_models[fallback], pass_kind=pass_kind,
+                )
                 groups = {fallback: segments}
             if args.route_attempt not in {None, 1}:
                 raise ConfigurationError("E_NATIVE_ROUTE_INVALID: review attempts follow current candidate evidence")
@@ -2281,9 +3385,10 @@ def _prepare_native_pass(args: argparse.Namespace) -> dict[str, Any]:
         (stored_records == 256 and stored_material is None)
         or (stored_records == 32 and stored_material == 12_000)
     )
+    review_workload = pass_kind in {"review", "rewrite"}
     configured_records = (
         execution.get("native_review_shard_records", DEFAULT_REVIEW_MAX_RECORDS)
-        if pass_kind == "review"
+        if review_workload
         else execution.get("native_shard_records", DEFAULT_MAX_RECORDS)
     )
     max_records = (
@@ -2291,7 +3396,7 @@ def _prepare_native_pass(args: argparse.Namespace) -> dict[str, Any]:
         if args.max_records is not None
         else (
             DEFAULT_MAX_RECORDS
-            if legacy_default and pass_kind != "review"
+            if legacy_default and not review_workload
             else int(configured_records)
         )
     )
@@ -2306,7 +3411,7 @@ def _prepare_native_pass(args: argparse.Namespace) -> dict[str, Any]:
             "native_review_shard_material_tokens",
             DEFAULT_REVIEW_MAX_MATERIAL_TOKENS,
         )
-        if pass_kind == "review"
+        if review_workload
         else execution.get(
             "native_shard_material_tokens", DEFAULT_MAX_MATERIAL_TOKENS
         )
@@ -2316,13 +3421,13 @@ def _prepare_native_pass(args: argparse.Namespace) -> dict[str, Any]:
         if args.max_material_tokens is not None
         else (
             DEFAULT_MAX_MATERIAL_TOKENS
-            if legacy_default and pass_kind != "review"
+            if legacy_default and not review_workload
             else int(configured_material)
         )
     )
     configured_min_records = (
         execution.get("native_review_shard_min_records", DEFAULT_REVIEW_MIN_RECORDS)
-        if pass_kind == "review"
+        if review_workload
         else execution.get("native_shard_min_records", DEFAULT_MIN_RECORDS)
     )
     min_records = (
@@ -2335,11 +3440,6 @@ def _prepare_native_pass(args: argparse.Namespace) -> dict[str, Any]:
     )
     if retry_state is not None and repair_cap is not None:
         min_records = min(min_records, max_records)
-    max_workers = (
-        args.max_workers
-        if args.max_workers is not None
-        else int(config.get("routing", {}).get("max_workers", DEFAULT_MAX_WORKERS))
-    )
     max_elapsed_minutes = (
         args.max_elapsed_minutes
         if args.max_elapsed_minutes is not None
@@ -2391,7 +3491,8 @@ def _prepare_native_pass(args: argparse.Namespace) -> dict[str, Any]:
         max_records=max_records,
         min_records=min_records,
         max_material_tokens=max_material_tokens,
-        max_workers=max_workers,
+        max_workers=(config["routing"].get("review_max_workers")
+                     if tone_review and args.max_workers is None else args.max_workers),
         max_elapsed_minutes=max_elapsed_minutes,
         max_input_tokens=max_input_tokens,
         max_provider_cost_usd=max_provider_cost_usd,
@@ -2401,7 +3502,7 @@ def _prepare_native_pass(args: argparse.Namespace) -> dict[str, Any]:
         max_root_model_calls_per_turn=max_root_model_calls_per_turn,
         max_root_input_tokens_per_turn=max_root_input_tokens_per_turn,
         control_turn_budget_user_approved=control_turn_budget_user_approved,
-        review_split_max_depth=0 if extra_fallback else int(execution.get("native_review_split_max_depth", 11)),
+        review_split_max_depth=0 if extra_fallback or extra_rewrite or tone_review else int(execution.get("native_review_split_max_depth", 11)),
         review_split_max_record_amplification=execution.get("native_review_split_max_record_amplification"),
         review_tier=args.review_tier,
         route_binding=route_binding,
@@ -2424,13 +3525,95 @@ def _prepare_native_pass(args: argparse.Namespace) -> dict[str, Any]:
             else None
         ),
     )
-    if extra_fallback:
+    if extra_fallback or extra_rewrite:
         result["additional_calls_per_target"] = 1
     return result
 
 
 def cmd_prepare_native_pass(args: argparse.Namespace) -> int:
     print(json.dumps(_prepare_native_pass(args), ensure_ascii=False))
+    return 0
+
+
+def cmd_prepare_native_operational_successor(args: argparse.Namespace) -> int:
+    from .native_operational_wave import prepare_zero_start_translation_successor
+
+    work_dir = Path(args.workspace).resolve()
+    config = load_config(work_dir)
+    require_sdk_activation(work_dir, config)
+    result = prepare_zero_start_translation_successor(
+        work_dir, _path_in_workspace(work_dir, args.dispatch, must_exist=True),
+        _native_translation_retry_plan(work_dir, config),
+    )
+    print(json.dumps(result, ensure_ascii=False))
+    return 0
+
+
+def cmd_prepare_native_output_repair(args: argparse.Namespace) -> int:
+    from .native_operational_wave import prepare_translation_output_repair
+
+    work_dir = Path(args.workspace).resolve()
+    config = load_config(work_dir)
+    require_sdk_activation(work_dir, config)
+    result = prepare_translation_output_repair(
+        work_dir, _path_in_workspace(work_dir, args.manifest, must_exist=True), args.wave,
+        _native_translation_retry_plan(work_dir, config),
+    )
+    print(json.dumps(result, ensure_ascii=False))
+    return 0
+
+
+def cmd_prepare_native_refusal_successor(args: argparse.Namespace) -> int:
+    from .native_operational_wave import prepare_translation_refusal_successor
+
+    work_dir = Path(args.workspace).resolve()
+    config = load_config(work_dir)
+    require_sdk_activation(work_dir, config)
+    manifest = _path_in_workspace(work_dir, args.manifest, must_exist=True)
+    plan = _native_translation_retry_plan(work_dir, config)
+    if getattr(args, "user_requested_translation_fallback", False):
+        from .model_policy import model_selection_authorization
+
+        original = _load_task_manifest(work_dir, manifest).get("route_binding") or {}
+        fallback = NATIVE_ROLE_ROUTES["translation-fallback"]
+        plan = _requested_refusal_fallback_plan(plan, original, fallback)
+        if model_selection_authorization(config, fallback, plan[-1]["model"])["source"] != "user_prompt":
+            raise ConfigurationError("E_NATIVE_REFUSAL_WAVE_ROUTE_CHANGED")
+    result = prepare_translation_refusal_successor(
+        work_dir, manifest, args.wave, plan,
+    )
+    print(json.dumps(result, ensure_ascii=False))
+    return 0
+
+
+def _requested_refusal_fallback_plan(plan, original, provider):
+    current = next((i for i, row in enumerate(plan)
+                    if (row["provider"], row["model"]) == (original.get("provider"), original.get("model"))), None)
+    fallback = next((i for i, row in enumerate(plan) if row["provider"] == provider), None)
+    if (current is None or fallback is None or current >= fallback
+            or original.get("attempt") != 1 + plan[current]["max_retries"]
+            or plan[current]["model"] == plan[fallback]["model"]):
+        raise ConfigurationError("E_NATIVE_REFUSAL_WAVE_ROUTE_CHANGED")
+    return [plan[current], plan[fallback]]
+
+
+def cmd_rebatch_unstarted_native_translation(args: argparse.Namespace) -> int:
+    from .native_operational_wave import prepare_unstarted_translation_rebatch
+
+    work_dir = Path(args.workspace).resolve()
+    config = load_config(work_dir)
+    require_sdk_activation(work_dir, config)
+    result = prepare_unstarted_translation_rebatch(
+        work_dir, _path_in_workspace(work_dir, args.manifest, must_exist=True),
+        _native_translation_retry_plan(work_dir, config), args.max_material_tokens,
+        after_operational_successor=(
+            _path_in_workspace(work_dir, args.after_operational_successor, must_exist=True)
+            if args.after_operational_successor else None
+        ),
+        retain_approved=_path_in_workspace(work_dir, args.retain_approved, must_exist=True)
+        if getattr(args, "retain_approved", None) else None,
+    )
+    print(json.dumps(result, ensure_ascii=False))
     return 0
 
 
@@ -2687,6 +3870,8 @@ def cmd_materialize_delivery_candidates(args: argparse.Namespace) -> int:
         _path_in_workspace(work_dir, args.translation_failures, must_exist=True),
         destination, include_unreviewed=args.include_unreviewed,
         report=_path_in_workspace(work_dir, args.report) if args.report else None,
+        recovery_dir=_path_in_workspace(work_dir, args.recovery_dir)
+        if getattr(args, "recovery_dir", None) else None,
         target_language=str(config.get("project", {}).get("target_language", "")),
         **_native_review_integrity_options(work_dir, config),
     )
@@ -2699,6 +3884,7 @@ def cmd_materialize_delivery_candidates(args: argparse.Namespace) -> int:
             results=read_translation_results(destination), destination=destination,
             inventory_state=require_inventory_attestation(work_dir, inventory),
             review_required=True, language_binding_state=language_binding(work_dir, config),
+            user_accepted_delivery=args.include_unreviewed,
         )
         print(json.dumps({**result, "completion": summary}, ensure_ascii=False))
         return exit_code
@@ -2727,12 +3913,26 @@ def cmd_resume_native_review_queues(args: argparse.Namespace) -> int:
     from .native_review import _resume_review_queues
 
     work_dir = Path(args.workspace).resolve()
-    require_sdk_activation(work_dir, load_config(work_dir))
+    config = load_config(work_dir)
+    require_sdk_activation(work_dir, config)
+    language_retranslation = None
+    if args.user_requested_language_retranslation:
+        provider = NATIVE_ROLE_ROUTES["translation-fallback"]
+        route = next((item for item in _native_translation_retry_plan(work_dir, config)
+                      if item["provider"] == provider), None)
+        if route is None:
+            raise ConfigurationError("E_NATIVE_TRANSLATION_RECOVERY_SCOPE_INVALID")
+        language_retranslation = (provider, route["model"])
     result = _resume_review_queues(
         work_dir, _path_in_workspace(work_dir, args.input, must_exist=True),
         _path_in_workspace(work_dir, args.approved, must_exist=True),
         [_path_in_workspace(work_dir, path, must_exist=True) for path in args.queue],
         _path_in_workspace(work_dir, args.output),
+        account_model=getattr(args, "account_model", None),
+        language_retranslation=language_retranslation,
+        repair_provider=getattr(args, "user_requested_repair_provider", None),
+        replan_primary=getattr(args, "user_requested_primary_replan", False),
+        refresh_private_findings=getattr(args, "refresh_private_findings", False),
     )
     print(json.dumps(result, ensure_ascii=False))
     return 0
@@ -2742,7 +3942,11 @@ def cmd_collect_native_translation_candidates(args: argparse.Namespace) -> int:
     from .native_followup import collect_native_translation_candidates
 
     work_dir = Path(args.workspace).resolve()
-    require_sdk_activation(work_dir, load_config(work_dir))
+    config = load_config(work_dir)
+    activation = require_sdk_activation(work_dir, config)
+    bound_history = getattr(args, "bound_history", False)
+    if bound_history and not getattr(args, "retain_approved_results", ()):
+        raise ConfigurationError("E_NATIVE_TRANSLATION_HISTORY_INPUT_INVALID")
     result = collect_native_translation_candidates(
         work_dir, _path_in_workspace(work_dir, args.input, must_exist=True),
         _path_in_workspace(work_dir, args.manifest, must_exist=True) if args.manifest else None,
@@ -2752,15 +3956,278 @@ def cmd_collect_native_translation_candidates(args: argparse.Namespace) -> int:
         previous=(_path_in_workspace(work_dir, path, must_exist=True) for path in args.previous),
         pending_output=_path_in_workspace(work_dir, args.pending_output)
         if getattr(args, "pending_output", None) else None,
+        recovery_integrity={**_native_review_integrity_options(work_dir, config),
+                            "target_language": config["project"]["target_language"],
+                            **({"engine_controls": _reviewed_text_engine_controls(work_dir, activation)}
+                               if bound_history else {})}
+        if bound_history or getattr(args, "verify_recovery_integrity", False) else None,
+        retained_reviewed=_retained_review_sources(args, work_dir, config)
+        if getattr(args, "retain_completed_review", False) or getattr(args, "retain_approved_results", ()) else None,
+        bound_history=bound_history,
     )
     print(json.dumps(result, ensure_ascii=False))
+    return 0
+
+
+def _cmd_pool_residual_native_candidates(args: argparse.Namespace) -> int:
+    from .native_followup import _pool_residual_native_candidates
+
+    work_dir = Path(args.workspace).resolve()
+    require_sdk_activation(work_dir, load_config(work_dir))
+    cohort = _read_missing_dialogue_cohort(
+        work_dir, _path_in_workspace(work_dir, args.relay, must_exist=True),
+    )
+    if not cohort.get("surface_groups"):
+        raise ConfigurationError("E_CONTEXT_COHORT_BINDING")
+    manifests = [_path_in_workspace(work_dir, item, must_exist=True) for item in args.manifest]
+    excluded = [_path_in_workspace(work_dir, item, must_exist=True) for item in args.excluded]
+    result = _pool_residual_native_candidates(
+        work_dir, cohort, manifests, excluded, _path_in_workspace(work_dir, args.output),
+    )
+    print(json.dumps(result))
+    return 0
+
+
+def cmd_pool_native_triage_candidates(args: argparse.Namespace) -> int:
+    from .native_followup import _pool_native_triage_candidates
+
+    work_dir = Path(args.workspace).resolve()
+    config = load_config(work_dir)
+    require_sdk_activation(work_dir, config)
+    require_control_plane_ready(work_dir)
+    source = _path_in_workspace(work_dir, args.input, must_exist=True)
+    require_inventory_attestation(work_dir, source, config=config)
+    result = _pool_native_triage_candidates(
+        work_dir, source, [_path_in_workspace(work_dir, name, must_exist=True) for name in args.manifest],
+        _path_in_workspace(work_dir, args.approved, must_exist=True), _path_in_workspace(work_dir, args.output),
+    )
+    print(json.dumps(result))
+    return 0
+
+
+def cmd_prepare_native_failed_triage_same_model(args: argparse.Namespace) -> int:
+    from .native_review import _prepare_failed_triage_same_model
+
+    if not args.user_requested:
+        raise ConfigurationError("E_NATIVE_TRIAGE_FALLBACK_REQUIRES_USER_REQUEST")
+    work_dir = Path(args.workspace).resolve()
+    config = load_config(work_dir)
+    require_sdk_activation(work_dir, config)
+    require_control_plane_ready(work_dir)
+    result = _prepare_failed_triage_same_model(
+        work_dir, _path_in_workspace(work_dir, args.manifest, must_exist=True),
+        _path_in_workspace(work_dir, args.dispatch, must_exist=True),
+        work_dir / ".game-l10n/native/same-model-review",
+        config,
+    )
+    print(json.dumps(result))
+    return 0
+
+
+def cmd_stage_native_same_model_disposition(args: argparse.Namespace) -> int:
+    from .data_plane_task import (
+        VERIFIED_PARTIAL_PACKAGE_PURPOSE, _check_reviewed_text_archive, _data_plane_relay_receipt_path,
+    )
+    from .native_review import _stage_same_model_disposition
+
+    if not args.user_requested:
+        raise ConfigurationError("E_SAME_MODEL_DISPOSITION_REQUIRES_USER_REQUEST")
+    work_dir = Path(args.workspace).resolve()
+    config = load_config(work_dir)
+    activation = require_sdk_activation(work_dir, config)
+    require_control_plane_ready(work_dir)
+    relay_path = _path_in_workspace(work_dir, args.base_relay, must_exist=True)
+    relay, task = _load_bound_data_plane_relay(work_dir, relay_path)
+    receipt = json.loads(_data_plane_relay_receipt_path(work_dir, relay, task).read_bytes())
+    base = task.get("verified_partial_package", {})
+    if (task.get("purpose") != VERIFIED_PARTIAL_PACKAGE_PURPOSE
+            or not (base.get("reviewed_only") or base.get("user_accepted"))
+            or receipt.get("task_id") != task["task_id"]
+            or receipt.get("execution", {}).get("complete") is not True):
+        raise ConfigurationError("E_SAME_MODEL_DISPOSITION_BASE_PACKAGE")
+    artifact = _reviewed_text_artifact_path(work_dir, relay_path, task, receipt)
+    if artifact is None:
+        raise ConfigurationError("E_SAME_MODEL_DISPOSITION_BASE_PACKAGE")
+    with artifact.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    if digest != args.base_sha256:
+        raise ConfigurationError("E_SAME_MODEL_DISPOSITION_BASE_PACKAGE")
+    if receipt["status"] == "success":
+        _check_reviewed_text_archive(work_dir, artifact, base)
+    result = _stage_same_model_disposition(
+        work_dir, _path_in_workspace(work_dir, args.input, must_exist=True),
+        _path_in_workspace(work_dir, args.manifest, must_exist=True), base, task["output_artifact"], args.base_sha256,
+        _path_in_workspace(work_dir, args.output),
+        expected_accepted=args.accept, expected_rewrites=args.rewrite,
+        confirmation_records=args.confirmation_records, rewrite_only=args.rewrite_only,
+        target_language=config["project"]["target_language"],
+        engine_controls=_reviewed_text_engine_controls(work_dir, activation),
+        **_native_review_integrity_options(work_dir, config),
+    )
+    print(json.dumps(result))
+    return 0
+
+
+def cmd_prepare_native_host_denied_triage_fallback(args: argparse.Namespace) -> int:
+    from .native_review import _prepare_host_denied_triage_fallback
+
+    if not args.user_requested:
+        raise ConfigurationError("E_NATIVE_TRIAGE_FALLBACK_REQUIRES_USER_REQUEST")
+    work_dir = Path(args.workspace).resolve()
+    config = load_config(work_dir)
+    require_sdk_activation(work_dir, config)
+    require_control_plane_ready(work_dir)
+    source = _path_in_workspace(work_dir, args.input, must_exist=True)
+    require_inventory_attestation(work_dir, source, config=config)
+    output = _prepare_host_denied_triage_fallback(
+        work_dir, source, [_path_in_workspace(work_dir, name, must_exist=True) for name in args.manifest],
+        _path_in_workspace(work_dir, args.approved, must_exist=True),
+        _path_in_workspace(work_dir, args.denied_dispatch, must_exist=True), config, expected_records=args.records,
+    )
+    print(json.dumps(output))
+    return 0
+
+
+def cmd_prepare_native_same_model_confirmation(args: argparse.Namespace) -> int:
+    from .native_review import _prepare_same_model_confirmation
+
+    if not args.user_requested:
+        raise ConfigurationError("E_SAME_MODEL_CONFIRMATION_REQUIRES_USER_REQUEST")
+    work_dir = Path(args.workspace).resolve()
+    config = load_config(work_dir)
+    require_sdk_activation(work_dir, config)
+    require_control_plane_ready(work_dir)
+    result = _prepare_same_model_confirmation(
+        work_dir, _path_in_workspace(work_dir, args.input, must_exist=True), config, expected_records=args.records,
+        denied_dispatch=(_path_in_workspace(work_dir, args.denied_dispatch, must_exist=True)
+                         if args.denied_dispatch else None),
+    )
+    print(json.dumps(result))
+    return 0
+
+
+def cmd_prepare_held_approval_confirmation(args: argparse.Namespace) -> int:
+    from .held_approval import prepare_held_approval_confirmation
+
+    if not args.user_requested:
+        raise ConfigurationError("E_HELD_APPROVAL_CONFIRMATION_REQUIRES_USER_REQUEST")
+    work_dir = Path(args.workspace).resolve()
+    config = load_config(work_dir)
+    activation = require_sdk_activation(work_dir, config)
+    source = _path_in_workspace(work_dir, args.input, must_exist=True)
+    try:
+        payload = json.loads(source.read_bytes())
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        payload = None
+    state_path = work_dir / ".game-l10n" / "inventory-attestation.json"
+    if (isinstance(payload, dict) and payload.get("schema") == "parr0t.context-qualified-workset.v1"
+            and payload.get("adjacency") == "bound" and state_path.is_file()):
+        try:
+            primary_value = json.loads(state_path.read_text(encoding="utf-8")).get("primary_path")
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            primary_value = None
+        if not isinstance(primary_value, str) or not primary_value:
+            require_inventory_attestation(work_dir, source, config=config)
+        else:
+            primary = Path(primary_value)
+            require_inventory_attestation(work_dir, primary, config=config)
+            primary_sources = {segment.id: segment.source for segment in read_segments(primary)}
+            for segment in read_segments(source):
+                if primary_sources.get(segment.id) != segment.source:
+                    raise ConfigurationError("E_HELD_APPROVAL_CONFIRMATION_SCOPE")
+    else:
+        require_inventory_attestation(work_dir, source, config=config)
+    result = prepare_held_approval_confirmation(
+        work_dir, source, _path_in_workspace(work_dir, args.accepted, must_exist=True),
+        expected_records=args.records, config=config, user_requested=True,
+        target_language=language_binding(work_dir, config)["target_language"],
+        engine_controls=_reviewed_text_engine_controls(work_dir, activation),
+        lineage_manifests=[_path_in_workspace(work_dir, path, must_exist=True) for path in args.lineage_manifest],
+        **_native_review_integrity_options(work_dir, config),
+    )
+    print(json.dumps(result))
+    return 0
+
+
+def cmd_prepare_packaged_draft_review(args: argparse.Namespace) -> int:
+    from .data_plane_task import (
+        VERIFIED_PARTIAL_PACKAGE_PURPOSE, _check_reviewed_text_archive, _data_plane_relay_receipt_path,
+    )
+    from .native_review import _expand_dialogue_tone_approvals, _prepare_dialogue_tone_review, _prepare_packaged_draft_review
+
+    if not args.user_requested:
+        raise ConfigurationError("E_PACKAGED_DRAFT_REVIEW_SCOPE")
+    work_dir = Path(args.workspace).resolve()
+    require_control_plane_ready(work_dir)
+    config = load_config(work_dir)
+    activation = require_sdk_activation(work_dir, config)
+    relay_path = _path_in_workspace(work_dir, args.base_relay, must_exist=True)
+    relay, task = _load_bound_data_plane_relay(work_dir, relay_path)
+    receipt = json.loads(_data_plane_relay_receipt_path(work_dir, relay, task).read_bytes())
+    if (task.get("purpose") != VERIFIED_PARTIAL_PACKAGE_PURPOSE
+            or receipt.get("task_id") != task["task_id"]
+            or receipt.get("execution", {}).get("complete") is not True):
+        raise ConfigurationError("E_PACKAGED_DRAFT_REVIEW_SCOPE")
+    selection_mode = getattr(args, "current_context_selection", "strict")
+    if (selection_mode not in {"strict", "intersect-package"}
+            or (selection_mode != "strict" and (not args.qualified_workset or getattr(args, "dialogue_tone", False)))):
+        raise ConfigurationError("E_PACKAGED_DRAFT_REVIEW_SCOPE")
+    first_review = bool(args.qualified_workset) and not getattr(args, "dialogue_tone", False)
+    artifact = _reviewed_text_artifact_path(work_dir, relay_path, task, receipt, first_review=first_review)
+    if artifact is None:
+        raise ConfigurationError("E_PACKAGED_DRAFT_REVIEW_SCOPE")
+    with artifact.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    if digest != args.base_sha256:
+        raise ConfigurationError("E_PACKAGED_DRAFT_REVIEW_SCOPE")
+    binding = task["verified_partial_package"]
+    if receipt["status"] == "success" and not first_review:
+        _check_reviewed_text_archive(work_dir, artifact, binding)
+    if getattr(args, "dialogue_tone", False):
+        if args.records is not None or args.max_calls is not None:
+            raise ConfigurationError("E_DIALOGUE_TONE_REVIEW_SCOPE")
+        if args.tone_cohort and args.accepted:
+            result = _expand_dialogue_tone_approvals(
+                work_dir, binding, digest, _path_in_workspace(work_dir, args.tone_cohort, must_exist=True),
+                [_path_in_workspace(work_dir, path, must_exist=True) for path in args.accepted],
+                _path_in_workspace(work_dir, args.output), config=config,
+                target_language=language_binding(work_dir, config)["target_language"],
+                engine_controls=_reviewed_text_engine_controls(work_dir, activation),
+                lineage_manifests=[_path_in_workspace(work_dir, path, must_exist=True)
+                                   for path in getattr(args, "lineage_manifest", ())],
+                **_native_review_integrity_options(work_dir, config),
+            )
+        elif not args.tone_cohort and not args.accepted and not getattr(args, "lineage_manifest", ()):
+            result = _prepare_dialogue_tone_review(
+                work_dir, artifact, binding, _path_in_workspace(work_dir, args.output), archive_sha256=digest,
+                worksets=[_path_in_workspace(work_dir, path, must_exist=True) for path in args.qualified_workset],
+                config=config,
+            )
+        else:
+            raise ConfigurationError("E_DIALOGUE_TONE_REVIEW_SCOPE")
+        print(json.dumps(result))
+        return 0
+    if (args.records is None or args.max_calls is None or getattr(args, "tone_cohort", None)
+            or getattr(args, "accepted", None)
+            or getattr(args, "lineage_manifest", None)):
+        raise ConfigurationError("E_PACKAGED_DRAFT_REVIEW_SCOPE")
+    result = _prepare_packaged_draft_review(
+        work_dir, artifact, binding, _path_in_workspace(work_dir, args.output), archive_sha256=digest,
+        expected_records=args.records, max_calls=args.max_calls, config=config,
+        target_language=language_binding(work_dir, config)["target_language"],
+        engine_controls=_reviewed_text_engine_controls(work_dir, activation),
+        worksets=[_path_in_workspace(work_dir, path, must_exist=True) for path in args.qualified_workset],
+        current_context_selection=selection_mode,
+        **_native_review_integrity_options(work_dir, config),
+    )
+    print(json.dumps(result))
     return 0
 
 
 def cmd_collect_native_review(args: argparse.Namespace) -> int:
     work_dir = Path(args.workspace).resolve()
     config = load_config(work_dir)
-    require_sdk_activation(work_dir, config)
+    activation = require_sdk_activation(work_dir, config)
     routing = config.get("routing", {})
     result = collect_native_review(
         work_dir, _path_in_workspace(work_dir, args.input, must_exist=True),
@@ -2772,6 +4239,8 @@ def cmd_collect_native_review(args: argparse.Namespace) -> int:
         reference_cues=_context_reference_cues(work_dir, config),
         dialogue_contexts=_context_dialogue_contexts(work_dir, config),
         primary_translator=str((routing.get("translators") or [""])[0]),
+        user_requested_model_replan=getattr(args, "user_requested_model_replan", False),
+        packaged_engine_controls=lambda: _reviewed_text_engine_controls(work_dir, activation),
         **_native_review_integrity_options(work_dir, config),
     )
     print(json.dumps(result, ensure_ascii=False))
@@ -2862,6 +4331,7 @@ def cmd_process_native_review_followup(args: argparse.Namespace) -> int:
         attempt_limits=routing.get("review_attempt_limits", {}),
         tier_limit=routing.get("strong_max_calls") if args.operation == "judge" else None,
         candidate_model_routes=routing.get("review_candidate_model_routes"),
+        model_limits=routing.get("review_model_call_limits", {}),
     )
     if any(provider.startswith("native-") for provider in groups):
         print(json.dumps({
@@ -2914,10 +4384,74 @@ def cmd_process_native_review_followup(args: argparse.Namespace) -> int:
     return 0
 
 
+def _reviewed_text_engine_controls(work_dir: Path, activation: dict[str, Any]):
+    """Read the selected SDK's activated declarative control metadata."""
+    from .sdk_operations import engine_controls
+
+    return engine_controls(work_dir, activation)
+
+
 def cmd_collect_reviewed_candidates(args: argparse.Namespace) -> int:
     work_dir = Path(args.workspace).resolve()
     config = load_config(work_dir)
-    require_sdk_activation(work_dir, config)
+    activation = require_sdk_activation(work_dir, config)
+    reuse_exact_context = getattr(args, "reuse_exact_context", False)
+    retained_relays = getattr(args, "retain_pack_relay", ())
+    pending_output = getattr(args, "emit_missing_workset", None)
+    extra_approved = getattr(args, "include_approved_results", None) or ()
+    resolve_conflicts = bool(getattr(args, "resolve_approved_conflicts_prefer_latest", False))
+    propagate_by_source = bool(getattr(args, "propagate_approved_by_source", False))
+    if not args.scan_collected_batches and not args.results:
+        raise ConfigurationError("E_NATIVE_REVIEW_ACCEPTED_RESULT_INVALID")
+    if (reuse_exact_context or retained_relays or pending_output) and not (
+        args.scan_collected_batches and args.include_current_safe_drafts
+    ):
+        raise ConfigurationError("E_DELIVERY_SNAPSHOT_USER_REQUEST_REQUIRED")
+    if (extra_approved or resolve_conflicts or propagate_by_source) and not (
+        args.scan_collected_batches and args.user_requested
+    ):
+        raise ConfigurationError("E_DELIVERY_SNAPSHOT_USER_REQUEST_REQUIRED")
+    if args.scan_collected_batches:
+        if (args.include_current_safe_drafts or args.reopen_japanese_mixed) and not args.user_requested:
+            raise ConfigurationError("E_DELIVERY_SNAPSHOT_USER_REQUEST_REQUIRED")
+        from .native_review import collect_locked_reviewed_text
+        from .data_plane_task import _data_plane_relay_receipt_path
+
+        previous_packages = []
+        for name in retained_relays or ():
+            path = _path_in_workspace(work_dir, name, must_exist=True)
+            relay, task = _load_bound_data_plane_relay(work_dir, path)
+            receipt = json.loads(_data_plane_relay_receipt_path(work_dir, relay, task).read_bytes())
+            binding = task.get("verified_partial_package")
+            if (not binding or receipt.get("task_id") != task["task_id"]
+                    or receipt.get("execution", {}).get("complete") is not True
+                    or binding["inventory"] != _path_in_workspace(work_dir, args.input).relative_to(work_dir).as_posix()):
+                raise ConfigurationError("E_REVIEWED_TEXT_PACKAGE_BINDING")
+            archive = _reviewed_text_artifact_path(work_dir, path, task, receipt)
+            if archive is None:
+                raise ConfigurationError("E_REVIEWED_TEXT_PACKAGE_BINDING")
+            previous_packages.append((archive, binding))
+
+        result = collect_locked_reviewed_text(
+            work_dir, _path_in_workspace(work_dir, args.input, must_exist=True),
+            _path_in_workspace(work_dir, args.output),
+            target_language=language_binding(work_dir, config)["target_language"],
+            engine_controls=_reviewed_text_engine_controls(work_dir, activation),
+            include_current_safe_drafts=args.include_current_safe_drafts,
+            reopen_japanese_mixed=args.reopen_japanese_mixed,
+            reuse_exact_context=reuse_exact_context,
+            prior_packages=previous_packages,
+            retained_results=[_path_in_workspace(work_dir, name, must_exist=True) for name in args.results or ()],
+            additional_approved_results=[_path_in_workspace(work_dir, name, must_exist=True) for name in extra_approved],
+            resolve_approved_conflicts_prefer_latest=resolve_conflicts,
+            propagate_approved_by_source=propagate_by_source,
+            pending_output=_path_in_workspace(work_dir, pending_output) if pending_output is not None else None,
+            **_native_review_integrity_options(work_dir, config),
+        )
+        print(json.dumps(result))
+        return 0
+    if args.include_current_safe_drafts or args.reopen_japanese_mixed:
+        raise ConfigurationError("E_DELIVERY_SNAPSHOT_REQUIRES_COLLECTED_BATCH_SCAN")
     result = collect_reviewed_candidates(
         work_dir, _path_in_workspace(work_dir, args.input, must_exist=True),
         [_path_in_workspace(work_dir, path, must_exist=True) for path in args.results],
@@ -3191,6 +4725,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         }, ensure_ascii=False))
         return 0
     config = load_config(work_dir)
+    context_checkpoint = None
     target_language_policy = public_target_language_policy(work_dir, config)
     image_localization = public_image_localization_state(work_dir)
     contract_base = config.get("sdk_root")
@@ -3372,13 +4907,24 @@ def cmd_status(args: argparse.Namespace) -> int:
                 action = "verify_independent_source_inventory"
             else:
                 inventory_gate = _public_inventory_gate(inventory_state)
+                from .antigravity_sdk import load_cached_unique_summary
+
+                cached_unique = load_cached_unique_summary(work_dir, inventory_state)
+                if cached_unique is not None:
+                    inventory_gate["unique_summary"] = cached_unique
+                display_skip = inventory_display_skip(work_dir, inventory_state)
+                if display_skip is not None:
+                    inventory_gate["user_display_skip"] = display_skip
                 constraint = current_inventory_constraint(
                     work_dir, config=config, sdk_activation=active
                 )
                 inventory_verified = bool(
-                    inventory_state.get("status") in {"static_verified", "primary_only"}
-                    and (inventory_state.get("static_complete") is True
-                         or inventory_state.get("assurance_complete") is True)
+                    (
+                        display_skip is not None
+                        or (inventory_state.get("status") in {"static_verified", "primary_only"}
+                            and (inventory_state.get("static_complete") is True
+                                 or inventory_state.get("assurance_complete") is True))
+                    )
                     and isinstance(inventory_state.get("primary_fingerprint"), str)
                     and inventory_state.get("primary_fingerprint")
                     and isinstance(inventory_state.get("primary_path"), str)
@@ -3491,6 +5037,31 @@ def cmd_status(args: argparse.Namespace) -> int:
                         state_issue_codes.append(context_issue)
                         action = "repair_invalid_workspace_state"
                     elif (
+                        context_state is not None
+                        and isinstance(context_state.get("source_inventory_fingerprint"), str)
+                        and context_state["source_inventory_fingerprint"] != inventory_state["primary_fingerprint"]
+                        and _context_state_valid(
+                            context_state, context_path, None,
+                            context_state["source_inventory_fingerprint"],
+                        )
+                    ):
+                        # This is completed work for another scope, not missing
+                        # analysis or proof of coverage of the active inventory.
+                        context_checkpoint = {
+                            "status": ("partial_other_inventory_scope"
+                                       if context_state["status"] == "user_accepted_partial"
+                                       else "completed_other_inventory_scope"),
+                            "source_inventory_fingerprint": context_state["source_inventory_fingerprint"],
+                            "active_inventory_fingerprint": inventory_state["primary_fingerprint"],
+                            "completed_parts": context_state["execution"]["completed_parts"],
+                            "total_parts": context_state["execution"]["total_parts"],
+                            "analyzed_segments": context_state.get("attestation", {}).get("segment_count"),
+                            "active_inventory_segments": inventory_state.get("primary_segments"),
+                            "dispatch_allowed": False,
+                        }
+                        state_issue_codes.append("CONTEXT_INVENTORY_SCOPE_MISMATCH")
+                        action = "reconcile_context_inventory_scope"
+                    elif (
                         context_state is None
                         or not _context_state_valid(
                             context_state,
@@ -3529,6 +5100,9 @@ def cmd_status(args: argparse.Namespace) -> int:
                         elif completion["source_inventory"].get("fingerprint") != (
                             inventory_state.get("primary_fingerprint")
                         ):
+                            state_issue_codes.append("COMPLETION_ATTESTATION_STALE")
+                            action = "rebuild_current_inventory_translation_attestation"
+                        elif completion["source_inventory"].get("user_display_skip") != inventory_state.get("user_display_skip"):
                             state_issue_codes.append("COMPLETION_ATTESTATION_STALE")
                             action = "rebuild_current_inventory_translation_attestation"
                         elif result_issue := _completion_result_issue(work_dir, completion):
@@ -3576,6 +5150,19 @@ def cmd_status(args: argparse.Namespace) -> int:
             action = EXTRACTOR_PREPARATION_ACTION
         elif locale_probe is not None and locale_probe["inventory_status"] not in {"applicable", "unavailable"}:
             action = "verify_locale_applicability"
+    if config.get("extractor_requirements"):
+        from .extractor_preparation import display_preparation_failure_status
+
+        display_failure = display_preparation_failure_status(work_dir)
+        if display_failure:
+            extractor_preparation["sealed_display_check_failure"] = display_failure
+        local_display_failures = {}
+        for role in ("primary_inventory", "independent_inventory", "inventory_reconciler"):
+            failed = current_data_plane_receipt(work_dir, role)
+            if failed and "display_failure" in failed:
+                local_display_failures[role] = failed["display_failure"]
+        if local_display_failures:
+            extractor_preparation["sealed_display_inventory_failures"] = local_display_failures
     action = action or "run_primary_translation_review_pipeline"
     failure_resume = None
     if inventory_verified and queue_pending:
@@ -3641,6 +5228,31 @@ def cmd_status(args: argparse.Namespace) -> int:
                 action = "repair_native_checkpoint_metadata"
                 state_issue_codes.extend(native_resume["issue_codes"])
     parallel_work = []
+    if (action in {"analyze_complete_script_context", "reconcile_context_inventory_scope"}
+            and sdk_activation.get("status") == "active" and native_resume is not None):
+        # Prepared manifests retain their own input/context bindings. A missing
+        # global context checkpoint must not hide independently runnable cohorts.
+        try:
+            runtime_models = (native_runtime(work_dir) or {}).get("models", {})
+        except ValueError:
+            runtime_models = {}
+            state_issue_codes.append("E_NATIVE_RUNTIME_INVALID")
+        choices = ([native_resume["selected"]] if native_resume.get("selected")
+                   else native_resume.get("candidates", []))
+        for candidate in choices:
+            binding = (candidate.get("current_child") or candidate).get("route_binding") or {}
+            model = runtime_models.get(binding.get("provider"))
+            if (not candidate.get("compatible") or not candidate.get("step_command")
+                    or candidate.get("state") not in {"unfinished", "missing"}
+                    or model is None or binding.get("model") not in {None, model}):
+                continue
+            parallel_work.append({
+                "action": "resume_native_checkpoint", "native_checkpoint": candidate,
+                "required_contracts": _status_contracts("resume_native_checkpoint"),
+                "contract_set": _status_contract_set(
+                    contract_base, "resume_native_checkpoint", int(control_state.get("generation", 0)),
+                ),
+            })
     if sdk_activation.get("status") == "active" and image_action and image_action != action:
         parallel_work.append({
             "action": image_action,
@@ -3681,6 +5293,14 @@ def cmd_status(args: argparse.Namespace) -> int:
                 }} if locale_probe is not None else {}),
                 "execution": config.get("execution", {}),
                 "runtime": config.get("runtime", {"default_policy": "deny"}),
+                **(
+                    {"user_role_policy": role_policy}
+                    if (
+                        (role_policy := read_user_role_policy(work_dir))["locked_roles"]
+                        or role_policy["denied_model_prefixes"]
+                    )
+                    else {}
+                ),
                 "target_language_policy": target_language_policy,
                 "image_localization": image_localization,
                 "control_plane": public_control_plane_state(control_state),
@@ -3688,6 +5308,7 @@ def cmd_status(args: argparse.Namespace) -> int:
                 "local_artifact": local_artifact,
                 "native_resume": native_resume,
                 "inventory_gate": inventory_gate,
+                "context_checkpoint": context_checkpoint,
                 "failure_queue": failure_resume,
                 "state_issue_codes": state_issue_codes,
                 "data_plane_task": _status_data_plane_task(work_dir, action),
@@ -3838,6 +5459,13 @@ def _prepare_local_package_spec(work_dir: Path, config: dict[str, Any], spec_pat
         raise ConfigurationError("E_LOCAL_CHECKPOINT_OWNERSHIP_REQUIRED")
     inventory_path = _path_in_workspace(work_dir, request["inventory"], must_exist=True)
     result_path = _path_in_workspace(work_dir, request["results"], must_exist=True)
+    from .tooling import _require_pack_input_binding, user_accepted_delivery_authorized
+
+    attestation_path = work_dir / ".game-l10n" / "completion-attestation.json"
+    attestation = json.loads(attestation_path.read_bytes()) if attestation_path.is_file() else {}
+    accepted_for_pack = user_accepted_delivery_authorized(attestation)
+    if accepted_for_pack:
+        _require_pack_input_binding(work_dir, result_path)
     integrity = _native_review_integrity_options(work_dir, config)
     project = config.get("project", {})
     checkpoint, evidence = generate_local_release_integrity(
@@ -3847,6 +5475,7 @@ def _prepare_local_package_spec(work_dir: Path, config: dict[str, Any], spec_pat
         source_language=project["source_language"], target_language=project["target_language"],
         review_required=config.get("routing", {}).get("require_review", True),
         allow_incomplete_artifact=config.get("failure_queue", {}).get("allow_incomplete_artifact", False),
+        user_accepted_delivery=accepted_for_pack,
         **integrity,
     )
     directory = work_dir / ".game-l10n" / "local-packages" / stable_hash({
@@ -4150,12 +5779,19 @@ def cmd_review_policy(args: argparse.Namespace) -> int:
     from .review_policy import REVIEW_SETTING_FIELDS, configure_review_policy, review_policy_status
     work_dir = Path(args.workspace).resolve()
     settings = {key: getattr(args, key) for key in REVIEW_SETTING_FIELDS if getattr(args, key) is not None}
-    if args.fallback_model is None and args.max_calls is None and not settings:
+    model_call_limit = None
+    if args.native_model_call_limit:
+        model, separator, count = args.native_model_call_limit.rpartition("=")
+        if not separator or not count.isascii() or not count.isdigit():
+            raise ConfigurationError("E_REVIEW_CALL_POLICY_INVALID")
+        model_call_limit = (model, int(count))
+    if args.fallback_model is None and args.max_calls is None and not settings and model_call_limit is None:
         result = review_policy_status(load_config(work_dir), work_dir)
     else:
         result = configure_review_policy(
             work_dir, model=args.fallback_model, max_calls=args.max_calls, settings=settings,
             provider=args.fallback_provider, user_requested=args.user_requested,
+            model_call_limit=model_call_limit,
         )
     print(json.dumps(result, ensure_ascii=False))
     return 0
@@ -4165,6 +5801,26 @@ def cmd_omp_session(args: argparse.Namespace) -> int:
     return omp_session.run_session(args)
 
 
+
+
+def cmd_prepare_historical_catalog_reconciliation(args: argparse.Namespace) -> int:
+    from .historical_catalog import prepare_historical_catalog_reconciliation
+    work = Path(args.workspace).resolve()
+    report = json.loads((work / args.catalog_report).read_bytes())
+    result = prepare_historical_catalog_reconciliation(
+        work, work / args.binding, binding_sha256=args.binding_sha256,
+        diagnostics=report["evidence_diagnostics"], destination=work / args.output)
+    print(json.dumps(result, ensure_ascii=False))
+    return 0
+
+
+def cmd_run_historical_catalog_reconciliation(args: argparse.Namespace) -> int:
+    from .historical_catalog import run_historical_catalog_reconciliation
+    work = Path(args.workspace).resolve()
+    result = run_historical_catalog_reconciliation(
+        work, work / args.request, request_sha256=args.request_sha256)
+    print(json.dumps(result, ensure_ascii=False))
+    return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -4225,6 +5881,8 @@ def build_parser() -> argparse.ArgumentParser:
     review_policy.add_argument("--fallback-model")
     review_policy.add_argument("--fallback-provider")
     review_policy.add_argument("--max-calls", type=int)
+    review_policy.add_argument("--native-model-call-limit", metavar="EXACT_MODEL=COUNT",
+                               help="Record a total judge and rewrite ceiling per target across routes using this model")
     review_policy.add_argument("--user-requested", action="store_true")
     for key in REVIEW_SETTING_FIELDS:
         review_policy.add_argument("--" + key.replace("_", "-"), type=int)
@@ -4270,17 +5928,51 @@ def build_parser() -> argparse.ArgumentParser:
         help="Verify requested player-visible image text scope and bound assets",
     )
     image_inventory.add_argument("--workspace", required=True)
-    image_inventory.add_argument("--inventory", required=True)
+    image_report = image_inventory.add_mutually_exclusive_group(required=True)
+    image_report.add_argument("--inventory")
+    image_report.add_argument("--recover-snapshot-from", metavar="IMAGE_RELAY",
+                              help="Revalidate an immutable full-scope input report from the exact inventory relay")
     image_inventory.add_argument(
         "--candidate-discovery",
         help="Core-generated workspace image/font candidate discovery JSON",
     )
     image_inventory.set_defaults(func=cmd_verify_image_ui_inventory)
 
+    image_cohorts = sub.add_parser("collect-image-cohorts", help="Join sealed visual reports without re-inspecting their assets")
+    image_cohorts.add_argument("--workspace", required=True)
+    image_cohorts.add_argument("--base-relay", required=True, help="Canonical full candidate inventory relay")
+    image_cohorts.add_argument("--relay", action="append", required=True, help="Exact sealed scoped relay; repeat for all cohorts")
+    image_cohorts.set_defaults(func=cmd_collect_image_cohorts)
+
+    image_candidates = sub.add_parser("recover-image-candidate-check", help="Salvage the exact validated image candidate check from a closed extractor relay")
+    image_candidates.add_argument("--workspace", required=True)
+    image_candidates.add_argument("--relay", required=True)
+    image_candidates.set_defaults(func=cmd_recover_image_candidate_check)
+
+    image_draft_status = sub.add_parser("image-cohort-draft-status", help="Read metadata-only PNG draft progress")
+    image_draft_status.add_argument("--workspace", required=True)
+    image_draft_status.add_argument("--relay", required=True)
+    image_draft_status.set_defaults(func=cmd_image_draft_status)
+
     image_review_evidence = sub.add_parser("seal-image-review-evidence", help="Revalidate a closed visual review report")
     image_review_evidence.add_argument("--workspace", required=True)
     image_review_evidence.add_argument("--relay", required=True)
     image_review_evidence.set_defaults(func=cmd_seal_image_review_evidence)
+
+    image_preview_status = sub.add_parser("image-preview-status", help="Read sheet and ordinal availability without opening images")
+    image_preview_status.add_argument("--workspace", required=True)
+    image_preview_status.add_argument("--index", required=True)
+    image_preview_status.set_defaults(func=cmd_image_preview_status)
+
+    image_original_status = sub.add_parser("image-original-scale-status", help="Read categorical renderer availability for one closed relay")
+    image_original_status.add_argument("--workspace", required=True)
+    image_original_status.add_argument("--relay", required=True)
+    image_original_status.set_defaults(func=cmd_image_original_scale_status)
+
+    vector_status = sub.add_parser("image-vector-preview-status", help="Read categorical SVG renderer availability for a closed relay")
+    vector_status.add_argument("--workspace", required=True)
+    vector_status.add_argument("--relay", required=True)
+    vector_status.set_defaults(func=cmd_image_vector_preview_status)
 
     image_acceptance = sub.add_parser(
         "accept-unreviewed-images",
@@ -4437,8 +6129,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="Cross-check two independently produced complete source inventories",
     )
     inventory.add_argument("--workspace", required=True)
-    inventory.add_argument("--primary", required=True)
-    inventory.add_argument("--independent", required=True)
+    inventory.add_argument("--primary")
+    inventory.add_argument("--independent")
+    inventory.add_argument("--current-pair", action="store_true",
+                           help="Revalidate the previously byte-bound pair; output metadata only")
+    inventory.add_argument(
+        "--accept-unresolved-display", action="store_true",
+        help="Record explicit user authorization to deliver only the agreed targets of this incomplete pair",
+    )
     inventory.set_defaults(func=cmd_verify_inventory)
 
     runtime_coverage = sub.add_parser(
@@ -4474,11 +6172,23 @@ def build_parser() -> argparse.ArgumentParser:
     )
     native_prepare.add_argument("--workspace", required=True)
     native_prepare.add_argument("--input", required=True, help="Ordered source segment file")
+    native_prepare.add_argument("--retain-approved-results", action="append", default=[],
+                                help="Omit exact target/source matches in this immutable binding-backed approved baseline")
     native_output = native_prepare.add_mutually_exclusive_group(required=True)
     native_output.add_argument("--output", help="Private task directory")
+    native_output.add_argument("--export-pending-input", metavar="NEW_JSON",
+                               help="Export only unapproved signed review rows without preparing or dispatching tasks")
+    native_output.add_argument(
+        "--packing-only", action="store_true",
+        help="Measure correction batch sizes without creating task artifacts or admitting dispatch",
+    )
     native_output.add_argument(
         "--user-requested-additional-fallback-review", action="store_true",
         help="After explicit consent, allow one more call on the configured fallback for exactly this exhausted cohort",
+    )
+    native_output.add_argument(
+        "--user-requested-additional-fallback-rewrite", action="store_true",
+        help="After explicit consent, make one more call on the configured rewrite model for this exhausted cohort",
     )
     native_prepare.add_argument(
         "--pass-kind",
@@ -4607,6 +6317,10 @@ def build_parser() -> argparse.ArgumentParser:
     native_step.add_argument("--provider-cost-usd", type=float, default=0.0)
     native_step.add_argument("--resume-relay", action="store_true",
                              help="Assert the prior relay ended; recover its missing receipt or legacy launch binding after host repair; preserve results and attempt")
+    native_step.add_argument("--closed-omp-relay-owner", metavar="OWNER",
+                             help="With --resume-relay, release only never-started reservations owned by this observed-ended OMP translation relay")
+    native_step.add_argument("--omp-handoff-width", type=int, metavar="COUNT",
+                             help="Send at most COUNT unstarted OMP slots per sequential tool call in this relay")
     native_step.add_argument(
         "--confirm-rewrite-workers-stopped", action="store_true",
         help="With --resume-relay, confirm the interrupted OMP rewrite relay and all its workers stopped",
@@ -4625,23 +6339,65 @@ def build_parser() -> argparse.ArgumentParser:
     )
     native_resume.set_defaults(func=cmd_native_resume_status)
 
+    operational = sub.add_parser("prepare-native-operational-successor",
+                                 help="Prepare an approved successor for an exact sealed zero-start translation wave")
+    operational.add_argument("--workspace", required=True)
+    operational.add_argument("--dispatch", required=True)
+    operational.set_defaults(func=cmd_prepare_native_operational_successor)
+
+    output_repair = sub.add_parser("prepare-native-output-repair",
+                                  help="Prepare smaller tasks for an imported wave's failed worker output only")
+    output_repair.add_argument("--workspace", required=True)
+    output_repair.add_argument("--manifest", required=True)
+    output_repair.add_argument("--wave", required=True, type=int)
+    output_repair.set_defaults(func=cmd_prepare_native_output_repair)
+
+    refusal = sub.add_parser("prepare-native-refusal-successor",
+                             help="Prepare only imported semantic refusals while other translation waves continue")
+    refusal.add_argument("--workspace", required=True)
+    refusal.add_argument("--manifest", required=True)
+    refusal.add_argument("--wave", required=True, type=int)
+    refusal.add_argument("--user-requested-translation-fallback", action="store_true",
+                         help="Use the exact user-bound native translation fallback for this refusal cohort")
+    refusal.set_defaults(func=cmd_prepare_native_refusal_successor)
+
+    rebatch = sub.add_parser("rebatch-unstarted-native-translation",
+                             help="Repack only an unadmitted translation suffix at the same route and attempt")
+    rebatch.add_argument("--workspace", required=True)
+    rebatch.add_argument("--manifest", required=True)
+    rebatch.add_argument("--max-material-tokens", type=int, required=True)
+    rebatch_scope = rebatch.add_mutually_exclusive_group()
+    rebatch_scope.add_argument("--after-operational-successor", metavar="MANIFEST",
+                         help="Skip a sealed zero-start wave only after its exact successor fully succeeded")
+    rebatch_scope.add_argument("--retain-approved", metavar="RESULTS",
+                               help="Keep verified reviewer approvals and supersede the unstarted original suffix")
+    rebatch.set_defaults(func=cmd_rebatch_unstarted_native_translation)
+
     native_host = sub.add_parser("native-runtime", help="Bind or inspect the native host and exact worker models")
     native_host.add_argument("--workspace", required=True)
-    native_host.add_argument("--host", help="codex, omp, or an explicitly registered native API host")
+    native_host.add_argument("--host", help="codex, omp, neon, or an explicitly registered native API host")
     native_host.add_argument("--transport", choices=["collaboration", "native-host-api"])
     native_host.add_argument("--omp-isolation", choices=["prompt", "guarded"],
                              help="OMP collaboration separation; preserve existing mode, otherwise prompt unless a guard is active")
     native_host.add_argument("--model", action="append", help="Exact native-route=model-id override; repeatable")
     native_host.add_argument("--role-model", action="append", help="Exact role=model-id override; repeatable")
+    native_host.add_argument("--retire-route", action="append",
+                             help="Remove an explicitly withdrawn, unconfigured native route binding")
     native_host.add_argument("--user-requested-models", action="store_true",
                              help="Record role overrides explicitly selected in the initial user prompt")
     native_host.add_argument("--host-policy-fingerprint",
                              help="Bind changed, revalidated OMP operator policy identity; never grants a model")
+    native_host.add_argument("--operational-policy", action="store_true",
+                             help="Inspect validated host fallback authorization and configured translation order")
     native_host.set_defaults(func=cmd_native_runtime)
 
     native_match = sub.add_parser("native-model-match", help="Find an exact OMP selector or candidates requiring confirmation")
     native_match.add_argument("--workspace", required=True)
-    native_match.add_argument("--requested", required=True)
+    from .model_policy import NATIVE_ROLE_FAMILIES
+    model_request = native_match.add_mutually_exclusive_group(required=True)
+    model_request.add_argument("--requested", help="Exact user model request; never replaced by a newer default")
+    model_request.add_argument("--default-role", choices=sorted(NATIVE_ROLE_FAMILIES),
+                               help="Resolve an unspecified role from approved compatible catalog versions; no fallback default")
     native_match.add_argument("--provider", help="Restrict results to this exact OMP provider")
     native_match.add_argument("--eligible-model", action="append", default=[],
                               help="Exact selector observed in effective operator grants; repeat to restrict candidates")
@@ -4650,8 +6406,15 @@ def build_parser() -> argparse.ArgumentParser:
     register_host = sub.add_parser("configure-native-host", help="Register an existing native worker API service")
     register_host.add_argument("--workspace", required=True)
     register_host.add_argument("--host", required=True)
-    register_host.add_argument("--endpoint", required=True)
+    register_host.add_argument("--endpoint")
     register_host.add_argument("--api-key-env")
+    register_host.add_argument(
+        "--protocol",
+        choices=["native-host-api", "neon-opencodex-proxy"],
+        default="native-host-api",
+        help="Host API transport protocol; neon-opencodex-proxy uses localhost OpenCodex in-process",
+    )
+    register_host.add_argument("--max-workers", type=int, help="Explicit worker concurrency cap for the host profile")
     register_host.set_defaults(func=cmd_configure_native_host)
 
     probe_host = sub.add_parser("probe-native-host", help="Verify native API capabilities and optionally one synthetic worker")
@@ -4664,6 +6427,72 @@ def build_parser() -> argparse.ArgumentParser:
     broker.add_argument("--workspace", required=True)
     broker.add_argument("--relay", required=True)
     broker.set_defaults(func=cmd_run_native_broker)
+
+    neon_pass = sub.add_parser("run-neon-pass", help="Advance a native-host-api pass across waves deterministically")
+    neon_pass.add_argument("--workspace", required=True)
+    neon_pass.add_argument("--manifest", required=True)
+    neon_pass.add_argument("--results-dir", required=True)
+    neon_pass.add_argument("--max-waves", type=int, help="Optional limit on waves executed in this invocation")
+    neon_pass.set_defaults(func=cmd_run_neon_pass)
+
+    compile_guidance = sub.add_parser(
+        "compile-terminology-guidance",
+        help="Normalize fragment terminology rules, define slots, and audit review context readiness",
+    )
+    compile_guidance.add_argument("--workspace", required=True)
+    compile_guidance.add_argument("--resolve-conflicts-via-sol", action="store_true")
+    compile_guidance.add_argument("--extract-proper-nouns-via-sol", action="store_true")
+    compile_guidance.add_argument("--promote-safe-glossary", action="store_true")
+    compile_guidance.add_argument("--check-only", action="store_true")
+    compile_guidance.set_defaults(func=cmd_compile_terminology_guidance)
+
+    filter_rw = sub.add_parser(
+        "filter-rewrite-queue",
+        help="Screen unexecuted rewrite-input.jsonl queues via sol to suppress ungrounded rewrites",
+    )
+    filter_rw.add_argument("--workspace", required=True)
+    filter_rw.add_argument("--input", action="append", required=True)
+    filter_rw.add_argument("--max-concurrency", type=int, default=6)
+    filter_rw.set_defaults(func=cmd_filter_rewrite_queue)
+
+    dashboard = sub.add_parser(
+        "render-progress-dashboard",
+        help="Render the Antigravity SDK text-free HTML/Markdown progress dashboard and activity log",
+    )
+    dashboard.add_argument("--workspace", required=True)
+    dashboard.add_argument("--html-out")
+    dashboard.add_argument("--md-out")
+    dashboard.add_argument("--state-out")
+    dashboard.add_argument("--log-out")
+    dashboard.add_argument("--state-url")
+    dashboard.add_argument("--log-url")
+    dashboard.add_argument("--api-url")
+    dashboard.add_argument("--api-logs-url")
+    dashboard.add_argument("--api-limits-url")
+    dashboard.add_argument("--api-streams-url")
+    dashboard.add_argument("--poll-ms", type=int, default=15000)
+    dashboard.add_argument("--refresh-unique-cache", action="store_true")
+    dashboard.add_argument("--approved-binding")
+    dashboard.add_argument("--log-stage")
+    dashboard.add_argument("--log-event")
+    dashboard.add_argument("--log-status", default="info")
+    dashboard.set_defaults(func=cmd_render_progress_dashboard)
+
+    watch_dashboard = sub.add_parser(
+        "watch-progress-dashboard",
+        help="Silently update dedicated state JSON and JSONL log files in-place without rewriting HTML/MD artifacts",
+    )
+    watch_dashboard.add_argument("--workspace", required=True)
+    watch_dashboard.add_argument("--state-out")
+    watch_dashboard.add_argument("--log-out")
+    watch_dashboard.add_argument("--html-out")
+    watch_dashboard.add_argument("--md-out")
+    watch_dashboard.add_argument("--interval-seconds", type=float, default=15.0)
+    watch_dashboard.add_argument("--resume-refresh-seconds", type=float, default=60.0)
+    watch_dashboard.add_argument("--max-ticks", type=int, default=0)
+    watch_dashboard.add_argument("--serve-http", action="store_true")
+    watch_dashboard.add_argument("--http-port", type=int, default=0)
+    watch_dashboard.set_defaults(func=cmd_watch_progress_dashboard)
 
     native_launch = sub.add_parser("record-native-launch", help="Record relay preflight or actual worker spawn metadata")
     native_launch.add_argument("--workspace", required=True)
@@ -4748,6 +6577,7 @@ def build_parser() -> argparse.ArgumentParser:
     delivery.add_argument("--translation-failures", required=True)
     delivery.add_argument("--output", required=True)
     delivery.add_argument("--report")
+    delivery.add_argument("--recovery-dir", help="Export only integrity rejections and the unchanged accepted pending candidates")
     delivery.add_argument("--include-unreviewed", action="store_true")
     delivery.add_argument("--finalize-for-pack", action="store_true", help="Attest the aligned native delivery for the offline pack tool")
     delivery.set_defaults(func=cmd_materialize_delivery_candidates)
@@ -4766,12 +6596,79 @@ def build_parser() -> argparse.ArgumentParser:
     translation_binding = translation_collect.add_mutually_exclusive_group(required=True)
     translation_binding.add_argument("--manifest")
     translation_binding.add_argument("--retry-cohort", help="Immutable exported successful retry lineage")
+    translation_binding.add_argument("--bound-history", action="store_true",
+                                     help="Recover exact authored candidates before exporting proven no-evidence targets; requires frozen approvals and JSON outputs")
     translation_collect.add_argument("--output", required=True, help="New ordered review input")
     translation_collect.add_argument("--previous", action="append", default=[],
                                      help="Earlier review input from the same manifest; repeat to skip its targets")
     translation_collect.add_argument("--pending-output",
                                      help="Export unsuccessful or unstarted targets for a newly authorized model pass")
+    translation_collect.add_argument("--verify-recovery-integrity", action="store_true",
+                                     help="Require language and format integrity for a delivery recovery cohort")
+    translation_collect.add_argument("--retain-completed-review", action="store_true",
+                                     help="Omit source-matched targets already reviewed in the verified completion")
+    translation_collect.add_argument("--retain-approved-results", action="append", default=[],
+                                     help="Omit exact target/source matches in this immutable binding-backed approved baseline")
     translation_collect.set_defaults(func=cmd_collect_native_translation_candidates)
+
+    triage_pool = sub.add_parser("pool-native-triage-candidates", help="Group sealed successes not yet weak-reviewed")
+    triage_pool.add_argument("--workspace", required=True)
+    triage_pool.add_argument("--input", required=True, help="Independently verified primary inventory")
+    triage_pool.add_argument("--manifest", action="append", required=True, help="Terminal translation pass awaiting triage")
+    triage_pool.add_argument("--approved", required=True, help="Current Core-collected locked approval snapshot")
+    triage_pool.add_argument("--output", required=True)
+    triage_pool.set_defaults(func=cmd_pool_native_triage_candidates)
+
+    residual_pool = sub.add_parser("pool-residual-native-candidates", help="Reuse imported residual candidates across passes")
+    residual_pool.add_argument("--workspace", required=True)
+    residual_pool.add_argument("--relay", required=True, help="Sealed residual package audit")
+    residual_pool.add_argument("--manifest", action="append", required=True)
+    residual_pool.add_argument("--excluded", action="append", default=[], help="Earlier exact review input")
+    residual_pool.add_argument("--output", required=True)
+    residual_pool.set_defaults(func=_cmd_pool_residual_native_candidates)
+
+    same_model = sub.add_parser("prepare-native-failed-triage-same-model", help="Prepare non-independent fallback for one failed triage wave")
+    same_model.add_argument("--workspace", required=True)
+    same_model.add_argument("--manifest", required=True, help="Root triage manifest")
+    same_model.add_argument("--dispatch", required=True, help="Latest sealed and imported triage wave")
+    same_model.add_argument("--user-requested", action="store_true")
+    same_model.set_defaults(func=cmd_prepare_native_failed_triage_same_model)
+
+    disposition = sub.add_parser("stage-native-same-model-disposition", help="Stage exact user-approved rows and Qwen corrections")
+    disposition.add_argument("--workspace", required=True)
+    disposition.add_argument("--input", required=True)
+    disposition.add_argument("--manifest", required=True)
+    disposition.add_argument("--base-relay", required=True)
+    disposition.add_argument("--base-sha256", required=True)
+    disposition.add_argument("--accept", required=True, type=int)
+    disposition.add_argument("--rewrite", required=True, type=int)
+    disposition.add_argument("--confirmation-records", type=int, default=0,
+                             help="Accept only passing rows from this exact confirmation cohort")
+    disposition.add_argument("--rewrite-only", action="store_true",
+                             help="Stage only flagged corrections without accepting prior passing rows again")
+    disposition.add_argument("--output", required=True)
+    disposition.add_argument("--user-requested", action="store_true")
+    disposition.set_defaults(func=cmd_stage_native_same_model_disposition)
+
+    confirmation = sub.add_parser("prepare-native-same-model-confirmation",
+                                  help="Prepare explicitly requested same-model checks of exact corrected candidates")
+    confirmation.add_argument("--workspace", required=True)
+    confirmation.add_argument("--input", required=True)
+    confirmation.add_argument("--records", required=True, type=int)
+    confirmation.add_argument("--denied-dispatch", help="Exact sealed zero-start strong-confirmation host denial")
+    confirmation.add_argument("--user-requested", action="store_true")
+    confirmation.set_defaults(func=cmd_prepare_native_same_model_confirmation)
+
+    denied_fallback = sub.add_parser("prepare-native-host-denied-triage-fallback",
+                                     help="Use the explicit advisory fallback for a sealed zero-start triage denial")
+    denied_fallback.add_argument("--workspace", required=True)
+    denied_fallback.add_argument("--input", required=True)
+    denied_fallback.add_argument("--manifest", action="append", required=True)
+    denied_fallback.add_argument("--approved", required=True)
+    denied_fallback.add_argument("--denied-dispatch", required=True)
+    denied_fallback.add_argument("--records", type=int, required=True)
+    denied_fallback.add_argument("--user-requested", action="store_true")
+    denied_fallback.set_defaults(func=cmd_prepare_native_host_denied_triage_fallback)
 
     native_review = sub.add_parser("collect-native-review")
     native_review.add_argument("--workspace", required=True)
@@ -4779,7 +6676,41 @@ def build_parser() -> argparse.ArgumentParser:
     native_review.add_argument("--manifest", required=True)
     native_review.add_argument("--output", required=True)
     native_review.add_argument("--tier", choices=["triage", "strong"], required=True)
+    native_review.add_argument("--user-requested-model-replan", action="store_true",
+        help="After all workers end, retain historical dialogue approvals and rebind only pending dialogue to the current exact model")
     native_review.set_defaults(func=cmd_collect_native_review)
+
+    held_confirmation = sub.add_parser("prepare-held-approval-confirmation",
+        help="Prepare an explicitly selected ordinary legacy held cohort for fresh confirmation without changing old authority or call limits")
+    held_confirmation.add_argument("--workspace", required=True)
+    held_confirmation.add_argument("--input", required=True)
+    held_confirmation.add_argument("--accepted", required=True)
+    held_confirmation.add_argument("--records", type=int, required=True)
+    held_confirmation.add_argument("--lineage-manifest", action="append", default=[])
+    held_confirmation.add_argument("--user-requested", action="store_true")
+    held_confirmation.set_defaults(func=cmd_prepare_held_approval_confirmation)
+
+    packaged_draft_review = sub.add_parser("prepare-packaged-draft-review",
+        help="Bind only user-accepted rows actually present in a verified local ZIP to the configured native fallback reviewer")
+    packaged_draft_review.add_argument("--workspace", required=True)
+    packaged_draft_review.add_argument("--base-relay", required=True)
+    packaged_draft_review.add_argument("--base-sha256", required=True)
+    packaged_draft_review.add_argument("--records", type=int)
+    packaged_draft_review.add_argument("--max-calls", type=int)
+    packaged_draft_review.add_argument("--dialogue-tone", action="store_true",
+                                       help="Reopen previously reviewed dialogue and review exact duplicates together")
+    packaged_draft_review.add_argument("--qualified-workset", action="append", default=[],
+        help="Exact Core-exported current context for a new first review of unreviewed packaged drafts, or tone work")
+    packaged_draft_review.add_argument("--current-context-selection", choices=("strict", "intersect-package"),
+        default="strict", help="Validate the entire qualified workset, then select exact shipped unreviewed drafts; "
+        "strict requires every qualified row to be in that package cohort")
+    packaged_draft_review.add_argument("--tone-cohort")
+    packaged_draft_review.add_argument("--accepted", action="append", default=[])
+    packaged_draft_review.add_argument("--lineage-manifest", action="append", default=[],
+                                       help="Exact immutable successor manifest for a historical omitted lineage locator")
+    packaged_draft_review.add_argument("--output", required=True)
+    packaged_draft_review.add_argument("--user-requested", action="store_true")
+    packaged_draft_review.set_defaults(func=cmd_prepare_packaged_draft_review)
 
     native_rewrite = sub.add_parser("collect-native-rewrite")
     native_rewrite.add_argument("--workspace", required=True)
@@ -4799,7 +6730,28 @@ def build_parser() -> argparse.ArgumentParser:
     reviewed_collect = sub.add_parser("collect-reviewed-candidates")
     reviewed_collect.add_argument("--workspace", required=True)
     reviewed_collect.add_argument("--input", required=True, help="Independently verified primary inventory")
-    reviewed_collect.add_argument("--results", action="append", required=True)
+    reviewed_inputs = reviewed_collect.add_argument_group("Reviewed candidate inputs")
+    reviewed_inputs.add_argument("--results", action="append",
+                                 help="Approved results; with --scan-collected-batches, retain exact frozen binding-backed approvals and append disjoint approvals")
+    reviewed_inputs.add_argument("--scan-collected-batches", action="store_true",
+                                 help="Seal a partial package input from locked batch approvals only")
+    reviewed_collect.add_argument("--include-current-safe-drafts", action="store_true",
+                                  help="Bind integrity-verified, unreviewed drafts for a separate local snapshot")
+    reviewed_collect.add_argument("--reuse-exact-context", action="store_true",
+                                  help="Map unambiguous translations to matching display roles and dialogue context")
+    reviewed_collect.add_argument("--retain-pack-relay", action="append",
+                                  help="Preserve still-safe results actually shipped by this sealed package")
+    reviewed_collect.add_argument("--emit-missing-workset",
+                                  help="Emit only currently unmapped, writable display targets in source order")
+    reviewed_collect.add_argument("--reopen-japanese-mixed", action="store_true",
+                                  help="Requeue historical Korean approvals containing rendered Japanese kana")
+    reviewed_collect.add_argument("--include-approved-results", action="append",
+                                  help="Include additional v2-receipt-backed approved result files when scanning collected batches (requires --user-requested)")
+    reviewed_collect.add_argument("--resolve-approved-conflicts-prefer-latest", action="store_true",
+                                  help="Deterministically select the strongest/highest-generation verified v2 candidate when multiple approved batch candidates conflict (requires --user-requested)")
+    reviewed_collect.add_argument("--propagate-approved-by-source", action="store_true",
+                                  help="Propagate verified v2-approved translations to identical active display targets as user-accepted rows (requires --scan-collected-batches and --user-requested)")
+    reviewed_collect.add_argument("--user-requested", action="store_true")
     reviewed_collect.add_argument("--output", required=True)
     reviewed_collect.set_defaults(func=cmd_collect_reviewed_candidates)
 
@@ -4812,6 +6764,15 @@ def build_parser() -> argparse.ArgumentParser:
     review_queues.add_argument("--approved", required=True, help="Core-collected approved results")
     review_queues.add_argument("--queue", action="append", required=True)
     review_queues.add_argument("--output", required=True, help="New private continuation directory")
+    review_queues.add_argument("--account-model", help="Partition audited queues by cumulative judge and rewrite calls to this exact native model")
+    review_queues.add_argument("--user-requested-language-retranslation", action="store_true",
+                               help="Separate exhausted language-risk rewrites for the exact configured translation fallback")
+    review_queues.add_argument("--user-requested-repair-provider",
+                               help="Authorize one scoped correction on this already-bound native route for exhausted language-risk rewrites")
+    review_queues.add_argument("--user-requested-primary-replan", action="store_true",
+                               help="Rebind only pending packaged candidates to the exact configured primary and fallback roles; preserve all prior calls")
+    review_queues.add_argument("--refresh-private-findings", action="store_true",
+                               help="Reconfirm only pending corrections missing candidate-bound concrete findings")
     review_queues.set_defaults(func=cmd_resume_native_review_queues)
 
     review_followup = sub.add_parser("process-native-review-followup")
@@ -5041,6 +7002,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--user-requested-partial-package", action="store_true",
         help="Record explicit approval to omit unverified targets from a separately labeled local package",
     )
+    data_plane_prepare.add_argument("--reviewed-text-input", help="Exact Core-bound reviewed-only partial package input")
+    data_plane_prepare.add_argument("--reviewed-pack-repair-from", metavar="ENDED_PACK_RELAY",
+                                    help="Bind a failed reviewed-text pack to exact adapter repair")
     data_plane_prepare.add_argument(
         "--output",
         help="Private task directory; defaults under .game-l10n/data-plane",
@@ -5054,8 +7018,48 @@ def build_parser() -> argparse.ArgumentParser:
         help="Bind the activated workspace inventory runner as the only prompt OMP worker command",
     )
     data_plane_prepare.add_argument(
+        "--run-deterministic-inventory-in-relay", action="store_true",
+        help="Invoke the already bound deterministic reconciler directly inside its isolated relay",
+    )
+    data_plane_prepare.add_argument(
         "--prepare-locale-adapter", action="store_true",
         help="Bind missing locale inventory and reversible apply tooling to a sealed applicable probe",
+    )
+    data_plane_prepare.add_argument(
+        "--prepare-display-application", action="store_true",
+        help="Verify the activated adapter can apply and reverse exact finalized display values",
+    )
+    data_plane_prepare.add_argument(
+        "--verify-locale-display-coverage", action="store_true",
+        help="Recheck catalog coverage after a user reports missing display text or dialogue",
+    )
+    data_plane_prepare.add_argument(
+        "--prepare-display-inventory", action="store_true",
+        help="Prepare exact independent full-display drivers after the user reports a scope omission",
+    )
+    data_plane_prepare.add_argument("--display-repair-family",
+                                    help="Constrain residual repair to one family pending in both inventories")
+    data_plane_prepare.add_argument(
+        "--verify-prepared-display-drivers", action="store_true",
+        help="Run only the existing activated display SDK checks in the bound relay, without a model worker",
+    )
+    data_plane_prepare.add_argument("--residual-context-seeds", action="store_true",
+                                    help="Prepare one context seed per unrepresented residual string")
+    data_plane_prepare.add_argument("--missing-dialogue-cohort-from", metavar="SEALED_AUDIT_RELAY")
+    data_plane_prepare.add_argument("--retain-priority-context-workset", metavar="QUALIFIED_WORKSET")
+    data_plane_prepare.add_argument("--context-recovery-wave", metavar="SEALED_NATIVE_WAVE",
+                                    help="Use newer exact-model host admission to recover a zero-start context relay")
+    data_plane_prepare.add_argument("--compact-failed-context-input", action="store_true",
+                                    help="Repartition a sealed no-progress context task into smaller inputs")
+    data_plane_prepare.add_argument("--user-requested-context-fallback", action="store_true",
+                                    help="Use the exact user-bound fallback on the closed incomplete context cohort")
+    data_plane_prepare.add_argument(
+        "--context-agreed-work-cohort", action="store_true",
+        help="Analyze agreed eligible rows while unrelated unresolved display bindings stay held; does not enable delivery",
+    )
+    data_plane_prepare.add_argument(
+        "--context-reconcile-only", action="store_true",
+        help="Report exact reusable and pending context coverage without preparing or dispatching workers",
     )
     data_plane_prepare.add_argument(
         "--content-source-grant",
@@ -5070,10 +7074,22 @@ def build_parser() -> argparse.ArgumentParser:
                                     help="Inspect one 1-based sheet without closing the full image scope")
     data_plane_prepare.add_argument("--image-preview-ordinal", type=int, action="append",
                                    help="Restrict selected sheets to these exact 1-based candidate ordinals")
-    data_plane_prepare.add_argument("--image-review-from", help="Independently inspect an exact closed, pixel-checked WebP draft")
+    data_plane_prepare.add_argument("--image-draft-plan-from", help="Reuse an unchanged prior draft plan without retranslating")
+    data_plane_prepare.add_argument("--image-draft-asset-ordinal", type=int, action="append",
+                                   help="Replay only these exact verified assets from the unchanged draft plan")
+    data_plane_prepare.add_argument("--image-review-from", help="Independently inspect an exact closed, pixel-checked PNG or WebP draft")
+    data_plane_prepare.add_argument("--image-revision-from", help="Revise only the rejected assets of an exact visual review")
     data_plane_prepare.set_defaults(func=cmd_prepare_data_plane_task)
-    data_plane_prepare.add_argument("--inspection-asset", action="append", help="Exact approved local image/font inspection asset")
+    media_seed = data_plane_prepare.add_mutually_exclusive_group()
+    media_seed.add_argument("--inspection-asset", action="append", help="Exact approved local image/font inspection asset")
+    media_seed.add_argument("--reuse-engine-media-assets-from", metavar="MEDIA_RELAY",
+                            help="Reuse unchanged assets from an exact closed media binding relay")
+    media_seed.add_argument("--refresh-engine-media-assets-from", metavar="MEDIA_RELAY",
+                            help="Rebind current bytes of the exact prior sealed seed paths on the same SDK target")
+    media_seed.add_argument("--image-candidate-ordinal", type=int, action="append",
+                            help="Bind exact candidate assets from the verified snapshot even without a decoded preview")
     data_plane_prepare.add_argument("--offline-processing", help="Workspace JSON manifest of approved exact offline argv bindings")
+    data_plane_prepare.add_argument("--sdk-request", help="Private typed request for an activated SDK operation")
 
     media_status = sub.add_parser("engine-media-bindings-status", help="Read sealed media binding metadata")
     media_status.add_argument("--workspace", required=True)
@@ -5083,12 +7099,58 @@ def build_parser() -> argparse.ArgumentParser:
                               help="Compare sealed font references with the finalized glyph set without changing bindings")
     media_status.set_defaults(func=cmd_engine_media_bindings_status)
 
+    sdk_status = sub.add_parser("sdk-operation-status", help="Read sealed SDK categorical/count metadata")
+    sdk_status.add_argument("--workspace", required=True)
+    sdk_status.add_argument("--relay", required=True)
+    sdk_status.set_defaults(func=cmd_sdk_operation_status)
+
+    historical_prepare = sub.add_parser(
+        "prepare-historical-catalog-reconciliation", help="Bind exact historical catalog diagnostics for isolated reconciliation")
+    historical_prepare.add_argument("--workspace", required=True)
+    historical_prepare.add_argument("--binding", required=True)
+    historical_prepare.add_argument("--binding-sha256", required=True)
+    historical_prepare.add_argument("--catalog-report", required=True)
+    historical_prepare.add_argument("--output", required=True)
+    historical_prepare.set_defaults(func=cmd_prepare_historical_catalog_reconciliation)
+    historical_run = sub.add_parser(
+        "run-historical-catalog-reconciliation", help="Run the bound Core reconciliation in an isolated process")
+    historical_run.add_argument("--workspace", required=True)
+    historical_run.add_argument("--request", required=True)
+    historical_run.add_argument("--request-sha256", required=True)
+    historical_run.set_defaults(func=cmd_run_historical_catalog_reconciliation)
+
+    reviewed_pack_status = sub.add_parser("reviewed-text-package-status", help="Read only bound categorical pack metadata")
+    reviewed_pack_status.add_argument("--workspace", required=True)
+    reviewed_pack_status.add_argument("--relay", required=True)
+    reviewed_pack_status.add_argument("--required-reviewed-results",
+                                     help="Require these locked reviewed candidates in the current-snapshot ZIP")
+    reviewed_pack_status.set_defaults(func=cmd_reviewed_text_package_status)
+
     extractor_check = sub.add_parser(
         "check-extractor-preparation", help="Run bound local format checks inside the isolated preparation worker",
     )
     extractor_check.add_argument("--workspace", required=True)
     extractor_check.add_argument("--relay", required=True)
     extractor_check.set_defaults(func=cmd_check_extractor_preparation)
+
+    repair_scope = sub.add_parser(
+        "sdk-repair-scope-status", help="Read only fixed scope gates/counts of an immutable ended SDK repair")
+    repair_scope.add_argument("--workspace", required=True)
+    repair_scope.add_argument("--relay", required=True)
+    repair_scope.set_defaults(func=cmd_sdk_repair_scope_status)
+
+    completed_repair = sub.add_parser(
+        "recover-completed-sdk-repair-seal", help="Seal an already checked SDK repair with missing control delivery; never rerun checks")
+    completed_repair.add_argument("--workspace", required=True)
+    completed_repair.add_argument("--relay", required=True)
+    completed_repair.set_defaults(func=cmd_recover_completed_sdk_repair_seal)
+
+    repair_recovery = sub.add_parser(
+        "prepare-sdk-repair-recovery-request", help="Bind an exact payload-free recovery request without replaying a repair")
+    repair_recovery.add_argument("--workspace", required=True)
+    repair_recovery.add_argument("--relay", required=True)
+    repair_recovery.add_argument("--output", required=True)
+    repair_recovery.set_defaults(func=cmd_prepare_sdk_repair_recovery_request)
 
     data_plane_failure = sub.add_parser(
         "record-data-plane-failure",
@@ -5144,6 +7206,29 @@ def build_parser() -> argparse.ArgumentParser:
     context_commit.add_argument("--claim", required=True)
     context_commit.add_argument("--result", required=True)
     context_commit.set_defaults(func=cmd_commit_context_fragment)
+    context_claim_status = sub.add_parser("context-claim-status", help="Report categorical context claim counts")
+    context_claim_status.add_argument("--workspace", required=True)
+    context_claim_status.add_argument("--relay", required=True)
+    context_claim_status.set_defaults(func=_cmd_context_claim_status)
+    context_workset = sub.add_parser("export-context-workset", help="Export targets qualified by committed context for native work")
+    context_workset.add_argument("--workspace", required=True)
+    context_workset.add_argument("--output", required=True)
+    context_workset.add_argument("--previous", action="append", default=[])
+    context_workset.add_argument("--retain-completed-review", action="store_true")
+    context_workset.add_argument("--retain-approved-results", action="append", default=[],
+                                 help="Omit exact target/source matches in this immutable binding-backed approved baseline")
+    context_workset.add_argument("--missing-dialogue-cohort-from", metavar="SEALED_AUDIT_RELAY")
+    context_workset.add_argument("--context-relay", metavar="BOUND_CONTEXT_RELAY",
+                                 help="Export committed claims from this exact scoped context relay")
+    context_workset.add_argument("--previous-native-pass", action="append", default=[],
+                                 help="Omit exact imported translation successes from this bound manifest")
+    context_workset_kind = context_workset.add_mutually_exclusive_group()
+    context_workset_kind.add_argument("--deterministic-ui-only", action="store_true",
+                                      help="Export only exact static UI rows already qualified by context preflight")
+    context_workset_kind.add_argument("--include-committed-active", action="store_true",
+                                      help="Include validated committed claims from admitted active slots")
+    context_workset.set_defaults(func=cmd_export_context_workset)
+
 
     context_finalize = sub.add_parser(
         "finalize-context-fragments",
@@ -5152,6 +7237,14 @@ def build_parser() -> argparse.ArgumentParser:
     context_finalize.add_argument("--workspace", required=True)
     context_finalize.add_argument("--task", required=True)
     context_finalize.set_defaults(func=cmd_finalize_context_fragments)
+
+    context_skip = sub.add_parser(
+        "accept-incomplete-context", help="Use only committed fragments after explicit approval to skip pending analysis",
+    )
+    context_skip.add_argument("--workspace", required=True)
+    context_skip.add_argument("--expected-missing", required=True, type=int)
+    context_skip.add_argument("--user-requested", required=True, action="store_true")
+    context_skip.set_defaults(func=cmd_accept_incomplete_context)
 
     data_plane_seal = sub.add_parser(
         "seal-data-plane-task",
@@ -5168,6 +7261,13 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     data_plane_seal.set_defaults(func=cmd_seal_data_plane_task)
+
+    locale_inventory = sub.add_parser(
+        "run-bound-locale-inventory", help="Execute and seal the isolated SDK locale inventory task",
+    )
+    locale_inventory.add_argument("--workspace", required=True)
+    locale_inventory.add_argument("--relay", required=True)
+    locale_inventory.set_defaults(func=cmd_run_bound_locale_inventory)
 
     control_validate = sub.add_parser(
         "validate-control-envelope",
@@ -5269,6 +7369,10 @@ def build_parser() -> argparse.ArgumentParser:
     framework_mode.add_argument("--mode", choices=["pause", "analysis", "shutdown", "localization"], required=True)
     framework_mode.add_argument("--user-requested", action="store_true")
     framework_mode.add_argument("--approval-stdin", action="store_true", help="Private host approval proof on stdin")
+    framework_mode.add_argument(
+        "--neon-root-session",
+        help="Explicit non-OMP Neon top-level root session identifier for user-requested lifecycle changes",
+    )
     framework_mode.add_argument("--log", action="append", default=[], help="Exact user-approved log file")
     framework_mode.add_argument("--omp-subagent", action="append", default=[],
                                 help="Exact OMP child ID in the host-bound analysis approval")

@@ -68,11 +68,14 @@ class PromptNativeReviewTests(unittest.TestCase):
                         encoding="utf-8")
         return name
 
-    def run_review(self, source, directory, tier, response):
-        prepared = self.cli("prepare-native-pass", "--input", source, "--output", directory,
-                            "--pass-kind", "review", "--review-tier", tier,
+    def run_review(self, source, directory, tier, response, *, extra_rewrite=False, extra_review=False):
+        output = (["--user-requested-additional-fallback-rewrite"] if extra_rewrite
+                  else ["--user-requested-additional-fallback-review"] if extra_review
+                  else ["--output", directory])
+        kind = ["--pass-kind", "rewrite"] if tier == "rewrite" else ["--pass-kind", "review", "--review-tier", tier]
+        prepared = self.cli("prepare-native-pass", "--input", source, *output, *kind,
                             "--max-records", "16", "--min-records", "1", "--max-workers", "1")
-        manifest_path = self.root / directory / "manifest.json"
+        manifest_path = Path(prepared["manifest"])
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         provider = manifest["route_binding"]["provider"]
         calls = Counter()
@@ -285,12 +288,172 @@ class PromptNativeReviewTests(unittest.TestCase):
         path = Path(prepared["manifest"])
         self.assertEqual(_native_review_call_budget(self.root, path, json.loads(path.read_text())), 1)
 
+    def test_one_shot_rewrite_after_successful_round_requires_exact_capacity_and_confirmation(self):
+        self.cli("review-policy", "--fallback-model", self.fallback_model,
+                 "--max-calls", "2", "--user-requested")
+        self.bind()
+        self.cli("native-runtime", "--host", "omp", "--role-model",
+                 "rewrite=" + self.fallback_model, "--user-requested-models")
+        source = self.source("rewrite-candidates.jsonl", [review_segment("fixture", candidate="\uac00\ub098")])
+        self.run_review(source, "rw-triage", "triage", lambda *_: ("success", "REWRITE voice"))
+        self.collect(source, "rw-triage", "rw-triage-joined", "triage")
+        strong = "rw-triage-joined/strong-input.jsonl"
+        self.run_review(
+            strong,
+            "rw-strong",
+            "strong",
+            lambda *_: (
+                "success",
+                json.dumps({
+                    "verdict": "rewrite",
+                    "issues": ["voice"],
+                    "findings": [{"issue": "voice", "candidate_span": "\uac00\ub098", "instruction": "adjust voice"}],
+                }),
+            ),
+        )
+        self.collect(strong, "rw-strong", "rw-strong-joined", "strong")
+        first = "rw-strong-joined/rewrite-input.jsonl"
+        self.run_review(first, "rw-first", "rewrite", lambda *_: ("success", "\ub098\ub2e4"))
+        self.cli("collect-native-rewrite", "--input", first, "--manifest", "rw-first/manifest.json",
+                 "--output", "rw-first-joined")
+        confirm = "rw-first-joined/confirmation-input.jsonl"
+        self.run_review(
+            confirm,
+            "rw-confirm",
+            "strong",
+            lambda *_: (
+                "success",
+                json.dumps({
+                    "verdict": "rewrite",
+                    "issues": ["voice"],
+                    "findings": [{"issue": "voice", "candidate_span": "\ub098\ub2e4", "instruction": "adjust voice"}],
+                }),
+            ),
+        )
+        self.collect(confirm, "rw-confirm", "rw-confirm-joined", "strong")
+        fallback = "rw-confirm-joined/fallback-input.jsonl"
+        self.run_review(
+            fallback,
+            "rw-fallback",
+            "strong",
+            lambda *_: (
+                "success",
+                json.dumps({
+                    "verdict": "rewrite",
+                    "issues": ["voice"],
+                    "findings": [{"issue": "voice", "candidate_span": "\ub098\ub2e4", "instruction": "adjust voice"}],
+                }),
+            ),
+        )
+        self.collect(fallback, "rw-fallback", "rw-fallback-joined", "strong")
+        pending = "rw-fallback-joined/rewrite-input.jsonl"
+        with self.assertRaisesRegex(ValueError, "E_NATIVE_REWRITE_LIMIT_REACHED"):
+            self.cli("prepare-native-pass", "--input", pending, "--pass-kind", "rewrite", "--output", "rw-denied")
+        with self.assertRaisesRegex(ConfigurationError, "E_ADDITIONAL_FALLBACK_SCOPE_INVALID"):
+            self.cli("prepare-native-pass", "--input", pending, "--pass-kind", "rewrite",
+                     "--user-requested-additional-fallback-rewrite")
+
+        self.cli("review-policy", "--fallback-model", self.fallback_model,
+                 "--max-calls", "3", "--user-requested")
+        _, calls, launches, _, allowed = self.run_review(
+            pending, "rw-extra", "rewrite", lambda *_: ("success", "\ub2e4\ub77c"), extra_rewrite=True,
+        )
+        self.assertEqual(calls, {"fixture": 1})
+        self.assertEqual(launches, [("native-rewrite", self.fallback_model, ["fixture"])])
+        result = self.cli("collect-native-rewrite", "--input", pending, "--manifest", allowed["manifest"],
+                          "--output", "rw-extra-joined")
+        self.assertEqual((result["confirmation_pending"], result["accepted"]), (1, 0))
+        self.assertEqual(self.cli("review-policy")["review_max_rounds"], 2)
+
+        final = "rw-extra-joined/confirmation-input.jsonl"
+        with self.assertRaisesRegex(ConfigurationError, "E_NATIVE_CONFIRMATION_MODEL_LIMIT_REACHED"):
+            self.cli("prepare-native-pass", "--input", final, "--pass-kind", "strong_review", "--output", "final-denied")
+        _, final_calls, final_launches, _, final_pass = self.run_review(
+            final, "final-review", "strong", lambda *_: ("success", "OK"), extra_review=True,
+        )
+        self.assertEqual(final_calls, {"fixture": 1})
+        self.assertEqual(final_launches, [("native-review-fallback", self.fallback_model, ["fixture"])])
+        collected = self.cli("collect-native-review", "--input", final, "--manifest", final_pass["manifest"],
+                             "--output", "final-joined", "--tier", "strong")
+        self.assertEqual(collected["accepted"], 1)
+        self.assertEqual(self.cli("review-policy")["review_attempt_limits"]["native-review-fallback"], 3)
+
 
     def test_runtime_rejects_duplicate_or_malformed_role_arguments(self):
         for arguments in (("--role-model", "strong-review"),
                           ("--role-model", "strong-review=fixture/one", "--role-model", "strong-review=fixture/two")):
             with self.subTest(arguments=arguments), self.assertRaisesRegex(ValueError, "once per role"):
                 self.cli("native-runtime", "--host", "omp", *arguments, "--user-requested-models")
+
+    def test_additional_fallback_rewrite_honors_explicit_fallback_provider(self):
+        self.cli("review-policy", "--fallback-model", self.fallback_model,
+                 "--max-calls", "5", "--user-requested")
+        self.bind()
+        self.cli("native-runtime", "--host", "omp",
+                 "--role-model", "rewrite=fixture/exact-primary-rewriter",
+                 "--user-requested-models")
+        cfg_path = self.root / "game-l10n.json"
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        cfg["routing"]["rewriters"] = ["native-rewrite", "native-review-fallback"]
+        cfg["routing"]["review_max_rounds"] = 5
+        cfg_path.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+        source = self.source("rw-explicit-fallback.jsonl", [review_segment("fixture", candidate="\uac00\ub098")])
+        self.run_review(source, "fb-triage", "triage", lambda *_: ("success", "REWRITE voice"))
+        self.collect(source, "fb-triage", "fb-triage-joined", "triage")
+        strong = "fb-triage-joined/strong-input.jsonl"
+        self.run_review(
+            strong, "fb-strong", "strong",
+            lambda *_: ("success", json.dumps({
+                "verdict": "rewrite",
+                "issues": ["voice"],
+                "findings": [{"issue": "voice", "candidate_span": "\uac00\ub098", "instruction": "adjust voice"}],
+            })),
+        )
+        self.collect(strong, "fb-strong", "fb-strong-joined", "strong")
+        primary_rw = "fb-strong-joined/rewrite-input.jsonl"
+        self.run_review(primary_rw, "fb-primary-rw", "rewrite", lambda *_: ("refused", ""))
+        self.cli("collect-native-rewrite", "--input", primary_rw,
+                 "--manifest", "fb-primary-rw/manifest.json", "--output", "fb-primary-rw-joined")
+        fallback_rw = "fb-primary-rw-joined/unresolved-input.jsonl"
+        self.run_review(fallback_rw, "fb-fallback-rw", "rewrite", lambda *_: ("success", "\ub098\ub2e4"))
+        self.cli("collect-native-rewrite", "--input", fallback_rw,
+                 "--manifest", "fb-fallback-rw/manifest.json", "--output", "fb-fallback-rw-joined")
+        confirm = "fb-fallback-rw-joined/confirmation-input.jsonl"
+        self.run_review(
+            confirm, "fb-confirm", "strong",
+            lambda *_: ("success", json.dumps({
+                "verdict": "rewrite",
+                "issues": ["voice"],
+                "findings": [{"issue": "voice", "candidate_span": "\ub098\ub2e4", "instruction": "adjust voice"}],
+            })),
+        )
+        self.collect(confirm, "fb-confirm", "fb-confirm-joined", "strong")
+        fb_confirm = "fb-confirm-joined/fallback-input.jsonl"
+        self.run_review(
+            fb_confirm, "fb-confirm-fb", "strong",
+            lambda *_: ("success", json.dumps({
+                "verdict": "rewrite",
+                "issues": ["voice"],
+                "findings": [{"issue": "voice", "candidate_span": "\ub098\ub2e4", "instruction": "adjust voice"}],
+            })),
+        )
+        self.collect(fb_confirm, "fb-confirm-fb", "fb-confirm-fb-joined", "strong")
+        fb_rw2 = "fb-confirm-fb-joined/rewrite-input.jsonl"
+        self.run_review(fb_rw2, "fb-fallback-rw2", "rewrite", lambda *_: ("refused", ""))
+        self.cli("collect-native-rewrite", "--input", fb_rw2,
+                 "--manifest", "fb-fallback-rw2/manifest.json", "--output", "fb-fallback-rw2-joined")
+        exhausted = "fb-fallback-rw2-joined/unresolved-input.jsonl"
+        prepared = self.cli(
+            "prepare-native-pass", "--input", exhausted, "--pass-kind", "rewrite",
+            "--native-provider", "native-review-fallback",
+            "--user-requested-additional-fallback-rewrite",
+        )
+        manifest = json.loads(Path(prepared["manifest"]).read_text(encoding="utf-8"))
+        self.assertEqual(manifest["route_binding"]["provider"], "native-review-fallback")
+        self.assertEqual(manifest["route_binding"]["model"], self.fallback_model)
+        with self.assertRaisesRegex(ConfigurationError, "E_ADDITIONAL_FALLBACK_SCOPE_INVALID"):
+            self.cli("prepare-native-pass", "--input", exhausted, "--pass-kind", "rewrite",
+                     "--user-requested-additional-fallback-rewrite")
 
 
 if __name__ == "__main__":

@@ -7,7 +7,7 @@ The startup message is written separately from the command's final machine-reada
 The UI contract is `parr0t.processing-progress/v1`. It permits only:
 
 - categorical operation, stage, and running/completed/failed status;
-- total, completed, pending, translated, reviewed, fallback-pending, failed, source-preserved, cached, and attempt counts;
+- total, completed, pending, translated, reviewed, fallback-pending, failed, source-preserved, cached, and attempt counts, plus optional deduplicated unique-string counts (`unique_total_records`, `unique_completed_records`, `unique_pending_records`, `unique_translation_completed`, `unique_review_completed`) rendered in parentheses alongside occurrence counts when present;
 - completion percentage and elapsed time.
 
 Source text, translated text, dialogue IDs, speaker or scene names, prompts, provider responses, refusal explanations, file contents, and game paths are forbidden. Progress reporting is observational: a UI failure cannot stop, retry, reroute, or alter localization work.

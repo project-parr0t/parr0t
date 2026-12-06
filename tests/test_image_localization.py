@@ -91,6 +91,7 @@ class ImageLocalizationTests(unittest.TestCase):
             with self.assertRaisesRegex(ConfigurationError, "ENGINE_MEDIA_BINDINGS_INVALID"):
                 _verify_engine_media_binding_probe(work, report, task)
 
+
     def _fixture(self, root: Path) -> tuple[Path, Path, Path]:
         work = root / "work"
         game = root / "game"
@@ -206,6 +207,30 @@ class ImageLocalizationTests(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
+            from game_l10n.image_localization import _verify_image_localization_results
+
+            draft_inventory = manifest.with_name("draft-inventory.json")
+            pending_inventory = json.loads(manifest.read_bytes())
+            pending_inventory["coverage"]["declared_complete"] = False
+            draft_inventory.write_text(json.dumps(pending_inventory), encoding="utf-8")
+            draft_scope = verify_image_ui_inventory(work, draft_inventory, game_roots=[game])
+            pending_results = json.loads(results.read_bytes())
+            pending_results["inventory_sha256"] = draft_scope["inventory_sha256"]
+            draft_result = results.with_name("draft-results.json")
+            draft_result.write_text(json.dumps(pending_results), encoding="utf-8")
+            with self.assertRaisesRegex(ConfigurationError, "asset binding is invalid"):
+                _verify_image_localization_results(
+                    work, draft_inventory, draft_result, game_roots=[game], draft_scope=draft_scope, draft_root=output.parent,
+                )
+            pending_results["assets"][0]["review_status"] = "pending"
+            draft_result.write_text(json.dumps(pending_results), encoding="utf-8")
+            draft = _verify_image_localization_results(
+                work, draft_inventory, draft_result, game_roots=[game], draft_scope=draft_scope, draft_root=output.parent,
+            )
+            self.assertEqual((draft["status"], draft["reviewed_count"]), ("awaiting_independent_review", 0))
+            self.assertEqual(public_image_localization_state(work)["status"], "scope_incomplete")
+            verify_image_ui_inventory(work, manifest, game_roots=[game])
+
             attestation = verify_image_localization_results(
                 work, manifest, results, game_roots=[game]
             )
@@ -282,10 +307,13 @@ class ImageLocalizationTests(unittest.TestCase):
     def test_visual_inspection_does_not_authorize_translation(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             work, game, manifest = self._fixture(Path(directory))
-            record_image_localization_policy(
-                work, requested=True, user_requested=True,
-                inspection_only=True, requested_scope="font_visual_inspection",
-            )
+            from game_l10n.cli import build_parser
+
+            args = build_parser().parse_args([
+                "image-localization-policy", "--workspace", str(work), "--mode", "inspect",
+                "--scope", "font_visual_inspection", "--user-requested",
+            ])
+            self.assertEqual(args.func(args), 0)
             self.assertEqual(require_image_inspection_requested(work)["status"], "inspection_requested")
             self.assertFalse(public_image_localization_state(work)["translation_authorized"])
             font = game / "fixture-font.ttf"

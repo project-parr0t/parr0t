@@ -87,6 +87,11 @@ game-l10n prepare-native-pass --workspace <workspace> --input <ordered-source> -
 game-l10n native-pass-step --workspace <workspace> --manifest <private-task-directory>/manifest.json --results-dir <private-result-directory>
 ```
 
+After explicit user withdrawal of a model route, remove it from the
+workspace's routing lists and pass `native-runtime --retire-route <route>
+--user-requested-models` with the existing host. This removes the inactive
+runtime binding without relabeling historical results or stopped manifests.
+
 After the first merged pass, `start-native-translation-retries` reads the configured ordered native routes and retry counts; no route-plan CLI override is needed. For each pending subset, pass the returned `next_provider` and `next_attempt` to `prepare-native-pass --native-provider <route> --route-attempt <ordinal>`, using its returned input/output paths. Run every wave through the same `native-pass-step` isolated relay and advance with `advance-native-translation-retries`; successes stay locked. Native routing never skips an earlier external route. Once the native chain ends, `prepare-native-followup --retry-state <state>` and `collect-native-followup` join its candidates. An all-native chain creates no external exchange or credential requirement; exhausted failures remain explicit unresolved input.
 
 Custom native reviews use `prepare-native-pass --pass-kind review --review-tier triage|strong`. Core selects the next configured `review_triagers` or `reviewers` route from current-candidate history; collect with `collect-native-review`. Prepare its failed-only `fallback-input.jsonl` through the same command to reach the next native judge. Flagged candidates use `--pass-kind rewrite`, the configured `rewriters`, and `collect-native-rewrite`; corrections still require a fresh strong confirmation. `--native-provider` may assert the selected route but cannot skip an earlier reviewer. `status` identifies this topology with `run_native_translation_review_pipeline` / `resolve_native_translation_review_gaps` and metadata-only `native_routes`. The locked `codex-app-deepseek` preset and its DeepSeek-only `process-native-review-followup`/`process-translation-exchange` processors are unchanged; never use them to execute a custom native fallback.

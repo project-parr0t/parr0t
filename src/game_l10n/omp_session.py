@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from uuid import uuid4
 
@@ -50,6 +51,12 @@ def _startup_prompt(
         "확인하라. 모델 이름을 해석해야 하면 실제로 승인된 정확한 ID들만 --eligible-model로 "
         "제공하여 native-model-match를 실행하라. exact만 자동 바인딩한다. confirmation_required이면 "
         "제안된 ID를 사용자에게 보여 주고 선택을 받은 뒤에만 바인딩한다. pending이면 선택을 보존한다. "
+        "미지정 역할은 기존 명시적 바인딩을 먼저 보존하고, 없을 때만 승인·호환된 실제 카탈로그로 "
+        "native-model-match --default-role을 사용하라. Codex/OpenCodex 기본 계열은 로직 수정·검증 Astra, "
+        "오케스트레이션·강검수·수정 Sol, 기초 번역·약검수 Luna다. 숫자 버전 근거가 있는 같은 계열의 "
+        "최신 모델만 선택하고 동률·불명확한 계열은 확인하며 이름으로 능력을 추측하지 마라. "
+        "문맥 역할·기존 root·시작된 워커·성공 바인딩은 변경하지 마라. 폴백에는 자동 기본 모델이 없다. "
+        "기존 정확한 폴백과 횟수를 보존하고 미지정이면 실행 전에 명시적 선택을 요청하라. "
         "확정한 모델만 native-runtime에 바인딩하라. 실제 호스트의 승인 거부를 가용성 부족·번역 거부로 "
         "오인하지 말고, 승인 복구 후 변경된 호스트 정책 지문으로 새 작업을 준비하라. "
         +
@@ -146,6 +153,16 @@ def _guarded_selection(workspace: Path, guarded: bool | None) -> bool:
     )
 
 
+def _control_runtime_root(workspace: Path) -> Path:
+    """Keep mutable controller/child sessions outside immutable job snapshots."""
+    workspace = workspace.resolve()
+    root = (Path(tempfile.gettempdir()).resolve() / "parr0t-omp-control"
+            / sha256(str(workspace).encode("utf-8")).hexdigest())
+    if root.is_relative_to(workspace) or root.resolve() != root:
+        raise ValueError("E_OMP_CONTROL_RUNTIME_OUTSIDE_WORKSPACE_REQUIRED")
+    return root
+
+
 def _plan_command(
     workspace: Path, model: str, mode: str = "auto", *, guarded: bool | None = None,
     thinking: str | None = None,
@@ -169,7 +186,7 @@ def _plan_command(
     if not extension.is_file():
         raise ValueError("E_OMP_CONTROL_GUARD_REQUIRED" if guarded else "E_OMP_CONTROL_PROMPT_HELPER_REQUIRED")
     guard = extension if guarded else None
-    launch_dir = workspace / ".game-l10n" / "omp-control" / uuid4().hex
+    launch_dir = _control_runtime_root(workspace) / uuid4().hex
     session_dir = launch_dir / "sessions"
     command = [
         executable, "--cwd", str(workspace), "--model", model,
@@ -222,7 +239,8 @@ def _launch(
         workspace, model, mode, guarded=guarded, thinking=thinking,
     )
     session_dir = launch_dir / "sessions"
-    session_dir.mkdir(parents=True)
+    launch_dir.mkdir(parents=True, mode=0o700)
+    session_dir.mkdir(mode=0o700)
     record = {
         "schema": "parr0t.omp-control-launch.v1", "status": "starting",
         "model": command[command.index("--model") + 1], "requested_model": model,

@@ -133,6 +133,40 @@ An OMP host-policy fingerprint change alone does not invalidate a native wave. T
 
 Discovery/context relays have the same protection. Re-preparing a blocked task may update its exact launch binding only when its bound ledger proves zero starts and its categorical terminal receipt records an operational runtime failure. Keep the immutable task, attempt, and valid context fragments; archive stale launch metadata, receipt, and response envelope before rebinding. An interrupted update resumes from content-bound archives. A live, started, completed, or unverified task cannot be silently relabeled for another model.
 
+For a terminal context relay with no worker starts, `--context-recovery-wave`
+can bind a newer, successfully sealed native wave as admission-recovery
+evidence. The host, exact model, isolation and host policy must match the
+blocked binding. Core archives the prior receipt, creates a new address and
+does not consume a semantic attempt for the old unstarted slots.
+`context-claim-status` reports only categorical claim counts. After a sealed
+context attempt that started but committed no fragments,
+`--compact-failed-context-input` can prepare a one-time smaller input layout
+on the same exact model, without discarding the earlier receipt.
+A user-bound `context-fallback` model does not change the default context
+chain. `--user-requested-context-fallback` selects it only for the exact
+closed residual cohort that made no progress on its previous model.
+If every slot of that fallback terminates without starting, Core can reopen
+it once with a single slot, without advancing the semantic attempt.
+If only some slots were admitted, they all ended, and the sealed receipt
+proves new committed fragments, continue the pending fragments on the
+same exact route at the proven admitted width, not the requested width.
+If the same context fallback was denied by OMP policy before any slot
+started, preserve the receipt until the actual operator policy is restored
+and rebound with a changed fingerprint. Then the explicit context-fallback
+preparation may reopen the remaining fragments at that same bound width;
+do not advance the model attempt or alter the route.
+If a denial was reported but OMP recorded no reservation or admission
+for any slot, a newer sealed admission on the exact model, host, isolation
+and unchanged policy can support one bounded retry with a single context
+worker. Use the exact residual `--user-requested-context-fallback` together
+with `--context-recovery-wave`. Keep the reported denial and original receipt;
+the live host authorizes the replacement again. A failed host admission
+still requires actual operator policy recovery.
+Recovery reconstructs the original residual seed membership from the prior
+manifest and preflight and verifies it against the same sealed audit. It
+does not recompute the seed set from newer context caches.
+
+
 Data-plane launch ledgers are keyed by the immutable task ID, so a completed attempt's recorded worker cannot satisfy or block the next attempt. Matching legacy ledgers remain authoritative; an obsolete legacy ledger is preserved and a fresh task receives its own ledger only when a sealed earlier-task receipt proves the prior lifecycle ended. Neither path clears or relabels a started worker's evidence.
 
 An unsubmitted inventory reconciler can outlive an OMP binding change. Core
@@ -183,22 +217,133 @@ dispatch capability. Never record `capability-unavailable` from a descendant's
 report. New launch contracts bind this rule in `relay_prompt`; historical
 contracts, launch evidence and completed results remain immutable.
 
+A terminating OMP native wave relay records its exact host-observed owner
+and dispatch digest. Core then releases only that owner's reservations
+with no recorded start when every admitted worker has ended. It archives
+the reservations, rejects late starts from that owner, and seals actual
+results. A relay waiting on asynchronous work cannot record this end.
+The bound tool and Core seal command reject sealing without preflight or
+an observed dispatch failure. For an already-ended relay with no preflight,
+the controller uses `native-pass-step --resume-relay` to account for the
+unstarted slots. The prompt helper reports a receipt locator
+only when a receipt matches the dispatch; otherwise it returns
+`E_NATIVE_RELAY_RECEIPT_REQUIRED`. The controller still validates the
+receipt and launch evidence before importing.
+
+A launch-wide model dispatch failure requires a remaining unstarted slot.
+After every slot was admitted, a later relay/tool error is not host denial
+of those starts and cannot overwrite capability and model evidence.
+
+If an OMP translation relay actually terminated but left a reservation, use
+`native-pass-step --resume-relay --closed-omp-relay-owner <exact-owner>` for
+its unsealed wave. Core archives only that owner's never-started reservations,
+requires verified ends for all started siblings, and lets the existing retry
+path reopen just the released slots. A late start from the old owner is
+rejected, even after the replacement relay reserves its slot.
+
+`rebatch-unstarted-native-translation --retain-approved <results>` retains
+only verified reviewer locks for the exact target and source. It recompiles
+the remaining never-admitted suffix at the existing route and attempt.
+After the successor is durable, Core fences the original suffix under the
+launch lock; even a late preflight from a published old relay cannot start it.
+With exact locked approvals, that suffix may start before wave one when the original waves were never admitted. A recorded capability failure is eligible only with its validated terminal receipt and no current or archived worker/admission start. Preserve the failure evidence, compile only unapproved targets, and fence the old wave; an empty imported prefix is not permission to skip termination or launch checks.
+
+Both isolation helpers allow an exact `read` of `xd://task` from a bound
+depth-one relay for discovery only. They do not allow virtual writes to that
+device or grant task access to semantic workers. Use the actual built-in
+`task` surface and its ordinary admission hooks for dispatch.
+
+For a native OMP wave with compiled worker dispatches, pass the entire
+`native-pass-step` result's `relay.prompt` unchanged to the isolated relay.
+Its standalone binding marker is followed by the complete first `task`
+invocation for only the unstarted slots, with required fields and exact
+models. The relay calls that tool directly; the host task hook performs
+preflight before admission. Do not prepend a separate preflight process call.
+Preflight's `omp_task_input` still exposes the same call for an already
+published relay that did not receive the direct handoff. Neither form contains
+worker prompts or private payloads or certifies that a worker started.
+Use `native-pass-step --omp-handoff-width <N>` to split the same wave's
+handoff into sequential groups of at most `N` slots. The relay waits for actual
+terminal work in each group before calling the next, and seals only once.
+This changes neither task bindings nor semantic attempts and cannot admit
+unapproved models or restart previously admitted slots.
+
 For each task in `unstarted_tasks`, pass `launch_contract.model` explicitly to the spawn call (`model` in Codex, each `tasks[].model` in OMP) with no inherited history. After a successful spawn, record `--event worker-started --task <exact-binding> --worker-id <returned-id> --model <requested-exact-id>`. Include `--observed-model <id>` when the host supplies model metadata. Ordinary data-plane tasks use `worker-0`; context tasks use the bound `worker-<slot>` and `finalizer` keys. Context start/end lifecycle commands still apply separately. Already recorded workers must not be spawned again.
 
 Launcher records bind the explicit request and any host-reported model, not a worker-authored `provider` label. When the host omits actual-model telemetry, its identity remains unobserved; do not invent it or scrape session logs. A mismatching reported model blocks import even if the output labels itself as the requested provider. Preserve/quarantine rejected output; never relabel it.
 
 For a sealed OMP wave with `E_NATIVE_WORKER_NOT_STARTED`, `--resume-relay` reissues only the slots returned by launch preflight as unstarted. The same dispatch and start ledger remain authoritative. Core archives the terminal receipt and quarantines any output attributed to a slot without a recorded start before redispatch. Previously started workers are not restarted, even if they produced no output; their results are handled by ordinary terminal sealing.
 
+A sealed context wave whose required workers all ended with every fragment
+validated can prepare a finalizer-only relay if its finalizer never started.
+The original bound scope and exact model must still match; no analysis slots
+are opened and no missing or invalid fragments are treated as completed.
+Scoped context packs attest only the original inventory subset bound by the
+fragment manifest and preflight; they never certify the full inventory.
+An ended finalizer that could not write its envelope before this scope
+validation fix can retry the deterministic merge once under the corrected
+binding, with no analysis workers.
+
 Unstarted/model-mismatched waves return categorical runtime repair. After actual host repair and relay termination, `native-pass-step --resume-relay` can reopen eligible unstarted work on that wave without changing started bindings, completed files, route ordinals or cumulative usage. A confirmed operational/admission failure instead follows the configured approved successor route via a fresh core manifest where available; do not probe an unchanged unavailable route indefinitely. Legacy launcher-generated `native-control` errors preserve semantic ordinals and locked successes. Operational and semantic cohorts retain their own correct ordinals; unrelated completed cohorts need not wait for this repair. Older checkpoints remain readable without retroactive model certification.
+`prepare-native-operational-successor` handles an evidenced model-route denial, not a missing host dispatch capability. A recorded capability failure reports `E_NATIVE_OPERATIONAL_CAPABILITY_REPAIR_REQUIRED`; it does not prove any worker started or that the current host still lacks the tool. After actual host repair and verified relay termination, use the existing explicit resume path without inventing model failure or resetting launch evidence.
+
+Conflicting duplicate start arguments cannot replace a recorded worker or
+quarantine its result. A conflicting host-observed model on that same
+worker is still a mismatch. Resuming transport without replacement proof
+does not delete a terminal model-mismatch receipt or imply a live relay.
+
 An explicitly ended relay with a sealed preflight-required receipt and no
 recorded host admission or started worker may redispatch the same slots.
 Preserve the previous terminal receipt and exact model/attempt binding.
+An ended OMP wave with unreadable dispatch JSON can also use `--resume-relay`
+when no launch or receipt record (including archives), matching host admission,
+result, or imported shard exists. Core archives the damaged bytes and compiles
+the same manifest, task slots, route and model again. If any evidence exists,
+the unreadable dispatch remains held rather than replacing a worker binding.
 
 Retry-state summaries return `native_pass_output` and `native_pass_results`; use those exact paths for the selected pending subset. Operational recovery preserves the affected cohort's semantic ordinal and receives a distinct core execution namespace. Newly prepared manifests bind it into controller, relay, shard and completed-wave identities, also distinguishing pass kind/provider/attempt. An old error receipt cannot satisfy a new execution. `pending_count` describes the immediate subset, `deferred_failure_count` remains visible, and `unresolved_count` includes both. Custom `native-<name>=<model-id>` bindings may extend an explicitly configured route chain; binding a model alone does not grant provider/credential authority or silently change existing policy.
 
+`native-runtime --operational-policy` reports the validated host fallback
+authorization and configured translation order. It neither grants dispatch
+authority nor changes any workspace or host setting.
+
+For a sealed zero-start OMP translation wave, `prepare-native-operational-successor
+--dispatch <relay-path>` can prepare the next already-authorized route when the
+host explicitly allows operational fallback. It binds only the denied wave to
+the original content policy and receipt, consumes no original semantic attempt,
+and does not launch a worker. Later unattempted waves and prior successes stay
+on their original checkpoints. Pass the returned manifest and `results_dir`
+to `native-pass-step`; do not override the selected model.
+
+After every target in the exact operational successor succeeds,
+`rebatch-unstarted-native-translation --manifest <original-manifest>
+--after-operational-successor <successor-manifest> --max-material-tokens <N>`
+can prepare only the later untouched waves. The previously denied wave and
+its receipt stay sealed; neither its original route nor any imported target
+is replayed. A still active, partially successful, or unrelated successor
+does not qualify.
+
+`prepare-native-refusal-successor --manifest <manifest> --wave <number>`
+selects only semantic refusals from that sealed, imported wave. It honors
+the current route's configured retry count before selecting the next
+configured route. Unstarted or operationally failed targets are not
+refusals. This does not wait for unrelated waves or grant a new model.
+
+`prepare-native-output-repair --manifest <manifest> --wave <number>` selects
+only Core-recorded missing or invalid worker output from an imported, sealed
+standalone translation wave. It leaves valid rows and semantic refusals
+untouched, preserves the exact route and attempt, and returns a durable
+receipt-bound manifest at half the largest affected task's record count
+(minimum one). An already isolated one-record repair failure is held for
+diagnosis instead of replaying identical work. Started, unstarted and
+interrupted work retains its original lifecycle evidence. Pass the returned
+manifest and `results_dir` to `native-pass-step`.
+
 Legacy manifests without an execution namespace retain their original fingerprints and completed results. Do not rewrite those checkpoints or treat their completion as a fresh provider attempt. `--resume-relay` explicitly asserts that the previous relay ended; never pass it merely because a wait was quiet. It can recover a missing terminal receipt or upgrade an uncollected legacy dispatch without rewriting the manifest or imported shards. Complete legacy outputs remain content-bound and explicitly model-unverified; only missing tasks need new recorded launches. Partial legacy outputs retain their valid rows and queue missing records as operational failures. Old dispatch/receipt/launch metadata and rejected output are archived, so an interrupted repair can be retried. Normal waits never synthesize a terminal event.
 
-For an interrupted OMP rewrite wave with no receipt, the operator may explicitly confirm that the exact relay **and all of its workers** have stopped. Run the bound `native-pass-step --resume-relay --confirm-rewrite-workers-stopped` command. This replaces missing terminal callbacks with a separately marked recovery receipt, not a host worker-end event. Core preserves the dispatch and admission records, imports valid output only from recorded starts, and makes only interrupted or unstarted targets eligible for a fresh rewrite on the configured route. Do not use this option for a live or uncertain wave, a model denial, or a review or translation pass.
+For an interrupted OMP rewrite wave, the operator may explicitly confirm that the exact relay **and all of its workers** have stopped. Run the bound `native-pass-step --resume-relay --confirm-rewrite-workers-stopped` command. This replaces missing terminal callbacks with a separately marked recovery receipt, not a host worker-end event. Core preserves the dispatch and admission records, imports valid output only from recorded starts, and makes only interrupted or unstarted targets eligible for a fresh rewrite on the configured route. Do not use this option for a live or uncertain wave or a review or translation pass.
+
+A recorded `host_dispatch_denied` blocks recovery unless every slot already has an exact admitted start and matching host terminal evidence. In that case Core can recover the admitted rewrite results; it preserves the denial in the launch ledger and archives an existing denial receipt before resealing. This does not authorize a new dispatch or recover a denied slot that never started.
 
 Resuming an already launch-bound legacy wave on the same runtime preserves its
 serialized launch contract and launch ledger, including the absence of fields
@@ -232,7 +377,7 @@ After restoration of nested dispatch, `--resume-relay` can reopen an ended zero-
 
 For a sealed zero-start OMP wave denied by host policy (`host_dispatch_denied`), `--resume-relay` preserves the denial unless `native-runtime` has bound a changed, revalidated host-policy fingerprint. After repair it archives the denial and reissues the wave on the same exact model.
 
-If a sealed host-policy denial accompanies verified ended starts and valid sibling output, `native-pass-step` checkpoints only the exact admitted, ended sibling results. The wave remains at `repair_native_runtime`; this partial import neither completes the wave nor authorizes another attempt at a blocked slot.
+If a sealed model launch failure accompanies verified ended starts and valid sibling output, `native-pass-step` checkpoints only the exact admitted, ended sibling results. The wave remains at `repair_native_runtime`; this partial import neither completes the wave nor authorizes another attempt at a blocked slot.
 
 For an unclear OMP model name, read the effective `cfg://modelRoles`,
 `cfg://task/perCallModelAllow`, and `cfg://task/agentModelOverrides` first.
@@ -253,6 +398,10 @@ manifest under the approved binding; continue review of the old successes
 without redispatching them.
 
 When multiple unfinished checkpoints remain, status returns `select_native_checkpoint` and validated candidate paths instead of choosing by modification time. Select the intended existing binding with `native-resume-status --manifest <candidate-manifest>` or `status --native-manifest <candidate-manifest>`. For a split review chain, `step_command` retains the root manifest and root results directory; `current_child` only describes the core-owned active subset. Do not resume a child as a replacement for the complete pass.
+An incomplete global context checkpoint does not hide independently prepared
+native cohorts: status also exposes compatible, current-model unfinished
+checkpoints in `parallel_work`. Their original input/context bindings and all
+dispatch checks remain mandatory; no missing global analysis is marked complete.
 
 Manifest compatibility is independent of control generation: v6/v7 checkpoints retain their original contracts, namespace presence, imported results, and usage. Readable v4/v5 metadata is not executable by the current deterministic scheduler. A noncanonical present contract, conflicting path binding, or unknown state must not be repaired by silently regenerating the manifest. Lookup does not authorize a provider/model change, bypass SDK/context/completion gates, or establish `local_patch_ready`.
 
@@ -273,6 +422,10 @@ If an ordinary host cannot call the bootstrap tools (including deferred `xd://` 
 For the user's already-requested automation, call root `parr0t_session` with an absolute `workspace` and `user_requested: true`; no second confirmation dialog is required. Omitted `model` means the actual current host root model and thinking, never an inferred prefix/default or worker-role substitution. An explicit model remains exact. The tool invokes the current Core's `omp-session` command and returns real startup/registration evidence. A bound registered root returns its own verified readiness only when that workspace is the target. A different explicit workspace gets its own controller and registration, without rebinding the caller. Only `parr0t_framework_mode` remains restricted to the dedicated helper's bound workspace. Source/history exposure still requires canonical fresh handoff. A separate session's PID, registration, or pending startup neither authorizes nor blocks the requested launch.
 
 OMP catalog membership and credentials do not grant nested dispatch. Read the actual operator policy (`cfg://modelRoles`, `cfg://task/perCallModelAllow`, `cfg://task/agentModelOverrides`) before binding; a project/job declaration cannot promote itself into operator approval. The prompt composer's executable OMP command stages only the user's explicitly selected exact models as additive command-scoped operator `--config` roles. It does not replace the default model or edit global settings. The official controller inherits the operator config files actually supplied to its caller, and those files remain available for its lifetime.
+
+Explicit exact role models take precedence over defaults. For unspecified Codex/OpenCodex roles, logic/code repair and verification use the Astra family; orchestration, strong review and correction use Sol; translation and triage use Luna. Other environments need evidenced role suitability, not capability guesses from names. Keep the context role unchanged unless explicitly selected. `native-model-match --default-role <role>` selects only a uniquely newest numeric version in that family among actual catalog entries intersected with the supplied approved, transport-compatible `--eligible-model` selectors. It preserves an existing explicit role selection instead of upgrading it. Provider/upstream/effort ties return `confirmation_required`; missing evidence returns `pending`. Catalog membership and generic family defaults grant no execution permission. Bind only the resolved exact selector and never replace a live controller, started worker or historical success to apply these defaults.
+
+Fallback has no automatic model: preserve a user's or template's explicit exact fallback and call limit; otherwise require a model selection before fallback execution. The default native preset adds neither an implicit Sol translation retry nor Qwen/DeepSeek fallback. A shared explicit fallback supplies translation and review fallback only, not the correction role. Code repair/verification work does not authorize localization execution.
 
 A repaired operator policy may permit the same previously denied model. Successful actual-root policy reads and inherited operator config bytes contribute a `host_policy_fingerprint` to OMP runtime identity; this is retry provenance, never an approval token. Rebind the current runtime after a genuine external repair, then let Core prepare a fresh unfinished task. Keep exact models/isolation, locked successes and prior failure evidence; never rebind a started worker or treat a denial as semantic failure. Host authorization still runs at every dispatch.
 
@@ -319,6 +472,18 @@ OMP hook tests run separately from Python/Codex acceptance: `bun test tests/omp_
 Packaging eligibility is computed by `materialize-delivery-candidates`; the control plane must not recreate this join in an ad hoc script. A translated and reviewed target is emitted as `reviewed`. A translated target whose review did not complete may be emitted only after the user's explicit inclusion request, and remains `accepted_unreviewed` with its review history intact; otherwise it stays outside the delivery artifact. A translation failure is emitted with exact source text as `source_preserved` after route exhaustion. A placeholder, markup, control-token, script-integrity, or other deterministic integrity failure also emits exact source text as `source_preserved`, retains its review provenance, and records categorical issue codes in the metadata-only `parr0t.delivery-selection.v1` report. Review failure alone never converts an existing candidate into a translation failure, while an unresolved candidate remains excluded unless the user authorizes its inclusion.
 
 Use `materialize-delivery-candidates --finalize-for-pack` to bind a fully aligned native result to the standard offline pack input attestation. Explicitly accepted candidates retain `accepted_unreviewed` and `user_policy` authority in the result and local integrity checkpoint. This does not complete image scope or establish runtime coverage.
+
+An explicitly authorized work-in-progress ZIP uses the isolated local snapshot
+path in `docs/filesystem-packaging.md` instead of a full completion
+attestation. It applies the same integrity and language gates to safe
+imported drafts, omitting unresolved targets without recording exhaustion.
+
+With explicit authorization to retranslate integrity rejections,
+`materialize-delivery-candidates --recovery-dir <private-dir>` freezes only
+the rejected source rows and the unchanged accepted pending candidates.
+`collect-native-translation-candidates --verify-recovery-integrity` keeps
+only language/format-safe replacements and can export the rest as a new
+ordered pending input. This does not change prior review verdicts.
 
 The selected SDK may apply stricter engine-specific structural checks, such as line-slot counts or engine escape-code order. Such a check may only preserve the source or fail the build; it may not silently apply the unsafe candidate. The top-level plane receives counts, stable target IDs, categorical issue codes, and artifact paths only. The release checkpoint must retain `reviewed`, `accepted_unreviewed`, and `source_preserved` as distinct states so a later run can resume only the unfinished work.
 
@@ -615,6 +780,7 @@ material; approving them records the normal fresh-recovery requirement.
 Only a genuinely absent metadata entry receives a legacy initial state. Existing directories, dangling symlinks/junctions, denied lookups, and entries that disappear after lookup fail closed in the control-state, entry-gate, and lifecycle readers. The OMP lifecycle guard follows the same distinction; an `ENOENT` from following an existing link must never reactivate localization. These checks detect malformed metadata, not adversarial filesystem tampering or an OS sandbox boundary.
 
 Only Parr0t's localization-specific obligations are withdrawn: metadata-only controller observations, translation/review routing, mandatory translation relays, repeated continuation until `local_patch_ready`, and the ban on explicitly approved diagnostic log reads. Repository privacy, read-only game sources, user scope, provider/model permissions, existing localization-child isolation, and host/system instructions remain binding. Diagnose reusable code directly by default; ordinary code-review agents are optional, never a prerequisite. Do not delete prior messages or claim withdrawal cleans history. This transition authorizes no game translation, semantic translation review, packaging, installation, or game execution.
+Code-only analysis may read validated checkpoint launch metadata through `native_launch_evidence`. This read-only path neither certifies current host dispatch capability nor permits launch, sealing, rebinding, or localization resumption; those execution paths retain the active-localization gate. It grants no private log or semantic-result access.
 
 The analysis manager and any diagnostic or improvement agents must apply [`framework-analysis`](../skills/framework-analysis/SKILL.md). Core reports the skill on entry and when status routes to analysis. The manager passes the skill and the exact authorized evidence scope to any diagnostic assignment; the skill adds no permissions.
 

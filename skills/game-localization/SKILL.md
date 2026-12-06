@@ -46,5 +46,6 @@ budget or replace a manifest; only user-set limits execute.
 - Steam package/integration: `docs/steam-packaging.md`, then `docs/steam-faq.md` and `docs/wrapper-executable.md` only if integration is requested.
 - User-requested public instance: `docs/instance-release.md`.
 - Successful reusable SDK promotion: `docs/sdk-branch-contract.md` and `docs/engine-faq-contract.md`.
+- Antigravity progress dashboard rendering & style: `skills/antigravity-progress-dashboard/SKILL.md` and `docs/antigravity-sdk.md`.
 
 Never copy private game data, text, translations, prompts, caches, logs, keys, or job provenance into the SDK repository.

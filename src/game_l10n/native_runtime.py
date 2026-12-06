@@ -17,11 +17,19 @@ from .control_plane import control_plane_state, require_control_plane_ready, req
 from .store import exclusive_file_lock, stable_hash
 from .omp_isolation import ISOLATION_ENV, ISOLATION_ISSUE, runtime_isolation, tool_transport_contract
 from .model_policy import apply_native_role_models, exact_native_model, model_selection_authorization, native_role_bindings, native_role_models
+from .user_role_policy import enforce_runtime_against_user_role_policy, validate_role_policy_assignment
 
 RUNTIME_PATH = ".game-l10n/native/runtime.json"
 RUNTIME_SCHEMA = "parr0t.native-runtime.v1"
 LAUNCH_SCHEMA = "parr0t.native-launch.v1"
 MODEL_FAILURE_CODES = ("host_dispatch_denied", "host_model_not_found", "host_model_unavailable")
+# Read historical records without reviving telemetry-only progress gates.
+RETIRED_PROGRESS_BLOCKERS = frozenset({
+    "E_NATIVE_WORKER_NOT_STARTED",
+    "E_NATIVE_WORKER_TERMINATION_UNVERIFIED",
+    "E_NATIVE_RELAY_PREFLIGHT_REQUIRED",
+    "E_NATIVE_MODEL_REPLAN_REQUIRED",
+})
 RUNTIME_ISSUES = {
     "E_NATIVE_RELAY_PREFLIGHT_REQUIRED", "E_NATIVE_DISPATCH_UNAVAILABLE",
     "E_NATIVE_WORKER_NOT_STARTED", "E_NATIVE_WORKER_MODEL_MISMATCH",
@@ -83,12 +91,43 @@ def _write(path: Path, value: dict[str, Any]) -> None:
     temporary.replace(path)
 
 
+def _translation_suffix_checkpoint_path(work_dir: Path, plan: str) -> Path:
+    return work_dir / ".game-l10n/native/translation-suffix-checkpoints" / f"{plan}.json"
+
+
+def _translation_suffix_checkpoint(work_dir: Path, plan: str | None) -> dict | None:
+    if not isinstance(plan, str) or not re.fullmatch(r"[a-f0-9]{64}", plan):
+        return None
+    path = _translation_suffix_checkpoint_path(work_dir, plan)
+    if not os.path.lexists(path):
+        return None
+    receipt = json.loads(path.read_bytes())
+    if (not isinstance(receipt, dict) or receipt.get("schema") != "parr0t.translation-suffix-checkpoint.v1"
+            or receipt.get("parent_plan") != plan or type(receipt.get("after_wave")) is not int
+            or receipt["after_wave"] < 0 or not isinstance(receipt.get("result"), dict)
+            or receipt.get("fingerprint") != stable_hash({k: v for k, v in receipt.items() if k != "fingerprint"})):
+        raise ValueError("E_NATIVE_TRANSLATION_SUFFIX_CHECKPOINT_INVALID")
+    return receipt
+
+
+def _require_native_wave_open(work_dir: Path, plan: str | None, wave: int) -> None:
+    receipt = _translation_suffix_checkpoint(work_dir, plan)
+    if receipt is not None and wave > receipt["after_wave"]:
+        raise ValueError("E_NATIVE_TRANSLATION_SUFFIX_REBATCHED: continue the bound successor")
+
+
 def configure_native_runtime(work_dir: Path, host: str, models: dict[str, str],
                              *, transport: str | None = None,
                              omp_isolation: str | None = None,
                              role_models: dict[str, str] | None = None,
                              user_requested_models: bool = False,
-                             host_policy_fingerprint: str | None = None) -> dict[str, Any]:
+                             host_policy_fingerprint: str | None = None,
+                             retired_routes: tuple[str, ...] = ()) -> dict[str, Any]:
+    validate_role_policy_assignment(work_dir, role_models=role_models, route_models=models)
+    if retired_routes and (not user_requested_models or not all(
+        re.fullmatch(r"native-[a-z0-9][a-z0-9._-]*", route) for route in retired_routes
+    )):
+        raise ValueError("E_MODEL_POLICY_USER_REQUEST_REQUIRED")
     policy_config = {}
     config_path = work_dir / "game-l10n.json"
     if role_models:
@@ -132,6 +171,11 @@ def configure_native_runtime(work_dir: Path, host: str, models: dict[str, str],
         bindings.update(previous["models"])
         if transport is None:
             transport = previous.get("transport", "collaboration")
+    elif previous is not None and host == "neon":
+        # Preserve already-approved exact model bindings when switching to Neon routing.
+        bindings.update(previous["models"])
+    if transport is None and host == "neon":
+        transport = "native-host-api"
     transport = transport or "collaboration"
     from .native_host import resolve_native_model
     selector_host = host if transport == "collaboration" else ""
@@ -153,6 +197,11 @@ def configure_native_runtime(work_dir: Path, host: str, models: dict[str, str],
     if any(route in models and models[route] != model for route, model in requested_bindings.items()):
         raise ValueError("E_MODEL_POLICY_BINDING_CONFLICT: explicit role models take precedence")
     bindings.update(requested_bindings)
+    validate_role_policy_assignment(work_dir, route_models=bindings)
+    for route in retired_routes:
+        if route in configured_routes or route in requested_bindings or route in models:
+            raise ValueError("E_MODEL_POLICY_ROUTE_STILL_CONFIGURED")
+        bindings.pop(route, None)
     payload = {
         "schema": RUNTIME_SCHEMA, "host": host, "models": bindings,
         "control_generation": int(control_plane_state(work_dir).get("generation", 0)),
@@ -249,6 +298,7 @@ def launch_contract(work_dir: Path, route: str, tasks: list[str]) -> dict[str, A
         requested = native_role_bindings(policy_config).get(route)
         if requested is not None and runtime["models"][route] != requested:
             raise ValueError("E_MODEL_POLICY_BINDING_REQUIRED: requested role model is not bound")
+    enforce_runtime_against_user_role_policy(work_dir, route, runtime["models"][route])
     contract = {
         "host": runtime["host"], "runtime_fingerprint": runtime["fingerprint"],
         "route": route, "model": runtime["models"][route], "tasks": tasks,
@@ -312,13 +362,34 @@ def launch_contract(work_dir: Path, route: str, tasks: list[str]) -> dict[str, A
     return contract
 
 
+def native_model_worker_width(
+    routing: dict[str, Any], model: str, default: int, *, requested: int | None = None,
+) -> int:
+    limits = routing.get("native_model_max_workers", {})
+    if not isinstance(limits, dict):
+        raise ValueError("native_model_max_workers must map exact models to positive integers")
+    if model not in limits:
+        return default if requested is None else requested
+    limit = limits[model]
+    if type(limit) is not int or limit < 1:
+        raise ValueError("native_model_max_workers must map exact models to positive integers")
+    return limit if requested is None else min(requested, limit)
+
+
 def native_worker_ceiling(work_dir: Path, route: str, requested: int) -> int:
     runtime = native_runtime(work_dir)
     if runtime:
         runtime_isolation(work_dir, runtime)
     if runtime and runtime.get("transport") == "native-host-api":
         from .native_host import verified_host_probe
-        return min(requested, verified_host_probe(work_dir, runtime, route)["max_workers"])
+        from .user_model_limits import get_user_model_limit
+
+        probe_cap = verified_host_probe(work_dir, runtime, route)["max_workers"]
+        bound_model = str((runtime.get("models") or {}).get(route) or "")
+        user_max = get_user_model_limit(work_dir, bound_model) if bound_model else None
+        if user_max is not None:
+            return user_max
+        return min(requested, probe_cap)
     return requested
 
 
@@ -486,6 +557,26 @@ def _relay_worker_dispatches(work_dir: Path, relay_path: Path, relay: dict, cont
                 prompt += f"\n\n{instruction}"
             else:
                 prompt += f"\nManifest: {manifest}\nResult: {result}"
+            if view := binding.get("worker_view"):
+                view_path = root / view["file"]
+                if (view_path.resolve() != view_path or view_path.parent != task.parent
+                        or view_path != task.with_suffix(".worker-view.json")
+                        or not view_path.is_file()
+                        or sha256(view_path.read_bytes()).hexdigest() != view["sha256"]):
+                    raise ValueError("E_NATIVE_LAUNCH_INVALID: compact worker material changed")
+                prompt += (
+                    f"\nRead {view_path} (SHA-256 {view['sha256']}) instead of opening the original task JSONL. "
+                    "This is the exact bound task's compact material. Its columns describe each record. "
+                    "Resolve each *_ref and each metadata or focused-context leaf index against the shared "
+                    "values array (0 is null). For focused context, a section may itself be one reference. "
+                    "Use the exact language and source policy once from the manifest, not once per record."
+                )
+        else:
+            prompt += (
+                "\nWhen your binding writes output_envelope, use the task's control_envelope_contract JSON Schema. "
+                "Keep output_artifact separate; do not invent an envelope schema, status, or field names. "
+                "Populate status and counts only from observed work; follow your slot's output ownership."
+            )
         dispatches[key] = {
             "model": contract["model"], "task_path": str(task), "task_sha256": digest,
             "slot": slot, "worker_prompt": prompt,
@@ -523,52 +614,134 @@ def _stale_unadmitted_omp_relay(work_dir: Path, relay_path: Path, relay: dict) -
     )
 
 
+def _omp_admission_path(work_dir: Path, fingerprint: str, task: str) -> Path:
+    key = sha256(f"{fingerprint}\0{task}".encode()).hexdigest()
+    return work_dir / ".game-l10n/native/omp-launch-admissions" / f"{key}.json"
+
+
+def _read_omp_admission(path: Path, fingerprint: str, task: str) -> dict:
+    record = json.loads(path.read_bytes())
+    if (not isinstance(record, dict) or record.get("schema") != "parr0t.omp-native-admission.v1"
+            or record.get("relay_sha256") != fingerprint or record.get("task") != task
+            or record.get("state") not in {"reserved", "started", "ending", "ended", "failed"}):
+        raise ValueError("E_NATIVE_LAUNCH_INVALID: host admission changed")
+    return record
+
+
+def _closed_omp_reservations(path: Path, fingerprint: str, task: str) -> dict:
+    if not os.path.lexists(path):
+        return {}
+    evidence = json.loads(path.read_bytes())
+    if (not isinstance(evidence, dict) or evidence.get("schema") != "parr0t.omp-closed-reservations.v1"
+            or evidence.get("relay_sha256") != fingerprint or evidence.get("task") != task
+            or not isinstance(evidence.get("reservations"), dict)):
+        raise ValueError("E_NATIVE_LAUNCH_INVALID: closed reservation binding changed")
+    for owner, record in evidence["reservations"].items():
+        if (not isinstance(record, dict) or not owner or record.get("parent_id") != owner
+                or record.get("schema") != "parr0t.omp-native-admission.v1"
+                or record.get("relay_sha256") != fingerprint or record.get("task") != task
+                or record.get("state") != "reserved" or record.get("worker_id") is not None):
+            raise ValueError("E_NATIVE_LAUNCH_INVALID: closed reservation binding changed")
+    return evidence["reservations"]
+
+
+def _observed_omp_relay_end(work_dir: Path, fingerprint: str, owner: str) -> bool:
+    key = sha256(f"{fingerprint}\0{owner}".encode()).hexdigest()
+    path = work_dir.resolve() / ".game-l10n/native/omp-relay-ends" / f"{key}.json"
+    if not os.path.lexists(path):
+        return False
+    if path.resolve() != path or json.loads(path.read_bytes()) != {
+        "schema": "parr0t.omp-native-relay-end.v1", "relay_sha256": fingerprint, "owner": owner,
+    }:
+        raise ValueError("E_NATIVE_LAUNCH_INVALID: relay end binding changed")
+    return True
+
+
+def _release_closed_omp_reservations(
+    work_dir: Path, relay_path: Path, owner: str | None = None, results_dir: Path | None = None,
+) -> None:
+    """Recover observed-ended reservations under their immutable launch, never dispatch."""
+    with exclusive_file_lock(work_dir / ".game-l10n/native/launch.lock", issue_code="E_NATIVE_LAUNCH_BUSY", blocking=True):
+        relay, contract, ledger = _load_launch_evidence(work_dir, relay_path)
+        if (relay.get("schema") != "parr0t.native-wave-relay.v1" or contract["host"] != "omp"
+                or contract.get("transport", "collaboration") != "collaboration" or not contract.get("worker_dispatches")
+                or (results_dir is not None and any(
+                    (work_dir / binding["result"]).resolve().parent != results_dir.resolve()
+                    for binding in relay["task_bindings"]))):
+            raise ValueError("E_NATIVE_CLOSED_OMP_RESERVATION_INVALID: exact OMP wave and results directory required")
+        fingerprint = sha256(relay_path.read_bytes()).hexdigest()
+        releasable = []
+        previously_released = False
+        for task in contract["tasks"]:
+            path = _omp_admission_path(work_dir, fingerprint, task)
+            archive = path.with_suffix(".closed.json")
+            closed = _closed_omp_reservations(archive, fingerprint, task)
+            previously_released |= owner in closed
+            worker = ledger["workers"].get(task)
+            record = _read_omp_admission(path, fingerprint, task) if os.path.lexists(path) else None
+            state = record["state"] if record is not None else None
+            if state == "reserved" and record.get("worker_id") is None and worker is None:
+                parent = record.get("parent_id")
+                owns_reservation = isinstance(parent, str) and bool(parent) and (
+                    parent == owner if owner is not None else _observed_omp_relay_end(work_dir, fingerprint, parent)
+                )
+                if not owns_reservation:
+                    raise ValueError("E_NATIVE_WORKER_ACTIVE: reserved slot has no matching relay end")
+                if parent in closed and closed[parent] != record:
+                    raise ValueError("E_NATIVE_CLOSED_OMP_RESERVATION_INVALID: reservation changed")
+                releasable.append((path, archive, closed, record))
+            elif state in {"reserved", "started", "ending"}:
+                raise ValueError("E_NATIVE_WORKER_ACTIVE: a different or already started slot remains active")
+            elif state == "ended" and worker is not None and record.get("worker_id") and record["worker_id"] != worker["worker_id"]:
+                raise ValueError("E_NATIVE_LAUNCH_INVALID: terminal worker identity changed")
+        if not releasable and not previously_released:
+            raise ValueError("E_NATIVE_CLOSED_OMP_RESERVATION_INVALID: no reservation belongs to the ended relay")
+        for path, archive, closed, record in releasable:
+            closed[record["parent_id"]] = record
+            # Publish the old owner's fence before making the slot available.
+            _write(archive, {"schema": "parr0t.omp-closed-reservations.v1",
+                             "relay_sha256": fingerprint, "task": record["task"], "reservations": closed})
+            _write(path, {**record, "state": "failed"})
+
+
+def _require_recovered_omp_slot_owner(work_dir: Path, relay_path: Path, task: str, worker_id: str) -> None:
+    fingerprint = sha256(relay_path.read_bytes()).hexdigest()
+    owner = worker_id.rpartition(".")[0]
+    if owner and _observed_omp_relay_end(work_dir, fingerprint, owner):
+        raise ValueError("E_NATIVE_CLOSED_OMP_RESERVATION_INVALID: the worker's relay has ended")
+    path = _omp_admission_path(work_dir, fingerprint, task)
+    closed = _closed_omp_reservations(path.with_suffix(".closed.json"), fingerprint, task)
+    if closed:
+        record = _read_omp_admission(path, fingerprint, task)
+        if not owner or owner in closed or record.get("parent_id") != owner or record["state"] not in {"reserved", "started"}:
+            raise ValueError("E_NATIVE_CLOSED_OMP_RESERVATION_INVALID: worker is not owned by the fresh relay")
+
+
 def require_native_workers_ended(
     work_dir: Path, relay_path: Path, *, require_terminal_evidence: bool = False,
     operator_confirmed_stop: bool = False,
 ) -> None:
-    """Reject live admissions; require host proof of prior launches without a terminal receipt."""
+    """Reject observed live admissions, never infer activity from missing telemetry."""
     relay_bytes = relay_path.read_bytes()
     relay = json.loads(relay_bytes)
     contract = relay.get("launch_contract")
-    if contract is None:
-        return
-    ledger = _load_launch_evidence(work_dir, relay_path)[2] if require_terminal_evidence else None
-    unverified = dict(ledger["workers"]) if ledger is not None else {}
-    if "worker_dispatches" not in contract:
-        if ledger is not None and (unverified or ledger["capability"] == "available"):
-            raise ValueError("E_NATIVE_WORKER_TERMINATION_UNVERIFIED: require terminal evidence before replacement")
+    if contract is None or "worker_dispatches" not in contract:
         return
     fingerprint = sha256(relay_bytes).hexdigest()
+    ledger = None
     for task in contract["tasks"]:
-        key = sha256(f"{fingerprint}\0{task}".encode()).hexdigest()
-        admission = work_dir / ".game-l10n/native/omp-launch-admissions" / f"{key}.json"
+        admission = _omp_admission_path(work_dir, fingerprint, task)
         if not os.path.lexists(admission):
             continue
-        if ledger is None:
-            ledger = _load_launch_evidence(work_dir, relay_path)[2]
-        record = json.loads(admission.read_text(encoding="utf-8"))
-        if (
-            record.get("schema") != "parr0t.omp-native-admission.v1"
-            or record.get("relay_sha256") != fingerprint or record.get("task") != task
-            or record.get("state") not in {"reserved", "started", "ending", "ended", "failed"}
-        ):
-            raise ValueError("E_NATIVE_LAUNCH_INVALID: host admission changed")
-        if record["state"] in {"reserved", "started", "ending"} and (
-            not operator_confirmed_stop or require_terminal_evidence
-        ):
+        record = _read_omp_admission(admission, fingerprint, task)
+        if record["state"] in {"reserved", "started", "ending"} and not operator_confirmed_stop:
             raise ValueError("E_NATIVE_WORKER_ACTIVE: wait for the admitted worker before sealing")
-        if require_terminal_evidence:
-            worker = unverified.get(task)
-            observed_id = record.get("worker_id")
-            if record["state"] == "ended" and isinstance(observed_id, str) and observed_id:
-                if worker is not None and worker["worker_id"] != observed_id:
-                    raise ValueError("E_NATIVE_LAUNCH_INVALID: terminal worker identity changed")
-                unverified.pop(task, None)
-            elif record["state"] != "failed" or observed_id is not None:
-                raise ValueError("E_NATIVE_LAUNCH_INVALID: host termination evidence changed")
-    if unverified:
-        raise ValueError("E_NATIVE_WORKER_TERMINATION_UNVERIFIED: require terminal evidence before replacement")
+        if require_terminal_evidence and record["state"] == "ended" and record.get("worker_id"):
+            if ledger is None:
+                ledger = _load_launch_evidence(work_dir, relay_path)[2]
+            worker = ledger["workers"].get(task)
+            if worker is not None and worker["worker_id"] != record["worker_id"]:
+                raise ValueError("E_NATIVE_LAUNCH_INVALID: terminal worker identity changed")
 
 
 def bind_data_plane_launch(work_dir: Path, relay_path: Path) -> None:
@@ -689,6 +862,10 @@ def _contract_for_relay(work_dir: Path, relay: dict, relay_path: Path) -> dict |
 
 def _load_launch_evidence(work_dir: Path, relay_path: Path) -> tuple[dict, dict, dict]:
     require_control_plane_ready(work_dir)
+    return _read_launch_evidence(work_dir, relay_path)
+
+
+def _read_launch_evidence(work_dir: Path, relay_path: Path) -> tuple[dict, dict, dict]:
     relay_path = relay_path.resolve()
     if not relay_path.is_relative_to(work_dir.resolve() / ".game-l10n"):
         raise ValueError("E_NATIVE_LAUNCH_INVALID: relay escaped control metadata")
@@ -747,8 +924,9 @@ def _load(work_dir: Path, relay_path: Path) -> tuple[dict, dict, dict]:
     if isinstance(expected, dict):
         # Unrelated routes do not change this launch's locked execution identity.
         expected["runtime_fingerprint"] = contract.get("runtime_fingerprint")
-        if relay.get("schema") == "parr0t.native-wave-relay.v1" and "host_policy_fingerprint" in contract:
-            # Policy fingerprints record retry provenance; the host authorizes each actual dispatch.
+        if (relay.get("schema") == "parr0t.native-wave-relay.v1" or ledger["workers"]) and "host_policy_fingerprint" in contract:
+            # A policy observation cannot rebind started work or strand its finalizer.
+            # Preserve provenance; the live host still authorizes every new admission.
             expected["host_policy_fingerprint"] = contract["host_policy_fingerprint"]
     if contract != expected:
         raise ValueError("E_NATIVE_LAUNCH_INVALID: runtime binding changed")
@@ -777,6 +955,8 @@ def _record_native_launch(
     failure_code: str | None = None,
 ) -> dict[str, Any]:
     relay, contract, ledger = _load(work_dir, relay_path)
+    if relay.get("schema") == "parr0t.native-wave-relay.v1":
+        _require_native_wave_open(work_dir, relay.get("plan_fingerprint"), relay["wave"])
     if failure_code is not None and (event != "model-unavailable" or failure_code not in MODEL_FAILURE_CODES):
         raise ValueError("E_NATIVE_LAUNCH_INVALID: failure evidence is only for an observed model dispatch failure")
     if event in {"capability-available", "capability-unavailable", "model-unavailable"}:
@@ -785,6 +965,8 @@ def _record_native_launch(
         if event == "model-unavailable" and "model_authorization" in contract and failure_code is None:
             raise ValueError("E_NATIVE_MODEL_FAILURE_EVIDENCE_REQUIRED: an observed host result is required")
         if event == "model-unavailable":
+            if contract["tasks"] and len(ledger["workers"]) == len(contract["tasks"]):
+                raise ValueError("E_NATIVE_LAUNCH_INVALID: no remaining slot for a model dispatch failure")
             ledger["model_failure_code"] = failure_code
         else:
             ledger.pop("model_failure_code", None)
@@ -794,10 +976,17 @@ def _record_native_launch(
             "model-unavailable": "E_NATIVE_WORKER_MODEL_UNAVAILABLE",
         }[event]
     elif event == "worker-started":
-        if ledger["capability"] != "available" or task not in contract["tasks"] or not (
+        if task not in contract["tasks"] or not (
             isinstance(worker_id, str) and re.fullmatch(r"[A-Za-z0-9/][A-Za-z0-9._:/\-]{0,255}", worker_id)
         ):
-            raise ValueError("E_NATIVE_LAUNCH_INVALID: verify dispatch capability and task first")
+            raise ValueError("E_NATIVE_LAUNCH_INVALID: exact task and worker identity required")
+        if contract["host"] == "omp" and contract.get("worker_dispatches"):
+            _require_recovered_omp_slot_owner(work_dir, relay_path, task, worker_id)
+        prior = ledger["workers"].get(task)
+        if prior is not None and (prior["worker_id"] != worker_id or prior["model"] != model):
+            raise ValueError("E_NATIVE_LAUNCH_INVALID: worker already started; do not replay it")
+        if any(item.get("worker_id") == worker_id for key, item in ledger["workers"].items() if key != task):
+            raise ValueError("E_NATIVE_LAUNCH_INVALID: worker must be fresh for each task")
         if model != contract["model"] or (observed_model is not None and observed_model != model):
             ledger["issue_code"] = "E_NATIVE_WORKER_MODEL_MISMATCH"
             # Quarantine a racing wrong-model result before another launch can
@@ -812,25 +1001,53 @@ def _record_native_launch(
                         rejected = result.with_name(result.name + ".model-rejected-" + sha256(result.read_bytes()).hexdigest())
                         result.replace(rejected)
         else:
-            prior = ledger["workers"].get(task)
             worker = {"worker_id": worker_id, "model": model, "observed_model": observed_model}
-            if prior and prior["worker_id"] == worker_id and prior["model"] == model:
+            if prior:
                 # Polling can add host evidence; it cannot replace a worker or
                 # erase a previously observed exact model.
                 worker["observed_model"] = prior["observed_model"] or observed_model
-            if prior is not None and (prior["worker_id"] != worker_id or prior["model"] != model):
-                raise ValueError("E_NATIVE_LAUNCH_INVALID: worker already started; do not replay it")
-            if any(item.get("worker_id") == worker_id for key, item in ledger["workers"].items() if key != task):
-                raise ValueError("E_NATIVE_LAUNCH_INVALID: worker must be fresh for each task")
             ledger["workers"][task] = worker
     else:
         raise ValueError("E_NATIVE_LAUNCH_INVALID: unsupported event")
     _write(_ledger_path(work_dir, relay_path), ledger)
     summary = native_launch_summary(work_dir, relay_path)
-    if event == "capability-available" and summary["issue_codes"] == ["E_NATIVE_WORKER_NOT_STARTED"]:
-        # Preflight succeeded. Missing starts at this phase are expected, not a failed dispatch.
-        summary = {**summary, "issue_codes": [], "launch_state": "awaiting_worker_start"}
+    if event == "capability-available" and not summary["issue_codes"] and summary["unstarted_tasks"]:
+        summary = {**summary, "launch_state": "awaiting_worker_start"}
+        task_input = _omp_wave_task_input(relay, contract, summary["unstarted_tasks"])
+        if task_input is not None:
+            summary["omp_task_input"] = task_input
     return summary
+
+
+def _omp_wave_task_input(relay: dict, contract: dict, unstarted: list[str]) -> dict | None:
+    dispatches = contract.get("worker_dispatches")
+    if (
+        relay.get("schema") != "parr0t.native-wave-relay.v1"
+        or contract["host"] != "omp" or contract.get("transport", "collaboration") != "collaboration"
+        or not dispatches or not unstarted
+    ):
+        return None
+    return {
+        "i": "Dispatching Core-bound native workers",
+        "context": "Execute only the exact Core-bound native wave tasks.",
+        "tasks": [
+            {"task": f"PARR0T_OMP_TASK={key}", "model": dispatches[key]["model"],
+             "solutionSpace": "Exact bound task only."}
+            for key in unstarted
+        ],
+    }
+
+
+def _omp_wave_first_call(work_dir: Path, relay_path: Path) -> tuple[dict, list[str]] | None:
+    """Prepare the first task call without claiming capability or admission."""
+    relay, contract, ledger = _load(work_dir, relay_path)
+    summary = _summarize_native_launch(work_dir, relay_path, contract, ledger)
+    if set(summary["issue_codes"]) - {"E_NATIVE_RELAY_PREFLIGHT_REQUIRED", "E_NATIVE_WORKER_NOT_STARTED"}:
+        return None
+    task_input = _omp_wave_task_input(relay, contract, summary["unstarted_tasks"])
+    if task_input is None:
+        return None
+    return task_input, _relay_command_argv(work_dir, relay_path, relay)["seal"]
 
 
 def native_launch_summary(work_dir: Path, relay_path: Path) -> dict[str, Any]:
@@ -856,8 +1073,12 @@ def native_launch_summary(work_dir: Path, relay_path: Path) -> dict[str, Any]:
 
 
 def native_launch_evidence(work_dir: Path, relay_path: Path) -> dict[str, Any]:
-    """Read checkpoint observations; never certify a current dispatch runtime."""
-    _, contract, ledger = _load_launch_evidence(work_dir, relay_path)
+    """Read checkpoint observations; analysis never certifies dispatch readiness."""
+    from .framework_session import framework_session_state
+
+    reader = (_read_launch_evidence if framework_session_state(work_dir)["mode"] == "analysis"
+              else _load_launch_evidence)
+    _, contract, ledger = reader(work_dir, relay_path)
     summary = _summarize_native_launch(work_dir, relay_path, contract, ledger)
     if contract.get("host") == "omp" and contract.get("transport", "collaboration") == "collaboration":
         try:
@@ -897,10 +1118,8 @@ def _summarize_native_launch(
         and row.get("observed_model") in {None, contract["model"]}
     )]
     issue = ledger["issue_code"]
-    if not issue and contract["tasks"] and ledger["capability"] != "available":
-        issue = "E_NATIVE_RELAY_PREFLIGHT_REQUIRED"
-    if not issue and len(valid) != len(contract["tasks"]):
-        issue = "E_NATIVE_WORKER_NOT_STARTED"
+    if issue in RETIRED_PROGRESS_BLOCKERS:
+        issue = ""
     return {
         "expected_workers": len(contract["tasks"]), "started_workers": len(valid),
         "launch_observed": launch_observed,

@@ -9,8 +9,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from .errors import ToolExecutionError
-from .coverage import COMPLETION_SCHEMA
+from .errors import ConfigurationError, ToolExecutionError
+from .coverage import COMPLETION_SCHEMA, require_inventory_attestation
 from .language_policy import language_policy_digest, target_language_policy
 from .store import stable_hash
 
@@ -66,6 +66,24 @@ def _completion_binding(work_dir: Path, stage: str) -> str | None:
     return _completion_attestation_hash(work_dir) if stage == "pack" else None
 
 
+def user_accepted_delivery_authorized(completion: dict[str, Any]) -> bool:
+    """Validate the separately recorded, integrity-safe user delivery decision."""
+    if not isinstance(completion, dict) or completion.get("schema") != COMPLETION_SCHEMA:
+        return False
+    count = completion.get("user_accepted_delivery_count")
+    review = completion.get("semantic_review")
+    scope = completion.get("target_scope")
+    return bool(
+        type(count) is int and count > 0
+        and completion.get("incomplete_artifact_authorized") is True
+        and completion.get("accounting_complete") is True
+        and isinstance(review, dict) and isinstance(scope, dict)
+        and review.get("terminal_unresolved_count") == review.get("accepted_unreviewed_count") == count
+        and review.get("source_preserved_count") == review.get("failed_count") == 0
+        and scope.get("full_inventory") is True
+    )
+
+
 def _require_pack_input_binding(work_dir: Path, input_path: Path) -> str:
     completion_path = work_dir / ".game-l10n" / "completion-attestation.json"
     try:
@@ -97,7 +115,23 @@ def _require_pack_input_binding(work_dir: Path, input_path: Path) -> str:
         except (OSError, ValueError) as exc:
             raise ToolExecutionError("Pack input requires current explicit incomplete-artifact permission") from exc
         policy = config.get("failure_queue") if isinstance(config, dict) else None
-        if not isinstance(policy, dict) or policy.get("allow_incomplete_artifact") is not True:
+        source = completion.get("source_inventory", {})
+        display_skip = source.get("user_display_skip") if isinstance(source, dict) else None
+        if display_skip is not None:
+            state_path = work_dir / ".game-l10n/inventory-attestation.json"
+            try:
+                state = json.loads(state_path.read_bytes())
+                primary_path = Path(state["primary_path"])
+                inventory = require_inventory_attestation(work_dir, primary_path, config=config)
+            except (ConfigurationError, OSError, ValueError, TypeError, KeyError) as exc:
+                raise ToolExecutionError("Pack input requires current display-skip authorization") from exc
+            if (inventory.get("user_display_skip") != display_skip
+                    or inventory["primary_fingerprint"] != source.get("fingerprint")
+                    or (completion.get("target_completion") is not True
+                        and not user_accepted_delivery_authorized(completion))):
+                raise ToolExecutionError("Pack input does not match the authorized display-skip scope")
+        elif (not user_accepted_delivery_authorized(completion)
+              and (not isinstance(policy, dict) or policy.get("allow_incomplete_artifact") is not True)):
             raise ToolExecutionError("Pack input requires current explicit incomplete-artifact permission")
     target_language = completion.get("target_language")
     policy = target_language_policy(work_dir)
@@ -149,8 +183,9 @@ def require_incomplete_artifact(
         raise ToolExecutionError("Explicit incomplete artifact authorization is unavailable") from exc
     if (
         not isinstance(config, dict)
-        or not isinstance(config.get("failure_queue"), dict)
-        or config.get("failure_queue", {}).get("allow_incomplete_artifact") is not True
+        or (inventory.get("user_display_skip") is None
+            and not user_accepted_delivery_authorized(completion)
+            and config.get("failure_queue", {}).get("allow_incomplete_artifact") is not True)
         or not isinstance(completion, dict)
         or completion.get("schema") != COMPLETION_SCHEMA
         or completion.get("incomplete_artifact_authorized") is not True

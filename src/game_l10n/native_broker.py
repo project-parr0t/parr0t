@@ -11,10 +11,14 @@ import time
 from typing import Callable
 
 from .control_plane import require_control_plane_ready
+from .errors import GameL10nError
 from .native_host import (HOST_PROTOCOL, PROBE_SCHEMA, OPAQUE_ID, NativeHostClient,
                           _write, native_host_profile, probe_path, verified_host_probe)
 from .native_runtime import native_runtime, record_native_launch, _load
+from .panel_stream import AutoActivityRecorder
 from .store import exclusive_file_lock, stable_hash
+from .user_model_limits import effective_model_limit
+from .user_role_policy import enforce_runtime_against_user_role_policy, is_subagent_model
 
 
 
@@ -126,7 +130,19 @@ def _probe_native_host(work_dir: Path, route: str, *, live: bool = False,
         raise ValueError("E_NATIVE_BROKER_NOT_SELECTED")
     profile = native_host_profile(work_dir, runtime["host"])
     model = runtime["models"].get(route)
-    client = NativeHostClient(profile)
+    if isinstance(model, str) and model:
+        enforce_runtime_against_user_role_policy(work_dir, route, model)
+    if is_subagent_model(model or ""):
+        return {
+            "host": runtime["host"],
+            "route": route,
+            "model": model,
+            "max_workers": 4,
+            "ready": True,
+            "execution_mode": "antigravity_subagent",
+            "execution_verified": True,
+        }
+    client = NativeHostClient(profile, work_dir=work_dir)
     capabilities = client.capabilities()
     if model not in capabilities["models"]:
         raise ValueError("E_NATIVE_WORKER_MODEL_UNAVAILABLE")
@@ -141,15 +157,21 @@ def _probe_native_host(work_dir: Path, route: str, *, live: bool = False,
     with exclusive_file_lock(target.with_suffix(".lock"), issue_code="E_NATIVE_BROKER_ALREADY_RUNNING"):
         prior = json.loads(pending.read_text(encoding="utf-8")) if pending.exists() else None
         execution_path = target.with_suffix(".execution.json")
-        if prior and prior.get("identity") != identity:
+        if prior:
             old = json.loads(execution_path.read_text()) if execution_path.is_file() else {}
-            if old.get("status") != "completed" or old.get("identity") != prior.get("identity"):
-                raise ValueError("E_NATIVE_HOST_PROBE_PENDING")
-            from .native_runtime import _archive_metadata
-            _archive_metadata(pending)
-            _archive_metadata(execution_path)
-            execution_path.unlink()
-            prior = None
+            failed_terminal_probe = (
+                old.get("status") == "completed"
+                and old.get("identity") == prior.get("identity")
+                and any(row.get("status") != "completed" for row in old.get("workers", []))
+            )
+            if prior.get("identity") != identity or failed_terminal_probe:
+                if old.get("status") != "completed" or old.get("identity") != prior.get("identity"):
+                    raise ValueError("E_NATIVE_HOST_PROBE_PENDING")
+                from .native_runtime import _archive_metadata
+                _archive_metadata(pending)
+                _archive_metadata(execution_path)
+                execution_path.unlink()
+                prior = None
         canary = prior.get("canary") if prior else secrets.token_hex(24)
         _write(pending, {"identity": identity, "canary": canary})
         driven = _drive(client, target.with_suffix(".execution.json"), identity,
@@ -188,8 +210,41 @@ def _run_native_broker(work_dir: Path, relay_path: Path, *, poll_seconds: float 
     if contract.get("transport") != "native-host-api":
         raise ValueError("E_NATIVE_BROKER_BINDING_CHANGED")
     profile = native_host_profile(work_dir, runtime["host"])
+    enforce_runtime_against_user_role_policy(work_dir, contract["route"], contract["model"])
+    if is_subagent_model(contract["model"]):
+        payload_out: dict[str, Any] = {
+            "status": "subagent_dispatch_required",
+            "execution_mode": "antigravity_subagent",
+            "route": contract["route"],
+            "model": contract["model"],
+            "relay": relay_path.relative_to(work_dir).as_posix(),
+            "issue_codes": [],
+        }
+        if relay.get("schema") == "parr0t.native-wave-relay.v1" and relay.get("manifest"):
+            from .native_pass import _load_task_manifest
+            from .terminology_guidance import build_subagent_worker_contract
+
+            manifest_path = (work_dir / relay["manifest"]).resolve()
+            if manifest_path.is_file() and manifest_path.is_relative_to(work_dir.resolve()):
+                manifest = _load_task_manifest(work_dir, manifest_path)
+                findings_req = (
+                    (manifest.get("execution_contract") or {}).get("private_review_findings")
+                    == "candidate-bound-v1"
+                )
+                sidecar, readiness = build_subagent_worker_contract(
+                    work_dir,
+                    manifest,
+                    manifest_path,
+                    wave=int(relay.get("wave", 1)),
+                    findings_required=findings_req,
+                )
+                sidecar_path = relay_path.with_name(f"{relay_path.stem}-worker-contract.json")
+                _write(sidecar_path, sidecar)
+                payload_out["worker_contract_path"] = sidecar_path.relative_to(work_dir).as_posix()
+                payload_out["context_readiness"] = readiness
+        return payload_out
     probe = verified_host_probe(work_dir, runtime, contract["route"])
-    client = NativeHostClient(profile)
+    client = NativeHostClient(profile, work_dir=work_dir)
     wave = relay.get("schema") == "parr0t.native-wave-relay.v1"
     if wave:
         from .native_pass import (_load_task_manifest, _native_control_plan_fingerprint,
@@ -223,7 +278,10 @@ def _run_native_broker(work_dir: Path, relay_path: Path, *, poll_seconds: float 
             _validate_manifest_task_file(manifest_path, manifest, bound)
         # Existing immutable manifests can have a wider wave than this host.
         # Admit bounded groups without rewriting tasks or aggregating early.
-        width = probe["max_workers"]
+        width = max(
+            probe["max_workers"],
+            effective_model_limit(work_dir, contract["model"], default=probe["max_workers"]),
+        )
         groups = [contract["tasks"][offset:offset + width] for offset in range(0, len(contract["tasks"]), width)]
     else:
         from .data_plane_task import _load_bound_data_plane_relay
@@ -253,6 +311,14 @@ def _run_native_broker(work_dir: Path, relay_path: Path, *, poll_seconds: float 
             planned = {"binding": binding, "groups": groups}
             _write(admission, planned)
         record_native_launch(work_dir, relay_path, event="capability-available")
+        activity = AutoActivityRecorder(work_dir)
+        activity_stage = "native_wave" if wave else str(relay.get("worker_role") or "data_plane")
+        activity.record(
+            stage=activity_stage,
+            event="broker_wave_started",
+            status="info",
+            counts={"groups": len(groups), "tasks": len(contract["tasks"])},
+        )
         finished_records = 0
         failed_records = 0
         provider_generation_ms = None
@@ -270,7 +336,11 @@ def _run_native_broker(work_dir: Path, relay_path: Path, *, poll_seconds: float 
                               "slot": int(task[7:]) if task.startswith("worker-") else None,
                               "finalizer": task == "finalizer"})
             state_path = state_dir / f"group-{index}.json"
-            if not state_path.is_file() and len(group) > probe["max_workers"]:
+            max_group_width = max(
+                probe["max_workers"],
+                effective_model_limit(work_dir, contract["model"], default=probe["max_workers"]),
+            )
+            if not state_path.is_file() and len(group) > max_group_width:
                 return {"status": "pending", "issue_codes": ["E_NATIVE_HOST_CAPACITY_UNAVAILABLE"]}
             if not state_path.exists() and any(task in ledger["workers"] for task in group):
                 raise ValueError("E_NATIVE_HOST_LAUNCH_UNCERTAIN")
@@ -307,6 +377,12 @@ def _run_native_broker(work_dir: Path, relay_path: Path, *, poll_seconds: float 
             result = _drive(client, state_path, identity, tasks, started=started,
                             progress=report, poll_seconds=poll_seconds, observe_generation=wave)
             if result["status"] != "completed":
+                activity.record(
+                    stage=activity_stage,
+                    event="broker_wave_paused",
+                    status="warning",
+                    counts={"group": index, "completed_records": finished_records},
+                )
                 return {"status": "pending", "issue_codes": result["issue_codes"]}
             if generation_known:
                 reported = _generation_ms(result.get("provider_generation_ms"))
@@ -333,6 +409,12 @@ def _run_native_broker(work_dir: Path, relay_path: Path, *, poll_seconds: float 
         if wave:
             from .native_pass import seal_native_wave_relay
             sealed = seal_native_wave_relay(work_dir, relay_path, relay_ended=True)
+            activity.record(
+                stage=activity_stage,
+                event="broker_wave_completed",
+                status="ok",
+                counts={"records": finished_records, "failed": failed_records},
+            )
             elapsed_ms = planned.get("elapsed_ms")
             # A restart cannot reconstruct the original monotonic interval.
             if type(elapsed_ms) is not int or elapsed_ms < 0:
@@ -349,13 +431,20 @@ def _run_native_broker(work_dir: Path, relay_path: Path, *, poll_seconds: float 
             }
             return sealed
         from .data_plane_task import seal_data_plane_task
-        return seal_data_plane_task(work_dir, relay_path, worker_ended=True)
+        sealed_dp = seal_data_plane_task(work_dir, relay_path, worker_ended=True)
+        activity.record(
+            stage=activity_stage,
+            event="broker_wave_completed",
+            status="ok" if sealed_dp.get("status") == "success" else "warning",
+            counts={"tasks": len(contract["tasks"])},
+        )
+        return sealed_dp
 
 
 def _categorical(operation: Callable[[], dict]) -> dict:
     try:
         return operation()
-    except (ValueError, OSError, KeyError, TypeError, AttributeError) as error:
+    except (ValueError, OSError, KeyError, TypeError, AttributeError, GameL10nError) as error:
         # Validators may have inspected private files. Only a categorical code
         # may leave this code boundary; never echo raw host or artifact errors.
         code = str(error).split(":", 1)[0]

@@ -90,7 +90,7 @@ class PromptModelPolicyTests(unittest.TestCase):
         expected_retries["native-translation"] = expected_retries.pop("native-luna")
         self.assertEqual(after["routing"]["translator_retries"], expected_retries)
         self.assertEqual(after["routing"]["translators"],
-                         ["native-translation", "native-sol", "native-translation-fallback"])
+                         ["native-translation", "native-translation-fallback"])
         self.assertEqual(after["routing"]["context_analyzers"], ["native-context", "native-luna"])
         self.assertEqual(after["providers"], before["providers"])
         for role, previous in (("strong-review", "native-sol"), ("review-fallback", "deepseek")):
@@ -98,6 +98,21 @@ class PromptModelPolicyTests(unittest.TestCase):
                 self.assertEqual(after["routing"]["review_attempt_limits"][NATIVE_ROLE_ROUTES[role]],
                                  before["routing"]["review_attempt_limits"][previous])
         self.assertEqual(after["model_policy"]["native_roles"], models)
+
+    def test_control_roles_preserve_localization_routes_and_exact_fallback_policy(self):
+        self.bind()
+        configure_review_policy(self.work, model=self.model, max_calls=3, user_requested=True)
+        before = load_config(self.work)
+        self.bind(role_models={"logic": "fixture/code-exact", "orchestration": "fixture/control-exact"},
+                  user_requested_models=True)
+        after = load_config(self.work)
+        self.assertEqual(after["routing"], before["routing"])
+        self.assertEqual(after["providers"], before["providers"])
+        self.assertEqual(launch_contract(self.work, "native-logic", ["fixture"])["model"], "fixture/code-exact")
+        self.assertEqual(launch_contract(self.work, "native-orchestration", ["fixture"])["model"], "fixture/control-exact")
+        policy = review_policy_status(after, self.work)
+        self.assertEqual(launch_contract(self.work, "native-review-fallback", ["fixture"])["model"], self.model)
+        self.assertEqual(policy["review_attempt_limits"]["native-review-fallback"], 3)
 
     def test_translation_fallback_replaces_only_external_slot_preserving_retry_budget(self):
         before = load_config(self.work)
@@ -114,7 +129,7 @@ class PromptModelPolicyTests(unittest.TestCase):
         self.bind(role_models={"translation-fallback": self.model}, user_requested_models=True)
         after = load_config(self.work)
         self.assertEqual(after["routing"]["translators"],
-                         ["native-luna", "native-sol", "native-translation-fallback"])
+                         ["native-luna", "native-translation-fallback"])
         self.assertEqual(after["routing"]["translator_retries"], {
             **{route: retries for route, retries in before["routing"]["translator_retries"].items()
                if route != "external"},
@@ -217,6 +232,25 @@ class PromptModelPolicyTests(unittest.TestCase):
         self.bind(role_models={"rewrite": "fixture/new-editor"}, user_requested_models=True)
         self.assertEqual(load_config(self.work)["model_policy"]["native_roles"]["rewrite"], "fixture/new-editor")
         self.assertEqual(launch_contract(self.work, "native-rewrite", ["fixture"])["model"], "fixture/new-editor")
+
+    def test_context_fallback_binds_exact_model_without_changing_primary_routes(self):
+        before = load_config(self.work)
+        self.bind(role_models={"context-fallback": self.model}, user_requested_models=True)
+        after = load_config(self.work)
+        self.assertEqual(after["routing"], before["routing"])
+        self.assertEqual(launch_contract(self.work, "native-context-fallback", ["fixture"])["model"], self.model)
+
+    def test_withdrawn_route_cannot_be_launched_and_old_route_model_stays_bound(self):
+        self.bind(role_models={"rewrite": "fixture/kept"}, user_requested_models=True)
+        configure_native_runtime(self.work, "omp", {"native-unused": "fixture/withdrawn"}, omp_isolation="prompt")
+        with self.assertRaisesRegex(ValueError, "USER_REQUEST_REQUIRED"):
+            self.bind(retired_routes=("native-unused",))
+        with self.assertRaisesRegex(ValueError, "ROUTE_STILL_CONFIGURED"):
+            self.bind(retired_routes=("native-rewrite",), user_requested_models=True)
+        self.bind(retired_routes=("native-unused",), user_requested_models=True)
+        with self.assertRaisesRegex(ValueError, "native route has no exact model"):
+            launch_contract(self.work, "native-unused", ["fixture"])
+        self.assertEqual(launch_contract(self.work, "native-rewrite", ["fixture"])["model"], "fixture/kept")
 
     def test_a_stale_native_binding_cannot_launch_the_wrong_requested_model(self):
         self.bind(role_models={"review-fallback": "fixture/old"}, user_requested_models=True)
