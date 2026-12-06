@@ -90,7 +90,7 @@ class PromptModelPolicyTests(unittest.TestCase):
         expected_retries["native-translation"] = expected_retries.pop("native-luna")
         self.assertEqual(after["routing"]["translator_retries"], expected_retries)
         self.assertEqual(after["routing"]["translators"],
-                         ["native-translation", "native-sol", "native-translation-fallback"])
+                         ["native-translation", "native-translation-fallback"])
         self.assertEqual(after["routing"]["context_analyzers"], ["native-context", "native-luna"])
         self.assertEqual(after["providers"], before["providers"])
         for role, previous in (("strong-review", "native-sol"), ("review-fallback", "deepseek")):
@@ -98,6 +98,21 @@ class PromptModelPolicyTests(unittest.TestCase):
                 self.assertEqual(after["routing"]["review_attempt_limits"][NATIVE_ROLE_ROUTES[role]],
                                  before["routing"]["review_attempt_limits"][previous])
         self.assertEqual(after["model_policy"]["native_roles"], models)
+
+    def test_control_roles_preserve_localization_routes_and_exact_fallback_policy(self):
+        self.bind()
+        configure_review_policy(self.work, model=self.model, max_calls=3, user_requested=True)
+        before = load_config(self.work)
+        self.bind(role_models={"logic": "fixture/code-exact", "orchestration": "fixture/control-exact"},
+                  user_requested_models=True)
+        after = load_config(self.work)
+        self.assertEqual(after["routing"], before["routing"])
+        self.assertEqual(after["providers"], before["providers"])
+        self.assertEqual(launch_contract(self.work, "native-logic", ["fixture"])["model"], "fixture/code-exact")
+        self.assertEqual(launch_contract(self.work, "native-orchestration", ["fixture"])["model"], "fixture/control-exact")
+        policy = review_policy_status(after, self.work)
+        self.assertEqual(launch_contract(self.work, "native-review-fallback", ["fixture"])["model"], self.model)
+        self.assertEqual(policy["review_attempt_limits"]["native-review-fallback"], 3)
 
     def test_translation_fallback_replaces_only_external_slot_preserving_retry_budget(self):
         before = load_config(self.work)
@@ -114,7 +129,7 @@ class PromptModelPolicyTests(unittest.TestCase):
         self.bind(role_models={"translation-fallback": self.model}, user_requested_models=True)
         after = load_config(self.work)
         self.assertEqual(after["routing"]["translators"],
-                         ["native-luna", "native-sol", "native-translation-fallback"])
+                         ["native-luna", "native-translation-fallback"])
         self.assertEqual(after["routing"]["translator_retries"], {
             **{route: retries for route, retries in before["routing"]["translator_retries"].items()
                if route != "external"},

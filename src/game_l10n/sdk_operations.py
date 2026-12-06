@@ -130,6 +130,27 @@ def invoke_operation(work: Path, activation: dict, operation: dict, phase: str, 
 
 
 def prepare_operation(work: Path, activation: dict, request: dict, arguments: dict) -> dict:
+    if isinstance(request, dict) and "repair" in request:
+        from .sdk_repair import prepare_repair
+
+        if (set(request) != {"operation", "payload", "repair"}
+                or arguments.get("worker_role") != "source_probe"
+                or arguments.get("purpose") != "extractor_preparation" or request["payload"] != {}):
+            _fail()
+        grant, binding = prepare_repair(work, activation, request["repair"], output=arguments.get("output"))
+        if binding["operation"] != request["operation"]:
+            _fail()
+        if binding["runner"] in {str(work / name) for name in grant["writable_paths"]}:
+            _fail()
+        return {"binding": binding, "standalone": True, "artifact_name": "sdk-repair.json",
+                "repair_admission": grant, "requirements": [
+                    "repair_only_the_exact_sdk_repair_writable_paths_no_other_workspace_or_game_writes",
+                    "inspect_only_the_private_projected_source_evidence_and_approved_sdk_files_no_raw_source_reads",
+                    "historical_source_windows_are_not_complete_effect_proof_unknown_or_truncated_boundaries_stay_held",
+                    "run_only_the_bound_synthetic_test_argv_via_core_check_extractor_preparation",
+                    "do_not_run_the_audit_translate_change_inventory_approvals_or_activate_the_sdk",
+                    "return_categorical_receipt_only_owner_activates_changed_sdk_after_sealing",
+                ]}
     operation = bind_operation(work, activation, request)
     data = invoke_operation(work, activation, operation, "prepare", arguments=arguments)
     allowed = {"payload", "artifact_name", "requirements", "repair_scope", "inspection_assets", "standalone"}
@@ -155,6 +176,8 @@ def prepare_operation(work: Path, activation: dict, request: dict, arguments: di
 
 
 def bind_task_operation(work: Path, activation: dict, operation: dict, task: dict, inspection_assets: list[str]) -> dict:
+    if task.get("sdk_repair"):
+        return {"binding": operation, "requirements": [], "inspection_assets": []}
     data = invoke_operation(work, activation, operation, "bind-task", task=task,
                             arguments={"inspection_assets": inspection_assets})
     if (set(data) != {"payload", "requirements", "inspection_assets"}
@@ -185,8 +208,12 @@ def validate_metadata(value, categories=()):
 
 
 def seal_operation(work: Path, task: dict, artifact_paths: list[str]) -> dict:
-    data = invoke_operation(work, task["sdk_activation"], task["sdk_operation"], "validate",
-                            task=task, arguments={"artifact_paths": artifact_paths})
+    if task.get("sdk_repair"):
+        from .sdk_repair import seal_repair
+        data = seal_repair(work, task)
+    else:
+        data = invoke_operation(work, task["sdk_activation"], task["sdk_operation"], "validate",
+                                task=task, arguments={"artifact_paths": artifact_paths})
     validate_metadata(data, task["sdk_operation"].get("metadata_categories", ()))
     artifact = _file(work, task["output_artifact"])
     proof = {"schema": "parr0t.sdk-operation-metadata.v1", "task_id": task["task_id"],

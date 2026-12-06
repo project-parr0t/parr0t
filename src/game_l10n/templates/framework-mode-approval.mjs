@@ -3,6 +3,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { accessSync, constants, lstatSync, mkdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { controlLaunchRoot } from "./omp-host-policy.mjs";
 
 const ENTRY = fileURLToPath(new URL("./native-python.py", import.meta.url));
 const LIMIT = 1024 * 1024;
@@ -54,7 +55,8 @@ function protectedTarget(value, workspace, cwd, destructive) {
   for (const candidate of candidates) {
     const relative = path.relative(workspace, candidate).replace(/\\/g, "/").toLowerCase();
     if (relative === ".game-l10n/framework-session.json" || relative.startsWith(".game-l10n/framework-session.json/")
-        || relative === ".game-l10n/framework-approvals" || relative.startsWith(".game-l10n/framework-approvals/")) return true;
+        || relative === ".game-l10n/framework-approvals" || relative.startsWith(".game-l10n/framework-approvals/")
+        || relative === ".game-l10n/diagnostics/admissions" || relative.startsWith(".game-l10n/diagnostics/admissions/")) return true;
     if (destructive && ["", ".game-l10n"].includes(relative)) return true;
   }
   return false;
@@ -243,6 +245,53 @@ function revision(workspace) {
   if (!state || typeof state !== "object" || state.schema !== "parr0t.framework-session.v1" || !Number.isSafeInteger(state.revision) || state.revision < 1) fail("invalid lifecycle metadata");
   return state.revision;
 }
+
+// Admission is host-created, session/parent-bound, and never inferred from a
+// child's name, task prose, relay marker, or the current mode alone.
+export function createDiagnosticAdmission({ workspace, session, fail: reject = fail }) {
+  function state() {
+    const root = workspace();
+    const currentRevision = revision(root);
+    if (!currentRevision) return { mode: "localization", revision: 0 };
+    const value = JSON.parse(readFileSync(path.join(root, ".game-l10n/framework-session.json"), "utf8"));
+    if (!["localization", "pause", "analysis", "shutdown"].includes(value.mode)
+        || value.user_requested !== true || value.instructions_active !== (value.mode === "localization")
+        || !Array.isArray(value.logs) || (value.mode !== "analysis" && value.logs.length)) reject("invalid lifecycle metadata");
+    return value;
+  }
+  function target(childId) {
+    const sessionId = session();
+    if (typeof sessionId !== "string" || !sessionId.trim()) reject("root session identity is unavailable", "diagnostic_admission_invalid");
+    const key = createHash("sha256").update(`${sessionId}\0${childId}`).digest("hex");
+    return path.join(workspace(), ".game-l10n/diagnostics/admissions", `${key}.json`);
+  }
+  function recognizes(ctx, current) {
+    if (typeof ctx.agent?.id !== "string" || typeof ctx.agent.parentId !== "string") return false;
+    let record;
+    try { record = JSON.parse(readFileSync(target(ctx.agent.id), "utf8")); }
+    catch (error) { if (error.code === "ENOENT") return false; reject("invalid diagnostic admission", "diagnostic_admission_invalid"); }
+    const keys = ["schema", "session_id", "child_id", "parent_id", "revision"];
+    if (!record || Object.keys(record).length !== keys.length || keys.some(key => !Object.hasOwn(record, key))
+        || record.schema !== "parr0t.diagnostic-child.v1" || record.session_id !== session()
+        || record.child_id !== ctx.agent.id || record.parent_id !== ctx.agent.parentId
+        || !Number.isSafeInteger(record.revision) || record.revision < 1 || record.revision > current.revision) reject("invalid diagnostic admission", "diagnostic_admission_invalid");
+    return true;
+  }
+  function requireAnalysis(current) {
+    if (current.mode !== "analysis") reject("diagnostic collaboration requires analysis mode", "framework_inactive");
+  }
+  function admit(event, ctx, current, diagnosticParent) {
+    requireAnalysis(current);
+    if (ctx.agent?.kind !== "main" && !diagnosticParent) reject("localization children cannot become diagnostic parents", "framework_inactive");
+    if (event.invocationKind !== "task" || typeof event.spawnKey !== "string" || !event.spawnKey
+        || typeof ctx.agent.id !== "string" || !ctx.agent.id) reject("diagnostic admission needs an actual built-in task child identity", "diagnostic_admission_invalid");
+    const file = target(event.spawnKey);
+    mkdirSync(path.dirname(file), { recursive: true });
+    try { writeFileSync(file, JSON.stringify({ schema: "parr0t.diagnostic-child.v1", session_id: session(), child_id: event.spawnKey, parent_id: ctx.agent.id, revision: current.revision }), { flag: "wx", mode: 0o600 }); }
+    catch { reject("diagnostic child identity was already admitted or cannot be recorded", "diagnostic_admission_invalid"); }
+  }
+  return { state, recognizes, requireAnalysis, admit };
+}
 function privateDirectory(workspace) {
   let directory = workspace;
   for (const component of [".game-l10n", "framework-approvals"]) {
@@ -330,7 +379,7 @@ function currentRegistration(pi, ctx, workspace, identity, model, boundWorkspace
   if (launch === undefined || boundWorkspace === undefined || realpathSync(boundWorkspace) !== workspace) return;
   if (!path.isAbsolute(launch)) fail("invalid current control launch");
   const directory = realpathSync(launch);
-  if (path.dirname(directory) !== path.join(workspace, ".game-l10n", "omp-control")
+  if (path.dirname(directory) !== controlLaunchRoot(workspace)
       || !/^[a-f0-9]{32}$/.test(path.basename(directory))
       || realpathSync(ctx.cwd) !== workspace) fail("current control launch workspace mismatch");
   const receipt = JSON.parse(readFileSync(path.join(directory, "ready.json"), "utf8"));

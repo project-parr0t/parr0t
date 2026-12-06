@@ -120,6 +120,7 @@ export function publishHostModels(ctx, workspace) {
       seen.add(selector);
       models.push({ provider, id, selector });
     }
+    models.sort((left, right) => left.selector < right.selector ? -1 : left.selector > right.selector ? 1 : 0);
     const record = { schema: "parr0t.native-host-models.v1", host: "omp",
       session_id: session, process_id: process.pid, models };
     if (typeof ctx.model?.provider === "string" && typeof ctx.model?.id === "string") {
@@ -127,6 +128,9 @@ export function publishHostModels(ctx, workspace) {
     }
     mkdirSync(directory, { recursive: true, mode: 0o700 });
     if (realpathSync(directory) !== directory) return;
+    const serialized = JSON.stringify(record);
+    try { if (readFileSync(target, "utf8") === serialized) return; }
+    catch (error) { if (error.code !== "ENOENT") throw error; }
     writeRecord(target, record);
   } catch {
     // A previous session's catalog must not masquerade as this host's metadata.
@@ -297,6 +301,7 @@ export default function createNativeRelayLifecycle({ workspace, relayPath, execu
     try {
       bound = load(ctx);
       if (!bound) throw new Error("launch binding disappeared");
+      await flushContextEnds(bound, ctx);
       if (["parr0t_process", "parr0t_exec"].includes(event.toolName)) {
         const argv = event.input.argv;
         if (Array.isArray(argv) && argv.some(value => ["seal-data-plane-task", "seal-native-wave-relay"].includes(value))) {

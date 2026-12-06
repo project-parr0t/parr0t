@@ -88,7 +88,8 @@ class FormatTests(unittest.TestCase):
                             writer.writeheader()
                             writer.writerows(rows)
 
-                    segments = read_segments(path)
+                    construction = {}
+                    segments = read_segments(path, context_provenance=construction)
 
                     self.assertEqual(
                         [(segment.previous, segment.next) for segment in segments],
@@ -98,6 +99,23 @@ class FormatTests(unittest.TestCase):
                         [segment.metadata for segment in segments],
                         [{"extra": "first"}, {"extra": "middle"}, {"extra": "last"}],
                     )
+                    self.assertEqual(construction["a"]["previous"], "serialized_explicit")
+                    self.assertEqual(construction["b"]["previous"], "inferred_record_neighbor")
+                    self.assertEqual(construction["b"]["next"], "inferred_record_neighbor")
+                    self.assertEqual(construction["c"]["next"], "serialized_empty")
+
+    def test_bound_queue_adjacency_is_not_inferred_from_its_subset_order(self) -> None:
+        rows = [{"id": "a", "source": "PRIVATE A", "previous": "", "next": ""},
+                {"id": "b", "source": "PRIVATE B", "previous": "", "next": ""}]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "queue.json"
+            path.write_text(json.dumps({"schema": "parr0t.native-review-queue.v1", "adjacency": "bound",
+                                        "segments": rows}), encoding="utf-8")
+            construction = {}
+            segments = read_segments(path, context_provenance=construction)
+            self.assertEqual([(s.previous, s.next) for s in segments], [("", ""), ("", "")])
+            self.assertTrue(all(p["previous"] == p["next"] == "serialized_bound" for p in construction.values()))
+            self.assertNotIn("PRIVATE", json.dumps(construction))
 
     def test_jsonl_segments_are_streamed_without_path_read_text(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
