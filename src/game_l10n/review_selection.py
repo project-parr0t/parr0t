@@ -81,7 +81,7 @@ _SHORT_IMMUTABLE_TOKEN = re.compile(r"[A-Z0-9_.:+/%\-]{1,12}")
 _LATIN_WORD = re.compile(r"[A-Za-z]{2,}")
 _JAPANESE_KANA = re.compile(r"[\u3041-\u3096\u309d-\u309f\u30a1-\u30fa\u30fd-\u30ff\uff66-\uff9d]")
 _JAPANESE_SCRIPT_IN_KO = re.compile(
-    r"[\u3041-\u3096\u309d-\u309f\u30a1-\u30fa\u30fd-\u30ff\uff66-\uff9d\u4e00-\u9fff\u3005]"
+    r"[\u3041-\u3096\u309d-\u309f\u30a1-\u30fa\u30fd-\u30ff\uff66-\uff9d\u3400-\u9fff\uf900-\ufaff\u3005]"
 )
 JAPANESE_MIXED_REASON = "target_script_japanese_mixed"
 _TARGET_LANGUAGE_EXCEPTIONS = {

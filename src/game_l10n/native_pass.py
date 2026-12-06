@@ -1693,6 +1693,8 @@ def prepare_native_tasks(
                 review_split_max_record_amplification=review_split_max_record_amplification,
                 review_tier=review_tier,
             )
+            if pass_kind == "review" and semantic_task_kind == "strong_review":
+                expected_execution_contract["private_review_findings"] = "candidate-bound-v1"
             valid = (
                 manifest["execution_contract"] == expected_execution_contract
                 and all(

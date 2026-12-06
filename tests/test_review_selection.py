@@ -128,6 +128,10 @@ class ReviewSelectionTests(unittest.TestCase):
             target_language_review_reasons("\ud55c\uae00 \u3005", "ko"),
             ["target_script_japanese_mixed"],
         )
+        self.assertEqual(
+            target_language_review_reasons("\ud55c\uae00 \u3400\uf900", "ko"),
+            ["target_script_japanese_mixed"],
+        )
 
 
     def test_dialogue_risk_and_uncertainty_route_strong_review(self) -> None:

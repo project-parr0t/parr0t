@@ -42,10 +42,10 @@ class TerminologyGuidanceTests(unittest.TestCase):
 
     def test_normalize_rules_deduplicates_and_isolates_conflicts(self) -> None:
         rules = [
-            "アリス -> 앨리스",
-            "アリス ->   앨리스  ",
-            "ボブ -> 밥",
-            "ボブ = 로버트",
+            "\u30a2\u30ea\u30b9 -> \uc568\ub9ac\uc2a4",
+            "\u30a2\u30ea\u30b9 ->   \uc568\ub9ac\uc2a4  ",
+            "\u30dc\u30d6 -> \ubc25",
+            "\u30dc\u30d6 = \ub85c\ubc84\ud2b8",
             "Keep exclamation marks concise across short UI prompts.",
             "Keep exclamation marks concise across short UI prompts.",
         ]
@@ -53,22 +53,22 @@ class TerminologyGuidanceTests(unittest.TestCase):
         self.assertEqual(norm["input_rule_count"], 6)
         self.assertEqual(norm["dedup_rule_count"], 4)
         self.assertEqual(len(norm["canonical_rules"]), 1)
-        self.assertEqual(norm["canonical_rules"][0]["lhs"], "アリス")
+        self.assertEqual(norm["canonical_rules"][0]["lhs"], "\u30a2\u30ea\u30b9")
         self.assertEqual(len(norm["unresolved_conflicts"]), 1)
-        self.assertEqual(norm["unresolved_conflicts"][0]["lhs"], "ボブ")
-        self.assertEqual(norm["unresolved_conflicts"][0]["variants"], ["밥", "로버트"])
+        self.assertEqual(norm["unresolved_conflicts"][0]["lhs"], "\u30dc\u30d6")
+        self.assertEqual(norm["unresolved_conflicts"][0]["variants"], ["\ubc25", "\ub85c\ubc84\ud2b8"])
         self.assertEqual(len(norm["freeform_rules"]), 1)
 
     def test_extract_slots_and_match_guidance_excludes_local_duplicates(self) -> None:
         segs = [
             Segment(
                 id="seg-1",
-                source="「\\N[1]、アリスとボブを呼んで」",
+                source="「\\N[1]、\u30a2\u30ea\u30b9\u3068\u30dc\u30d6\u3092\u547c\u3093\u3067」",
                 previous="「……」",
-                next="「了解」",
+                next="「\u4e86\u89e3」",
                 metadata={
                     "parr0t_focused_context": {
-                        "localization_context": {"terminology_rules": ["アリサ -> 알리사"]}
+                        "localization_context": {"terminology_rules": ["\u30a2\u30ea\u30b5 -> \uc54c\ub9ac\uc0ac"]}
                     }
                 },
             )
@@ -80,16 +80,16 @@ class TerminologyGuidanceTests(unittest.TestCase):
         compiled = {
             "schema": "parr0t.compiled-terminology-guidance.v1",
             "canonical_rules": [
-                {"lhs": "アリス", "rhs": "앨리스", "rule": "アリス -> 앨리스", "tokens": ["アリス"]},
-                {"lhs": "アリサ", "rhs": "알리사", "rule": "アリサ -> 알리사", "tokens": ["アリサ"]},
+                {"lhs": "\u30a2\u30ea\u30b9", "rhs": "\uc568\ub9ac\uc2a4", "rule": "\u30a2\u30ea\u30b9 -> \uc568\ub9ac\uc2a4", "tokens": ["\u30a2\u30ea\u30b9"]},
+                {"lhs": "\u30a2\u30ea\u30b5", "rhs": "\uc54c\ub9ac\uc0ac", "rule": "\u30a2\u30ea\u30b5 -> \uc54c\ub9ac\uc0ac", "tokens": ["\u30a2\u30ea\u30b5"]},
             ],
             "conflicts": [
                 {
-                    "lhs": "ボブ",
+                    "lhs": "\u30dc\u30d6",
                     "status": "unresolved_conflict",
-                    "variants": ["밥", "로버트"],
-                    "rules": ["ボブ -> 밥", "ボブ = 로버트"],
-                    "tokens": ["ボブ"],
+                    "variants": ["\ubc25", "\ub85c\ubc84\ud2b8"],
+                    "rules": ["\u30dc\u30d6 -> \ubc25", "\u30dc\u30d6 = \ub85c\ubc84\ud2b8"],
+                    "tokens": ["\u30dc\u30d6"],
                 }
             ],
             "freeform_rules": [],
@@ -98,20 +98,20 @@ class TerminologyGuidanceTests(unittest.TestCase):
         matched = match_guidance_for_segment(
             Segment(
                 id="seg-2",
-                source="\\N[1]とアリスとアリサとボブ",
+                source="\\N[1]\u3068\u30a2\u30ea\u30b9\u3068\u30a2\u30ea\u30b5\u3068\u30dc\u30d6",
                 metadata={
                     "parr0t_focused_context": {
-                        "localization_context": {"terminology_rules": ["アリサ -> 알리사"]}
+                        "localization_context": {"terminology_rules": ["\u30a2\u30ea\u30b5 -> \uc54c\ub9ac\uc0ac"]}
                     }
                 },
             ),
             compiled_guidance=compiled,
-            glossary=[GlossaryEntry(source="アリス", target="앨리스", authority="project_glossary")],
+            glossary=[GlossaryEntry(source="\u30a2\u30ea\u30b9", target="\uc568\ub9ac\uc2a4", authority="project_glossary")],
         )
         self.assertEqual(len(matched["matched_glossary"]), 1)
-        self.assertEqual(matched["matched_terminology_rules"], ["アリス -> 앨리스"])
+        self.assertEqual(matched["matched_terminology_rules"], ["\u30a2\u30ea\u30b9 -> \uc568\ub9ac\uc2a4"])
         self.assertEqual(matched["matched_slot_definitions"][0]["slot"], "\\N[1]")
-        self.assertEqual(matched["active_conflict_warnings"][0]["lhs"], "ボブ")
+        self.assertEqual(matched["active_conflict_warnings"][0]["lhs"], "\u30dc\u30d6")
 
     def test_infer_segment_domains_detects_unattributed_rpg_dialogue_but_keeps_ui_functional(self) -> None:
         ui_segs = [
@@ -122,35 +122,35 @@ class TerminologyGuidanceTests(unittest.TestCase):
 
         rpg_dialogue = Segment(
             id="map-1",
-            source="「どうしたの？」",
-            previous="「ねえ」",
-            next="「いや、何でもない」",
+            source="「\u3069\u3046\u3057\u305f\u306e？」",
+            previous="「\u306d\u3048」",
+            next="「\u3044\u3084、\u4f55\u3067\u3082\u306a\u3044」",
             metadata={"file": "Map001.json", "context": "Dialogue line"},
         )
         self.assertIn("narrative", infer_segment_domains(rpg_dialogue))
         self.assertEqual(infer_context_mode([rpg_dialogue]), "narrative")
 
     def test_compact_task_payload_injects_guidance_without_mutating_focused_context(self) -> None:
-        original_fc = {"localization_context": {"terminology_rules": ["既定 -> 기존"]}}
+        original_fc = {"localization_context": {"terminology_rules": ["\u65e2\u5b9a -> \uae30\uc874"]}}
         row = {
             "target_id": "t1",
             "segment": {
                 "id": "t1",
-                "source": "\\N[1]とアリス",
+                "source": "\\N[1]\u3068\u30a2\u30ea\u30b9",
                 "speaker": "",
                 "scene": "",
                 "previous": "",
                 "next": "",
                 "metadata": {
                     "parr0t_focused_context": original_fc,
-                    "_parr0t_candidate": {"text": "\\N[1]과 앨리스", "generation": 1},
+                    "_parr0t_candidate": {"text": "\\N[1]\uacfc \uc568\ub9ac\uc2a4", "generation": 1},
                 },
             },
         }
         compiled = {
             "schema": "parr0t.compiled-terminology-guidance.v1",
             "canonical_rules": [
-                {"lhs": "アリス", "rhs": "앨리스", "rule": "アリス -> 앨리스", "tokens": ["アリス"]},
+                {"lhs": "\u30a2\u30ea\u30b9", "rhs": "\uc568\ub9ac\uc2a4", "rule": "\u30a2\u30ea\u30b9 -> \uc568\ub9ac\uc2a4", "tokens": ["\u30a2\u30ea\u30b9"]},
             ],
             "conflicts": [],
             "freeform_rules": [],
@@ -160,7 +160,7 @@ class TerminologyGuidanceTests(unittest.TestCase):
         parsed = json.loads(encoded)
         item = parsed["items"][0]
         self.assertIn("matched_global_guidance", item)
-        self.assertEqual(item["matched_global_guidance"]["matched_terminology_rules"], ["アリス -> 앨리스"])
+        self.assertEqual(item["matched_global_guidance"]["matched_terminology_rules"], ["\u30a2\u30ea\u30b9 -> \uc568\ub9ac\uc2a4"])
         self.assertEqual(row["segment"]["metadata"]["parr0t_focused_context"], original_fc)
 
         instr = _system_instructions("review", {"pass_kind": "review", "language_binding": {"source_language": "ja", "target_language": "ko"}}, findings_required=True)
@@ -184,7 +184,7 @@ class TerminologyGuidanceTests(unittest.TestCase):
             json.dumps(
                 {
                     "schema": "parr0t.compiled-terminology-guidance.v1",
-                    "canonical_rules": [{"lhs": "アリス", "rhs": "앨리스", "rule": "アリス -> 앨리스", "tokens": ["アリス"]}],
+                    "canonical_rules": [{"lhs": "\u30a2\u30ea\u30b9", "rhs": "\uc568\ub9ac\uc2a4", "rule": "\u30a2\u30ea\u30b9 -> \uc568\ub9ac\uc2a4", "tokens": ["\u30a2\u30ea\u30b9"]}],
                     "conflicts": [],
                     "freeform_rules": [],
                     "slot_definitions": {},
@@ -195,12 +195,12 @@ class TerminologyGuidanceTests(unittest.TestCase):
         )
         seg = Segment(
             id="t1",
-            source="アリスです",
+            source="\u30a2\u30ea\u30b9\u3067\u3059",
             metadata={
                 "_parr0t_candidate": {
-                    "text": "앨리스입니다",
+                    "text": "\uc568\ub9ac\uc2a4\uc785\ub2c8\ub2e4",
                     "generation": 1,
-                    "digest": stable_hash("앨리스입니다"),
+                    "digest": stable_hash("\uc568\ub9ac\uc2a4\uc785\ub2c8\ub2e4"),
                     "provider": "native-luna",
                 }
             },
@@ -241,8 +241,8 @@ class TerminologyGuidanceTests(unittest.TestCase):
                 {
                     "context_mode": "functional",
                     "terminology_rules": [
-                        "アリス -> 앨리스",
-                        "ボブ -> 로버트",
+                        "\u30a2\u30ea\u30b9 -> \uc568\ub9ac\uc2a4",
+                        "\u30dc\u30d6 -> \ub85c\ubc84\ud2b8",
                     ],
                 },
                 ensure_ascii=False,
@@ -250,12 +250,12 @@ class TerminologyGuidanceTests(unittest.TestCase):
             encoding="utf-8",
         )
         (self.workspace / "translations").mkdir(parents=True, exist_ok=True)
-        # Approved v2 uses "앨리스" for アリス (safe) and "밥" for ボブ (so promoting ボブ->로버트 would regress!)
+        # Approved v2 uses "\uc568\ub9ac\uc2a4" for \u30a2\u30ea\u30b9 (safe) and "\ubc25" for \u30dc\u30d6 (so promoting \u30dc\u30d6->\ub85c\ubc84\ud2b8 would regress!)
         (self.workspace / "translations/sample-v2-approvals.json").write_text(
             json.dumps(
                 {
                     "results": [
-                        {"segment_id": "s1", "source": "アリスとボブ", "text": "앨리스와 밥", "acceptance_authority": "reviewer"},
+                        {"segment_id": "s1", "source": "\u30a2\u30ea\u30b9\u3068\u30dc\u30d6", "text": "\uc568\ub9ac\uc2a4\uc640 \ubc25", "acceptance_authority": "reviewer"},
                     ]
                 },
                 ensure_ascii=False,
@@ -267,8 +267,8 @@ class TerminologyGuidanceTests(unittest.TestCase):
         self.assertEqual(res["glossary_rejected_for_v2_compat"], 1)
         self.assertEqual(res["v2_integrity_regressions"], 0)
         glossary_data = json.loads((self.workspace / "context/glossary.json").read_text(encoding="utf-8"))
-        self.assertEqual([row["source"] for row in glossary_data], ["アリス"])
-        readiness = audit_review_context_readiness(self.workspace, [Segment("s1", "アリスとボブ")])
+        self.assertEqual([row["source"] for row in glossary_data], ["\u30a2\u30ea\u30b9"])
+        readiness = audit_review_context_readiness(self.workspace, [Segment("s1", "\u30a2\u30ea\u30b9\u3068\u30dc\u30d6")])
         self.assertTrue(readiness["compiled_guidance_present"])
         self.assertEqual(readiness["segments_missing_global_rules_after_compiled_guidance"], 0)
 
@@ -279,7 +279,7 @@ class TerminologyGuidanceTests(unittest.TestCase):
                 {
                     "context_mode": "functional",
                     "terminology_rules": [
-                        "「アリスさん」 -> 앨리스 씨",
+                        "「\u30a2\u30ea\u30b9\u3055\u3093」 -> \uc568\ub9ac\uc2a4 \uc528",
                     ],
                 },
                 ensure_ascii=False,
@@ -291,8 +291,8 @@ class TerminologyGuidanceTests(unittest.TestCase):
             json.dumps(
                 {
                     "results": [
-                        {"segment_id": "s1", "source": "ミコトと走る", "text": "미코토와 달린다", "acceptance_authority": "reviewer"},
-                        {"segment_id": "s2", "source": "ミコトさんだ", "text": "미코토 님이다", "acceptance_authority": "reviewer"},
+                        {"segment_id": "s1", "source": "\u30df\u30b3\u30c8\u3068\u8d70\u308b", "text": "\ubbf8\ucf54\ud1a0\uc640 \ub2ec\ub9b0\ub2e4", "acceptance_authority": "reviewer"},
+                        {"segment_id": "s2", "source": "\u30df\u30b3\u30c8\u3055\u3093\u3060", "text": "\ubbf8\ucf54\ud1a0 \ub2d8\uc774\ub2e4", "acceptance_authority": "reviewer"},
                     ]
                 },
                 ensure_ascii=False,
@@ -301,13 +301,13 @@ class TerminologyGuidanceTests(unittest.TestCase):
         )
         extracted_fixture = [
             {
-                "term": "ミコト",
+                "term": "\u30df\u30b3\u30c8",
                 "category": "character_name",
-                "canonical_target": "미코토",
-                "allowed_variants": ["미코토 님"],
+                "canonical_target": "\ubbf8\ucf54\ud1a0",
+                "allowed_variants": ["\ubbf8\ucf54\ud1a0 \ub2d8"],
                 "note": "Protagonist name",
                 "v2_frequency": 2,
-                "tokens": ["ミコト"],
+                "tokens": ["\u30df\u30b3\u30c8"],
             }
         ]
         with patch("game_l10n.terminology_guidance._extract_proper_nouns_with_sol", return_value=extracted_fixture):
@@ -321,29 +321,29 @@ class TerminologyGuidanceTests(unittest.TestCase):
         self.assertEqual(res["glossary_promoted"], 1)
         self.assertEqual(res["v2_integrity_regressions"], 0)
         glossary_data = json.loads((self.workspace / "context/glossary.json").read_text(encoding="utf-8"))
-        self.assertEqual(glossary_data[0]["source"], "ミコト")
-        self.assertEqual(glossary_data[0]["targets"], ["미코토 님"])
+        self.assertEqual(glossary_data[0]["source"], "\u30df\u30b3\u30c8")
+        self.assertEqual(glossary_data[0]["targets"], ["\ubbf8\ucf54\ud1a0 \ub2d8"])
         readiness = audit_review_context_readiness(
             self.workspace,
-            [Segment("s3", "アリスと話そう"), Segment("s4", "ミコトはどこ？")],
+            [Segment("s3", "\u30a2\u30ea\u30b9\u3068\u8a71\u305d\u3046"), Segment("s4", "\u30df\u30b3\u30c8\u306f\u3069\u3053？")],
         )
         self.assertEqual(readiness["segments_missing_global_rules_after_compiled_guidance"], 0)
 
     def test_rewrite_guidance_filter_injection_and_instructions(self) -> None:
-        original_fc = {"localization_context": {"terminology_rules": ["既定 -> 기존"]}}
+        original_fc = {"localization_context": {"terminology_rules": ["\u65e2\u5b9a -> \uae30\uc874"]}}
         rows = [
             {
                 "target_id": "t1",
                 "segment": {
                     "id": "t1",
-                    "source": "アリスだ",
+                    "source": "\u30a2\u30ea\u30b9\u3060",
                     "speaker": "",
                     "scene": "",
                     "previous": "",
                     "next": "",
                     "metadata": {
                         "parr0t_focused_context": original_fc,
-                        "_parr0t_candidate": {"text": "앨리스야", "generation": 1},
+                        "_parr0t_candidate": {"text": "\uc568\ub9ac\uc2a4\uc57c", "generation": 1},
                     },
                 },
             },
@@ -351,14 +351,14 @@ class TerminologyGuidanceTests(unittest.TestCase):
                 "target_id": "t2",
                 "segment": {
                     "id": "t2",
-                    "source": "ボブだ",
+                    "source": "\u30dc\u30d6\u3060",
                     "speaker": "",
                     "scene": "",
                     "previous": "",
                     "next": "",
                     "metadata": {
                         "parr0t_focused_context": original_fc,
-                        "_parr0t_candidate": {"text": "밥이야", "generation": 1},
+                        "_parr0t_candidate": {"text": "\ubc25\uc774\uc57c", "generation": 1},
                     },
                 },
             },
@@ -367,16 +367,16 @@ class TerminologyGuidanceTests(unittest.TestCase):
             "t1": {
                 "filter_verdict": "false_rewrite_keep_candidate",
                 "keep_valid_findings": [],
-                "drop_ungrounded_findings": [{"issue": "terminology", "candidate_span": "앨리스", "instruction": "Rename"}],
+                "drop_ungrounded_findings": [{"issue": "terminology", "candidate_span": "\uc568\ub9ac\uc2a4", "instruction": "Rename"}],
                 "drop_reasons": ["ungrounded_proper_noun_rename"],
-                "guidance_note_ko": "기존 표기 유지",
+                "guidance_note_ko": "\uae30\uc874 \ud45c\uae30 \uc720\uc9c0",
             },
             "t2": {
                 "filter_verdict": "keep_all",
                 "keep_valid_findings": [{"issue": "meaning"}],
                 "drop_ungrounded_findings": [],
                 "drop_reasons": [],
-                "guidance_note_ko": "유효 지적",
+                "guidance_note_ko": "\uc720\ud6a8 \uc9c0\uc801",
             },
         }
         encoded = _compact_task_payload(rows, "rewrite", rewrite_filters=filters)
@@ -403,9 +403,9 @@ class TerminologyGuidanceTests(unittest.TestCase):
         qpath = self.workspace / "rewrite-input.jsonl"
         seg = Segment(
             id="seg-rw-1",
-            source="アリスだ",
+            source="\u30a2\u30ea\u30b9\u3060",
             metadata={
-                "_parr0t_candidate": {"text": "아리스다", "generation": 1},
+                "_parr0t_candidate": {"text": "\uc544\ub9ac\uc2a4\ub2e4", "generation": 1},
                 "_parr0t_review_state": {
                     "metadata": {
                         "rewrite_issues": ["terminology"],
@@ -413,7 +413,7 @@ class TerminologyGuidanceTests(unittest.TestCase):
                             "candidate_digest": "abc",
                             "candidate_generation": 1,
                             "items": [
-                                {"issue": "terminology", "candidate_span": "아리스", "instruction": "Use 앨리스"}
+                                {"issue": "terminology", "candidate_span": "\uc544\ub9ac\uc2a4", "instruction": "Use \uc568\ub9ac\uc2a4"}
                             ],
                         },
                     }
@@ -435,7 +435,7 @@ class TerminologyGuidanceTests(unittest.TestCase):
                         "keep_finding_indices": [0],
                         "drop_finding_indices": [],
                         "drop_reasons": [],
-                        "guidance_note_ko": "정확한 용어 지적",
+                        "guidance_note_ko": "\uc815\ud655\ud55c \uc6a9\uc5b4 \uc9c0\uc801",
                     }
                 ]
             }
@@ -449,7 +449,7 @@ class TerminologyGuidanceTests(unittest.TestCase):
         self.assertEqual(len(sent_findings), 1)
         self.assertEqual(sent_findings[0]["issue"], "terminology")
         loaded = load_rewrite_finding_filters(self.workspace)
-        self.assertEqual(loaded["seg-rw-1"]["keep_valid_findings"][0]["candidate_span"], "아리스")
+        self.assertEqual(loaded["seg-rw-1"]["keep_valid_findings"][0]["candidate_span"], "\uc544\ub9ac\uc2a4")
 
     def test_compact_task_payload_strips_evidence_line_ids_and_deduplicates_shared_contexts(self) -> None:
         shared_fc = {
@@ -458,7 +458,7 @@ class TerminologyGuidanceTests(unittest.TestCase):
                 "relevant_screens": [{"screen": "Save", "evidence_line_ids": ["line-1", "line-2"] * 50}],
                 "relevant_features": [{"feature": "Slot", "evidence_line_ids": ["line-3", "line-4"] * 50}],
             },
-            "localization_context": {"mode": "functional", "terminology_rules": ["Save -> 저장"]},
+            "localization_context": {"mode": "functional", "terminology_rules": ["Save -> \uc800\uc7a5"]},
         }
         rows = []
         for idx in range(2):
@@ -466,14 +466,14 @@ class TerminologyGuidanceTests(unittest.TestCase):
                 "target_id": f"t-{idx}",
                 "segment": {
                     "id": f"t-{idx}",
-                    "source": f"セーブ{idx}",
+                    "source": f"\u30bb\u30fc\u30d6{idx}",
                     "speaker": "",
                     "scene": "",
                     "previous": "",
                     "next": "",
                     "metadata": {
                         "parr0t_focused_context": shared_fc,
-                        "_parr0t_candidate": {"text": f"저장 {idx}", "generation": 1},
+                        "_parr0t_candidate": {"text": f"\uc800\uc7a5 {idx}", "generation": 1},
                     },
                 },
             })
@@ -524,14 +524,14 @@ class TerminologyGuidanceTests(unittest.TestCase):
         )
         seg_cached = Segment(
             id="seg-cached",
-            source="テスト",
-            metadata={"_parr0t_candidate": {"text": "테스트", "generation": 2, "digest": "dig-2"}},
+            source="\u30c6\u30b9\u30c8",
+            metadata={"_parr0t_candidate": {"text": "\ud14c\uc2a4\ud2b8", "generation": 2, "digest": "dig-2"}},
         )
         seg_prerefused = Segment(
             id="seg-preref",
-            source="テスト2",
+            source="\u30c6\u30b9\u30c82",
             metadata={
-                "_parr0t_candidate": {"text": "테스트2", "generation": 2, "digest": "dig-ref"},
+                "_parr0t_candidate": {"text": "\ud14c\uc2a4\ud2b82", "generation": 2, "digest": "dig-ref"},
                 "_parr0t_review_state": {
                     "attempts": [{
                         "stage": "review-rewrite",

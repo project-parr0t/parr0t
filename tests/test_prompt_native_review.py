@@ -298,17 +298,53 @@ class PromptNativeReviewTests(unittest.TestCase):
         self.run_review(source, "rw-triage", "triage", lambda *_: ("success", "REWRITE voice"))
         self.collect(source, "rw-triage", "rw-triage-joined", "triage")
         strong = "rw-triage-joined/strong-input.jsonl"
-        self.run_review(strong, "rw-strong", "strong", lambda *_: ("success", "REWRITE voice"))
+        self.run_review(
+            strong,
+            "rw-strong",
+            "strong",
+            lambda *_: (
+                "success",
+                json.dumps({
+                    "verdict": "rewrite",
+                    "issues": ["voice"],
+                    "findings": [{"issue": "voice", "candidate_span": "\uac00\ub098", "instruction": "adjust voice"}],
+                }),
+            ),
+        )
         self.collect(strong, "rw-strong", "rw-strong-joined", "strong")
         first = "rw-strong-joined/rewrite-input.jsonl"
         self.run_review(first, "rw-first", "rewrite", lambda *_: ("success", "\ub098\ub2e4"))
         self.cli("collect-native-rewrite", "--input", first, "--manifest", "rw-first/manifest.json",
                  "--output", "rw-first-joined")
         confirm = "rw-first-joined/confirmation-input.jsonl"
-        self.run_review(confirm, "rw-confirm", "strong", lambda *_: ("success", "REWRITE voice"))
+        self.run_review(
+            confirm,
+            "rw-confirm",
+            "strong",
+            lambda *_: (
+                "success",
+                json.dumps({
+                    "verdict": "rewrite",
+                    "issues": ["voice"],
+                    "findings": [{"issue": "voice", "candidate_span": "\ub098\ub2e4", "instruction": "adjust voice"}],
+                }),
+            ),
+        )
         self.collect(confirm, "rw-confirm", "rw-confirm-joined", "strong")
         fallback = "rw-confirm-joined/fallback-input.jsonl"
-        self.run_review(fallback, "rw-fallback", "strong", lambda *_: ("success", "REWRITE voice"))
+        self.run_review(
+            fallback,
+            "rw-fallback",
+            "strong",
+            lambda *_: (
+                "success",
+                json.dumps({
+                    "verdict": "rewrite",
+                    "issues": ["voice"],
+                    "findings": [{"issue": "voice", "candidate_span": "\ub098\ub2e4", "instruction": "adjust voice"}],
+                }),
+            ),
+        )
         self.collect(fallback, "rw-fallback", "rw-fallback-joined", "strong")
         pending = "rw-fallback-joined/rewrite-input.jsonl"
         with self.assertRaisesRegex(ValueError, "E_NATIVE_REWRITE_LIMIT_REACHED"):
