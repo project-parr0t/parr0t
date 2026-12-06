@@ -2,22 +2,27 @@ import { createHash } from "node:crypto";
 import { linkSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import registerFrameworkModeApproval, { checkFrameworkToolCall, recordFrameworkExposure, registerParr0tSession } from "./framework-mode-approval.mjs";
+import registerFrameworkModeApproval, { checkFrameworkToolCall, createDiagnosticAdmission, recordFrameworkExposure, registerParr0tSession } from "./framework-mode-approval.mjs";
 import createNativeRelayLifecycle, { publishHostModels } from "./native-relay-lifecycle.mjs";
 import { registerNativeProcess } from "./omp-native-process.mjs";
-import { captureOperatorConfigs, observeOperatorPolicy } from "./omp-host-policy.mjs";
+import { captureOperatorConfigs, controlLaunchRoot, observeOperatorPolicy } from "./omp-host-policy.mjs";
 
 // Enforce child host-tool communication boundaries without an OS sandbox.
 // Native processes use the public exec API, never the embedded URL filesystem.
 const WORKSPACE_ENV = "PARR0T_OMP_PROMPT_WORKSPACE";
 const CONTROL_ENV = "PARR0T_OMP_CONTROL_DIRECTORY";
+const SESSION_ENV = "PARR0T_OMP_PROMPT_SESSION";
 const HELPER_SHA256 = createHash("sha256").update(readFileSync(fileURLToPath(import.meta.url))).digest("hex");
 const POLICY = [
   "Parr0t child communication boundary, including unmarked and diagnostic descendants.",
   "This role-specific policy supersedes generic Coop, Peers, collaboration, and blocker-message advice. Do not message Main, a parent, a peer, or any agent, even to report a blocker or ask a question. Do not use IRC, host message routing, agent://, history://, or session history tools. Do not inspect parent/peer/session history.",
   "Use local artifact tools and parr0t_process for native Python/process execution. Its argv starts with the executable, followed by exact arguments; use the available Python executable or the core-bound executable. Do not use embedded bash, eval, or a builtin bridge: their host virtual filesystems can route messages. Native process execution has no implicit deadline and is not an OS/filesystem/network sandbox. Report completion through the normal task return and core-owned result files, never an outbound message. Host/system safety policy and the assigned task remain in force.",
   "A relay marker binds work, never permission to communicate. Missing markers and framework mode changes do not enable child messaging or session-history access.",
-  "The host withholds free-form child replies. Write the assigned output artifact and return only its locator or the bound categorical result.",
+].join("\n");
+const WITHHELD_POLICY = "The host withholds free-form child replies. Write the assigned output artifact and return only its locator or the bound categorical result.";
+const DIAGNOSTIC_POLICY = [
+  "You are an officially admitted diagnostic child in framework analysis mode, not a localization relay or worker. Apply skills/framework-analysis/SKILL.md and the assigned diagnostic scope.",
+  "Return code-only findings through the normal task return and assigned local artifact. Parent/peer messaging, session history, private localization data and unapproved logs remain forbidden. Admission grants no additional log or semantic access.",
 ].join("\n");
 const DENIAL = { block: true, reason: "PARR0T_OMP_PROMPT_ISOLATION: child communication or history access denied" };
 const WITHHELD_REPLY = "E_NATIVE_MESSAGE_ISOLATION_REQUIRED";
@@ -247,6 +252,15 @@ export default function promptIsolation(pi) {
   const terminalReply = () => nativeReceiptBinding ? nativeRelayReply(nativeReceiptBinding, reply) : reply;
   let inventoryCommand;
   const ownedChildren = new Set();
+  let diagnostic;
+  let currentWorkspace;
+  const diagnosticAdmission = createDiagnosticAdmission({
+    workspace: () => currentWorkspace, session: () => process.env[SESSION_ENV],
+  });
+  const diagnosticState = ctx => {
+    currentWorkspace = realpathSync(workspace(ctx));
+    return diagnosticAdmission.state();
+  };
   const lifecycle = createNativeRelayLifecycle({
     workspace,
     relayPath: () => relay,
@@ -254,6 +268,7 @@ export default function promptIsolation(pi) {
   });
   registerNativeProcess(pi, {
     async beforeExecute(params, ctx) {
+      if (diagnostic) diagnosticAdmission.requireAnalysis(diagnosticState(ctx));
       if (inventoryCommand && ctx.agent?.kind === "sub" && ctx.agent.depth >= 2) {
         requireInventoryCommand(inventoryCommand, params, realpathSync(workspace(ctx)));
         inventoryCommand.used = true;
@@ -285,7 +300,7 @@ export default function promptIsolation(pi) {
     const directory = path.resolve(launchDirectory);
     const launchId = path.basename(directory);
     if (!/^[a-f0-9]{32}$/.test(launchId)
-        || path.dirname(directory) !== path.join(root, ".game-l10n", "omp-control")
+        || path.dirname(directory) !== controlLaunchRoot(root)
         || realpathSync(directory) !== directory
         || realpathSync(ctx.cwd) !== root) fail("invalid control launch directory or workspace binding");
     const sessionId = ctx.sessionManager?.getSessionId?.();
@@ -322,10 +337,22 @@ export default function promptIsolation(pi) {
       registerReadiness(ctx);
       publishHostModels(ctx, workspace(ctx));
       process.env[WORKSPACE_ENV] = workspace(ctx);
+      process.env[SESSION_ENV] = ctx.sessionManager.getSessionId();
     }
   });
   pi.on("before_agent_start", async (event, ctx) => {
     if (ctx.agent?.kind !== "sub") return;
+    const state = diagnosticState(ctx);
+    diagnostic ??= diagnosticAdmission.recognizes(ctx, state);
+    if (diagnostic) {
+      diagnosticAdmission.requireAnalysis(state);
+      if (relay || /^PARR0T_OMP_(?:RELAY|TASK)=/m.test(event.prompt ?? "")) {
+        throw new Error("PARR0T_OMP_PROMPT_ISOLATION: diagnostic children cannot acquire localization bindings");
+      }
+      const blocks = (Array.isArray(event.systemPrompt) ? event.systemPrompt : [event.systemPrompt ?? ""]).map(stripCollaboration);
+      blocks.push(POLICY, DIAGNOSTIC_POLICY);
+      return { systemPrompt: Array.isArray(event.systemPrompt) ? blocks : blocks.join("\n\n") };
+    }
     let bound;
     try { bound = boundRelay(event.prompt, workspace(ctx)); }
     catch {
@@ -341,6 +368,7 @@ export default function promptIsolation(pi) {
     const handoff = await lifecycle.before_agent_start(event, ctx);
     const blocks = (Array.isArray(event.systemPrompt) ? event.systemPrompt : [event.systemPrompt ?? ""]).map(stripCollaboration);
     if (!blocks.includes(POLICY)) blocks.push(POLICY);
+    if (!blocks.includes(WITHHELD_POLICY)) blocks.push(WITHHELD_POLICY);
     if (handoff) blocks.push(handoff);
     if (bound && ctx.agent.depth >= 2) {
       inventoryCommand = deterministicInventoryWorker(bound, realpathSync(workspace(ctx)));
@@ -354,6 +382,7 @@ export default function promptIsolation(pi) {
   });
   pi.on("assistant_message", (event, ctx) => {
     if (ctx.agent?.kind !== "sub") return;
+    if (diagnostic && diagnosticState(ctx).mode === "analysis") return;
     const textReply = event.message.content.some(block => block.type === "toolCall") ? "" : terminalReply();
     let emitted = false;
     return { content: event.message.content.map(block => {
@@ -369,6 +398,10 @@ export default function promptIsolation(pi) {
     if (ctx.agent?.kind !== "sub") return;
     try {
       if (deniedCall(event.toolName, event.input, 0, ownedChildren, Boolean(relay) && ctx.agent.depth === 1)) return { ...DENIAL };
+      if (diagnostic) {
+        diagnosticAdmission.requireAnalysis(diagnosticState(ctx));
+        return;
+      }
       if (toolName(event.toolName) === "yield") return { input: { data: terminalReply() } };
       if (inventoryCommand && ctx.agent.depth >= 2) {
         if (toolName(event.toolName) !== "parr0t_process") {
@@ -386,7 +419,18 @@ export default function promptIsolation(pi) {
       return await lifecycle.tool_call(event, ctx);
     } catch { return { ...DENIAL }; }
   });
-  pi.on("before_subagent_spawn", lifecycle.before_subagent_spawn);
+  pi.on("before_subagent_spawn", (event, ctx) => {
+    try {
+      const state = diagnosticState(ctx);
+      if (state.mode === "analysis") {
+        diagnosticAdmission.admit(event, ctx, state, diagnostic === true);
+        return;
+      }
+      if (diagnostic) diagnosticAdmission.requireAnalysis(state);
+      if (state.mode !== "localization") return { block: true, reason: "Parr0t framework is inactive; new children are forbidden." };
+      return lifecycle.before_subagent_spawn(event, ctx);
+    } catch (error) { return { block: true, reason: error.message }; }
+  });
   pi.on("tool_result", async (event, ctx) => {
     observeOperatorPolicy(event, ctx);
     if (toolName(event.toolName) === "task") {

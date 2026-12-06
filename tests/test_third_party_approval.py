@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from game_l10n.errors import ThirdPartyApprovalError
+from game_l10n.errors import ConfigurationError, ThirdPartyApprovalError
 from game_l10n.third_party_approval import create_third_party_approval, require_third_party_approval
 from game_l10n.workspace import initialize_workspace
 from game_l10n.third_party_approval import consume_offline_processing, validated_offline_processing
@@ -15,6 +15,40 @@ from game_l10n.store import stable_hash
 
 
 class ThirdPartyApprovalTests(unittest.TestCase):
+    def test_offline_sdk_tool_requires_current_activation_and_exact_manifest_bytes(self):
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as directory:
+            work = self._workspace(Path(directory))
+            script = (work / "tools" / "fixture_sdk.py").resolve()
+            script.parent.mkdir(exist_ok=True)
+            script.write_text("pass\n", encoding="utf-8")
+            digest = hashlib.sha256(script.read_bytes()).hexdigest()
+            activation = {"workspace_tools": {"manifest": [{"path": script.name, "sha256": digest}]}}
+            (work / ".game-l10n" / "sdk-activation.json").write_text(json.dumps(activation), encoding="utf-8")
+            entry = {"argv": [str(script)], "sha256": digest}
+            with patch("game_l10n.workspace.require_sdk_activation", return_value=activation):
+                bound = validated_offline_processing(work, [entry])
+                self.assertTrue(bound[0]["reusable"])
+                task = {"schema": "parr0t.data-plane-task.v1", "worker_role": "image_ui_inventory",
+                        "offline_processing": bound}
+                task["task_id"] = stable_hash(task)
+                task_path = work / "sdk-task.json"
+                task_path.write_text(json.dumps(task), encoding="utf-8")
+                self.assertEqual(consume_offline_processing(work, [entry], binding_path=task_path), bound)
+                with patch("game_l10n.workspace.require_sdk_activation",
+                           side_effect=ConfigurationError("revoked activation")):
+                    with self.assertRaisesRegex(ConfigurationError, "revoked activation"):
+                        validated_offline_processing(work, [entry])
+                script.write_text("print('changed')\n", encoding="utf-8")
+                changed = {**entry, "sha256": hashlib.sha256(script.read_bytes()).hexdigest()}
+                with self.assertRaisesRegex(ThirdPartyApprovalError, "E_OFFLINE_PROCESSING_APPROVAL_REQUIRED"):
+                    validated_offline_processing(work, [changed])
+                other = script.with_name("not_in_sdk.py")
+                other.write_bytes(script.read_bytes())
+                with self.assertRaisesRegex(ThirdPartyApprovalError, "E_OFFLINE_PROCESSING_APPROVAL_REQUIRED"):
+                    validated_offline_processing(work, [{"argv": [str(other)], "sha256": changed["sha256"]}])
+
     def _workspace(self, root: Path) -> Path:
         sdk = root / "sdk"
         game = root / "fixture-game"

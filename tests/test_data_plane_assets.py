@@ -343,13 +343,26 @@ class DataPlaneAssetTests(unittest.TestCase):
                                 "evidence_sha256": hashlib.sha256(seed.read_bytes()).hexdigest()}],
                 "unresolved_bindings": 1,
             }), encoding="utf-8")
-            (work / task["output_envelope"]).write_text(json.dumps({
-                "schema": "parr0t.control-envelope.v2", "worker_role": role,
-                "stage": "image_inventory", "status": "success", "target_ids": [],
-                "counts": {"total": 1, "success": 1}, "issue_codes": [],
-                "artifact_paths": [task["output_artifact"]], "queue_transitions": [], "route_evidence_path": "",
-            }), encoding="utf-8")
+            contract = task["control_envelope_contract"]
+            observed = {"status": "success", "target_ids": [], "counts": {"total": 1, "success": 1},
+                        "issue_codes": [], "artifact_paths": [task["output_artifact"]],
+                        "queue_transitions": [], "route_evidence_path": ""}
+            envelope = {key: (contract["properties"][key]["const"]
+                              if "const" in contract["properties"][key] else observed[key])
+                        for key in contract["required"]}
+            envelope_path = work / task["output_envelope"]
+            from game_l10n.control_plane import validate_control_envelope
+
+            for invalid in ({**envelope, "status": "complete"},
+                            {key: value for key, value in envelope.items() if key != "worker_role"},
+                            {**envelope, "message": "not a control field"}):
+                envelope_path.write_text(json.dumps(invalid), encoding="utf-8")
+                with self.assertRaisesRegex(ConfigurationError, "E_CONTROL_ENVELOPE_INVALID"):
+                    validate_control_envelope(work, envelope_path, expected_role=role, expected_stage="image_inventory")
+            envelope_path.write_text(json.dumps(envelope), encoding="utf-8")
             self.assertEqual(seal_data_plane_task(work, relay, worker_ended=True)["status"], "success")
+            self.assertEqual(artifact.with_suffix(".sha256.txt").read_text(encoding="ascii"),
+                             hashlib.sha256(artifact.read_bytes()).hexdigest())
             self.assertEqual(public_image_localization_state(work)["status"], "scope_required")
             args = Namespace(workspace=str(work), relay=str(relay), verify_fonts=False)
             with contextlib.redirect_stdout(io.StringIO()) as stdout:
@@ -386,6 +399,32 @@ class DataPlaneAssetTests(unittest.TestCase):
             self.assertNotEqual(new_task["task_id"], task["task_id"])
             with self.assertRaisesRegex(ConfigurationError, "bound seed changed"):
                 cmd_engine_media_bindings_status(args)
+            (work / new_task["output_envelope"]).write_text("not-json", encoding="utf-8")
+            failed = seal_data_plane_task(work, new_relay, worker_ended=True)
+            self.assertEqual(failed["status"], "error")
+            args.relay = str(new_relay)
+            with contextlib.redirect_stdout(io.StringIO()) as failure_stdout:
+                self.assertEqual(cmd_engine_media_bindings_status(args), 0)
+            self.assertEqual(json.loads(failure_stdout.getvalue())["probe_output"], {
+                "envelope_exists": True, "envelope_json_valid": False,
+                "artifact_exists": False, "receipt_matches_task": True,
+            })
+            with (
+                patch("game_l10n.cli.load_config", return_value=config),
+                patch("game_l10n.cli.native_runtime", return_value={"host": "omp", "omp_isolation": "prompt"}),
+                patch("game_l10n.cli.bind_data_plane_launch"),
+                patch("game_l10n.cli.require_sdk_activation", return_value=activation),
+                patch("game_l10n.workspace.require_sdk_activation", return_value=activation),
+                contextlib.redirect_stdout(io.StringIO()) as recovered_stdout,
+            ):
+                self.assertEqual(main([
+                    *refresh, "--output", ".game-l10n/data-plane/font-recovered",
+                    "--refresh-engine-media-assets-from", str(new_relay),
+                ]), 0)
+            recovered = work / json.loads(recovered_stdout.getvalue())["relay_path"]
+            recovered_binding = json.loads(recovered.read_bytes())
+            recovered_task = json.loads((work / recovered_binding["task_path"]).read_bytes())
+            self.assertEqual(recovered_task["bound_local_assets"], new_task["bound_local_assets"])
 
 
     def test_full_request_automatically_binds_candidates_and_holds_unchanged_opaque_sources(self) -> None:

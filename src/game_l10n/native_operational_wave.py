@@ -20,6 +20,7 @@ from .native_pass import (
     _manifest_shard_path,
     _native_control_plan_fingerprint,
     _read_jsonl,
+    _read_structurally_bound_result,
     _validate_manifest_task_file,
     _validate_manifest_rows,
     _validated_native_wave_relay_receipt,
@@ -377,22 +378,48 @@ def _prepare_unstarted_translation_rebatch(
         boundary = expected["parent_wave"]
         recovery_fingerprint = expected["parent_receipt_fingerprint"]
     future = [task for task in manifest["tasks"] if task["wave"] > boundary]
-    for wave in {task["wave"] for task in future}:
+    for wave in sorted({task["wave"] for task in future}):
         dispatch = _wave_relay_dispatch_path(work_dir, plan, wave)
         if dispatch.is_file():
+            payload, contract, ledger = _load_launch_evidence(work_dir, dispatch)
+            bound_segments = {}
+            existing_results = 0
+            valid_results = 0
+            for binding in payload["task_bindings"]:
+                result = work_dir / binding["result"]
+                if result.is_file():
+                    existing_results += 1
+                    if _read_structurally_bound_result(
+                        work_dir / binding["task"], result,
+                        validate_rows=lambda rows: _validate_manifest_rows(
+                            work_dir, manifest, rows, bound_segments=bound_segments,
+                        ),
+                    ) is not None:
+                        valid_results += 1
+            if existing_results:
+                # Collection owns both successful output and deterministic output repair.
+                # Neither may be replayed merely because launch telemetry is absent.
+                return {
+                    "status": "existing_results", "action": "collect_existing_wave_results",
+                    "wave": wave, "dispatch": dispatch.relative_to(work_dir).as_posix(),
+                    "manifest": manifest_path.relative_to(work_dir).as_posix(),
+                    "existing_results": existing_results, "valid_results": valid_results,
+                }
             summary = native_launch_summary(work_dir, dispatch)
-            if summary["launch_observed"] is not False or summary["legacy_unverified_results"]:
-                if (retain_approved is None or summary["issue_codes"] != ["E_NATIVE_DISPATCH_UNAVAILABLE"]
-                        or summary["started_workers"] or summary["legacy_unverified_results"]):
+            if summary["started_workers"] or summary["legacy_unverified_results"]:
+                raise ValueError("E_NATIVE_REBATCH_WAVE_ALREADY_OBSERVED")
+            if ledger["workers"]:
+                raise ValueError("E_NATIVE_REBATCH_WAVE_ALREADY_OBSERVED")
+            if summary["launch_observed"] is not False and summary["issue_codes"]:
+                if retain_approved is None or summary["issue_codes"] != ["E_NATIVE_DISPATCH_UNAVAILABLE"]:
                     raise ValueError("E_NATIVE_REBATCH_WAVE_ALREADY_OBSERVED")
-                payload, contract, _ = _load_launch_evidence(work_dir, dispatch)
                 _unstarted_launch_ledger(work_dir, dispatch, payload)
                 _validated_native_wave_relay_receipt(
                     work_dir, plan, wave, manifest=manifest, launch_evidence=summary,
                 )
-                require_native_workers_ended(work_dir, dispatch, require_terminal_evidence=True)
-                _require_zero_start_admissions(work_dir, dispatch, contract,
-                                               "E_NATIVE_REBATCH_WAVE_ALREADY_OBSERVED")
+            require_native_workers_ended(work_dir, dispatch, require_terminal_evidence=True)
+            _require_zero_start_admissions(work_dir, dispatch, contract,
+                                           "E_NATIVE_REBATCH_WAVE_ALREADY_OBSERVED")
     retained = {}
     if retain_approved is not None:
         from .native_followup import _locked_native_review_sources

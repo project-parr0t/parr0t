@@ -44,6 +44,7 @@ async function fixture(run, { reconciliation = false, wave = false } = {}) {
     const started = new Set();
     const events = [];
     let failPreflight = false;
+    let failEnd = false;
     const receiptPath = path.join(workspace, "relay-receipt.json");
     let seals = 0;
     async function executeCore(argv) {
@@ -58,6 +59,10 @@ async function fixture(run, { reconciliation = false, wave = false } = {}) {
         writeFileSync(receiptPath, "{}");
       }
       if (argv[0] === "event") {
+        if (argv[1].startsWith("end:") && failEnd) {
+          failEnd = false;
+          return { code: 1, stdout: "", killed: false };
+        }
         if (argv[1].startsWith("end:")) assert.ok(started.has(argv[1].replace("end:", "worker-")));
         events.push(argv[1]);
       }
@@ -86,7 +91,8 @@ async function fixture(run, { reconciliation = false, wave = false } = {}) {
     await run({ dispatch, enter, lifecycle, make, parent, events, started, taskPath, taskBytes, timingLog, keys, relaySha, timingDir,
       receiptPath, sealCount: () => seals,
       endDirectory,
-      failPreflight: value => { failPreflight = value; } });
+      failPreflight: value => { failPreflight = value; },
+      failEnd: value => { failEnd = value; } });
   } finally { rmSync(workspace, { recursive: true, force: true }); }
 }
 
@@ -172,6 +178,21 @@ test("context workers end independently and finalizer waits for every terminal e
     await finalizer.end({ willContinue: false, awaitingAsyncWork: false });
     assert.deepEqual(events, ["start:0", "end:0", "start:1", "end:1", "finalizer-start", "finalizer-end"]);
     assert.equal(await lifecycle.tool_call({ toolName: "parr0t_process", input: { argv: ["seal-data-plane-task"] } }, parent), undefined);
+  });
+});
+
+test("relay replays a host-observed context end before admitting its finalizer", async () => {
+  await fixture(async ({ dispatch, enter, events, failEnd }) => {
+    assert.equal((await dispatch(["worker-0", "worker-1"], "batch")).block, undefined);
+    const first = await enter("worker-0", "First");
+    const second = await enter("worker-1", "Second");
+    await first.end({ willContinue: false, awaitingAsyncWork: false });
+    failEnd(true);
+    await assert.rejects(second.end({ willContinue: false, awaitingAsyncWork: false }));
+    assert.equal((await dispatch(["finalizer"], "recover-ended")).block, undefined);
+    const finalizer = await enter("finalizer", "Finalizer");
+    await finalizer.end({ willContinue: false, awaitingAsyncWork: false });
+    assert.deepEqual(events, ["start:0", "start:1", "end:0", "end:1", "finalizer-start", "finalizer-end"]);
   });
 });
 
@@ -268,8 +289,8 @@ test("public host catalog snapshot contains resolution metadata only and never g
       schema: "parr0t.native-host-models.v1", host: "omp",
       session_id: "synthetic-main-session", process_id: process.pid,
       models: [
-        { provider: "provider", id: model.id, selector: `provider/${model.id}` },
         { provider: "other", id: model.id, selector: `other/${model.id}` },
+        { provider: "provider", id: model.id, selector: `provider/${model.id}` },
       ],
       current_model: `provider/${model.id}`,
     });
