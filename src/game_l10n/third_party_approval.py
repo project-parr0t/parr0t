@@ -267,6 +267,25 @@ def require_third_party_approval(
         return _require_third_party_approval(work_dir, approval, **arguments)
 
 
+def _activated_sdk_script(work_dir: Path, script: Path, digest: str) -> bool:
+    from .workspace import SDK_ACTIVATION_PATH, load_config, require_sdk_activation
+
+    tools = (work_dir / "tools").resolve()
+    if not script.is_relative_to(tools):
+        return False
+    path = work_dir / SDK_ACTIVATION_PATH
+    if not path.is_file():
+        return False
+    relative = script.relative_to(tools).as_posix()
+    state = json.loads(path.read_text(encoding="utf-8"))
+    def includes(activation):
+        return any(row.get("path") == relative and row.get("sha256") == digest
+                   for row in (activation.get("workspace_tools") or {}).get("manifest", []))
+    if not includes(state):
+        return False
+    return includes(require_sdk_activation(work_dir, load_config(work_dir)))
+
+
 def validated_offline_processing(
     work_dir: Path, entries: list[dict[str, Any]],
     *, binding_path: Path | None = None,
@@ -295,7 +314,7 @@ def validated_offline_processing(
         ):
             raise ThirdPartyApprovalError("E_OFFLINE_PROCESSING_SCRIPT_MISMATCH")
         bound = {"argv": argv, "sha256": entry["sha256"]}
-        if not is_within(script, Path(__file__).resolve().parent):
+        if not is_within(script, Path(__file__).resolve().parent) and not _activated_sdk_script(work_dir, script, entry["sha256"]):
             approval = Path(str(entry.get("approval_path", ""))).resolve()
             approval_root = (work_dir / ".game-l10n" / "third-party-approvals").resolve()
             if not is_within(approval, approval_root) or not approval.is_file():
@@ -352,7 +371,8 @@ def consume_offline_processing(
         raise ThirdPartyApprovalError("E_OFFLINE_PROCESSING_BINDING_MISMATCH")
     approvals = {}
     for entry in entries:
-        if is_within(Path(entry["argv"][0]), Path(__file__).resolve().parent):
+        script = Path(entry["argv"][0])
+        if is_within(script, Path(__file__).resolve().parent) or _activated_sdk_script(work_dir, script, entry["sha256"]):
             continue
         approval = Path(entry["approval_path"]).resolve()
         identity = json.loads(approval.read_text(encoding="utf-8"))

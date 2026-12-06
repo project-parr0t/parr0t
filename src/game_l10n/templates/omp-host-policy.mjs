@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { realpathSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -9,6 +10,17 @@ const CONFIGS = "PARR0T_OMP_OPERATOR_CONFIGS";
 const POLICY = "PARR0T_OMP_MODEL_POLICY_FINGERPRINT";
 const KEYS = new Set(["cfg://modelRoles", "cfg://task/perCallModelAllow", "cfg://task/agentModelOverrides"]);
 const observations = new Map();
+
+export function controlLaunchRoot(workspace) {
+  const root = realpathSync.native(workspace);
+  const runtime = path.join(realpathSync.native(tmpdir()), "parr0t-omp-control",
+    createHash("sha256").update(root).digest("hex"));
+  const relative = path.relative(root, runtime);
+  if (!relative || (!relative.startsWith(`..${path.sep}`) && relative !== ".." && !path.isAbsolute(relative))) {
+    throw new Error("PARR0T_OMP_HOST_POLICY: runtime directory must be outside workspace");
+  }
+  return runtime;
+}
 
 // Preserve only config files the operator actually supplied to this host CLI.
 // Project/job model choices are not promoted into operator approval here.

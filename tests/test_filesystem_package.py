@@ -266,7 +266,7 @@ class FilesystemPackageTests(unittest.TestCase):
             entry = full["entries"][0]
             local = {
                 "schema": LOCAL_INTEGRITY_SCHEMA,
-                "patch_id": full["patch_id"], "release_id": full["release_id"],
+                "patch_id": full["patch_id"], "release_id": "partial-" + full["release_id"],
                 "ownership": {"owner": "Fixture owner", "license": "MIT"},
                 "source_inventory": full["source_inventory"],
                 "language": {"source": "en", "target": "ko"},
@@ -277,7 +277,7 @@ class FilesystemPackageTests(unittest.TestCase):
             checkpoint.write_text(json.dumps(local), encoding="utf-8")
             spec = root / "spec.json"
             spec.write_text(json.dumps({
-                "patch_id": full["patch_id"], "release_id": full["release_id"],
+                "patch_id": full["patch_id"], "release_id": local["release_id"],
                 "display_name": "Fixture", "checkpoint_file": checkpoint.name,
                 "target": {"required_files": ["fixture-game.exe"]},
             }), encoding="utf-8")
@@ -291,6 +291,43 @@ class FilesystemPackageTests(unittest.TestCase):
             self.assertEqual(validate_filesystem_package(package)["status"], "valid")
             with zipfile.ZipFile(package) as archive:
                 self.assertEqual(json.loads(archive.read(CHECKPOINT_NAME)), local)
+            from unittest.mock import patch
+            from game_l10n.cli import _reviewed_text_artifact_path
+            from game_l10n.formats import write_results
+            from game_l10n.models import Segment, TranslationResult
+            from game_l10n.native_review import _lock_review_approvals
+            from game_l10n.store import stable_hash
+
+            root = root.resolve()
+            package = root / "local.zip"
+            inventory = root / "inventory.json"
+            inventory.write_text("{}", encoding="utf-8")
+            row = TranslationResult("target-1", "source", entry["target"], "reviewed",
+                candidate_generation=1, candidate_digest=stable_hash(entry["target"]), acceptance_authority="reviewer")
+            results = root / "approved.json"
+            write_results(results, [row])
+            _lock_review_approvals(root, [row], contexts=[Segment(row.segment_id, row.source)], provenance={"kind": "synthetic_fixture"})
+            digest = lambda path: hashlib.sha256(path.read_bytes()).hexdigest()
+            binding = {"inventory": inventory.name, "inventory_sha256": digest(inventory),
+                       "result": results.name, "result_sha256": digest(results), "reviewed": 1,
+                       "inventory_fingerprint": local["source_inventory"]["fingerprint"]}
+            task = {"output_artifact": package.name, "verified_partial_package": binding}
+            receipt = {"status": "error", "issue_codes": ["malformed_response"], "artifact_paths": []}
+            before = package.read_bytes(), json.dumps(receipt, sort_keys=True)
+            with patch("game_l10n.native_runtime.require_native_workers_ended") as ended:
+                self.assertEqual(_reviewed_text_artifact_path(root, root / "relay.json", task, receipt), package)
+                ended.assert_called_once_with(root, root / "relay.json", require_terminal_evidence=True)
+            self.assertEqual((package.read_bytes(), json.dumps(receipt, sort_keys=True)), before)
+            with patch("game_l10n.native_runtime.require_native_workers_ended", side_effect=ValueError("E_NATIVE_WORKER_ACTIVE")):
+                self.assertIsNone(_reviewed_text_artifact_path(root, root / "relay.json", task, receipt))
+            row.text = "SYNTHETIC_DIFFERENT_TARGET"
+            row.candidate_digest = stable_hash(row.text)
+            write_results(results, [row])
+            _lock_review_approvals(root, [row], contexts=[Segment(row.segment_id, row.source)], provenance={"kind": "synthetic_fixture"})
+            binding["result_sha256"] = digest(results)
+            with patch("game_l10n.native_runtime.require_native_workers_ended"):
+                self.assertIsNone(_reviewed_text_artifact_path(root, root / "relay.json", task, receipt))
+            self.assertEqual(package.read_bytes(), before[0])
 
 if __name__ == "__main__":
     unittest.main()

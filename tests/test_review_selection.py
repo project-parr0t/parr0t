@@ -83,6 +83,12 @@ class ReviewSelectionTests(unittest.TestCase):
             target_language_review_reasons("\ud55c\uae00 \ubb38\uc7a5", "ko"), []
         )
         self.assertEqual(target_language_review_reasons("HP", "ko"), [])
+        for token in ("Ｇ", "ＨＰ", "１２", "Ａ－１"):
+            with self.subTest(token=token):
+                self.assertEqual(target_language_review_reasons(token, "ko"), [])
+        for wording in ("Ｓａｖｅ", "Ｇ stage", "\u30ac", "Ｇ\u3092\u9078\u629e"):
+            with self.subTest(wording=wording):
+                self.assertEqual(target_language_review_reasons(wording, "ko"), ["target_script_absent"])
         self.assertEqual(
             target_language_review_reasons(
                 "Darwin",
@@ -112,6 +118,20 @@ class ReviewSelectionTests(unittest.TestCase):
         self.assertEqual(target_language_review_reasons(f"{tokens} \uc800\uc7a5", "ko"), [])
         self.assertEqual(target_language_review_reasons(f"{tokens} Save game", "ko"),
                          ["target_script_absent"])
+
+    def test_korean_candidate_with_mixed_kanji_flags_japanese_mixed(self) -> None:
+        self.assertEqual(
+            target_language_review_reasons("\ud55c\uae00 \u82b3\u4e43", "ko"),
+            ["target_script_japanese_mixed"],
+        )
+        self.assertEqual(
+            target_language_review_reasons("\ud55c\uae00 \u3005", "ko"),
+            ["target_script_japanese_mixed"],
+        )
+        self.assertEqual(
+            target_language_review_reasons("\ud55c\uae00 \u3400\uf900", "ko"),
+            ["target_script_japanese_mixed"],
+        )
 
 
     def test_dialogue_risk_and_uncertainty_route_strong_review(self) -> None:

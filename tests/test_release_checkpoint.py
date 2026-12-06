@@ -14,7 +14,7 @@ from game_l10n.release_checkpoint import (
     generate_local_release_integrity,
     validate_release_checkpoint,
 )
-from game_l10n.models import AttemptRecord, FailureCode, TranslationResult
+from game_l10n.models import AttemptRecord, FailureCode, Segment, TranslationResult
 from game_l10n.store import stable_hash
 
 
@@ -269,7 +269,7 @@ class ReleaseCheckpointTests(unittest.TestCase):
             arguments.update(release_id="partial-r1", review_required=True)
             with self.assertRaises(ReleaseCheckpointError):
                 generate_local_release_integrity(root, inventory, [row], verified_subset=True, **arguments)
-            _lock_review_approvals(root, [row])
+            _lock_review_approvals(root, [row], contexts=[Segment(row.segment_id, row.source)], provenance={"kind": "synthetic_fixture"})
             checkpoint, proof = generate_local_release_integrity(
                 root, inventory, [row], verified_subset=True, **arguments,
             )
