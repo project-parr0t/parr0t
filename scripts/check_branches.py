@@ -305,8 +305,12 @@ def historical_impact_results(repo: Path, state: Path, plans: list[dict]) -> dic
     prior_main = report.get("main_commit")
     if not isinstance(prior_main, str):
         return {}
-    current_runner = validation_runner_digest(repo, plans[0]["main_commit"])
-    if current_runner is None or validation_runner_digest(repo, prior_main) != current_runner:
+    try:
+        current_runner = validation_runner_digest(repo, plans[0]["main_commit"])
+        prior_runner = validation_runner_digest(repo, prior_main)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return {}
+    if current_runner is None or prior_runner != current_runner:
         return {}
     prior = {row.get("ref"): row for row in report["branches"] if isinstance(row, dict)}
     promoted: dict[str, dict] = {}
@@ -336,7 +340,9 @@ def historical_impact_results(repo: Path, state: Path, plans: list[dict]) -> dic
     return promoted
 
 
-def plan_branches(repo: Path, main_ref: str, refs: list[str] | None = None) -> list[dict]:
+def plan_branches(
+    repo: Path, main_ref: str, refs: list[str] | None = None, *, orphan_base: str | None = None,
+) -> list[dict]:
     # Resolve all refs once. Every later operation uses immutable commit IDs.
     inventory = {}
     output = git(repo, "for-each-ref", "--format=%(refname)%09%(objectname)%09%(symref)",
@@ -346,6 +352,10 @@ def plan_branches(repo: Path, main_ref: str, refs: list[str] | None = None) -> l
         if not symbolic:
             inventory[name] = commit
     main_commit = git(repo, "rev-parse", "--verify", f"{main_ref}^{{commit}}").decode().strip()
+    orphan_base_commit = (
+        git(repo, "rev-parse", "--verify", f"{orphan_base}^{{commit}}").decode().strip()
+        if orphan_base else None
+    )
     selected = refs if refs is not None else [name for name in inventory if name.startswith("refs/remotes/origin/")]
     pinned = [(main_ref, main_commit)]
     for ref in selected:
@@ -362,11 +372,18 @@ def plan_branches(repo: Path, main_ref: str, refs: list[str] | None = None) -> l
     for ref, commit in pinned:
         sdk = ref.rsplit("/", 1)[-1].startswith("sdk-")
         files = read_tree(commit)
+        orphan_merge_base = False
         if commit == main_commit:
             base, overrides, additions = main_commit, [], []
             owned = main_files.keys()
         else:
-            base = git(repo, "merge-base", main_commit, commit).decode().strip()
+            try:
+                base = git(repo, "merge-base", main_commit, commit).decode().strip()
+            except ValueError:
+                if orphan_base_commit is None:
+                    raise
+                base = orphan_base_commit
+                orphan_merge_base = True
             base_files = read_tree(base)
             changed = {path for path in files.keys() | base_files.keys() if files.get(path) != base_files.get(path)}
             owned = main_files.keys() | base_files.keys()
@@ -391,6 +408,7 @@ def plan_branches(repo: Path, main_ref: str, refs: list[str] | None = None) -> l
         )
         plans.append({
             "ref": ref, "commit": commit, "main_commit": main_commit, "merge_base": base,
+            "orphan_merge_base": orphan_merge_base,
             "sdk": sdk, "core_overrides": overrides,
             "core_current": all(files.get(path) == main_files.get(path) for path in owned),
             "snapshot_kind": ("latest_core_with_sdk" if sdk else "latest_core_with_branch") if overlay else "branch_tree",
@@ -749,7 +767,8 @@ def run_checks(snapshot: Path, python: str, sdk: bool, log: Path,
 def audit_branches(repo: Path, state: Path, *, main_ref: str = "origin/main", refs: list[str] | None = None,
                    python: str = sys.executable, environment_key: str = "", jobs: int = DEFAULT_VALIDATION_JOBS, force: bool = False,
                    pinned_plans: list[dict] | None = None,
-                   provision_dependencies: bool = False, cache_dir: Path | None = None) -> dict:
+                   provision_dependencies: bool = False, cache_dir: Path | None = None,
+                   orphan_base: str | None = None) -> dict:
     repo, state = repo.resolve(), state.resolve()
     if state.is_relative_to(repo):
         raise ValueError("Audit state must be outside the repository")
@@ -784,7 +803,7 @@ def audit_branches(repo: Path, state: Path, *, main_ref: str = "origin/main", re
     validators = validator_digest()
     environment = environment_digest(python, environment_key)
     runtime = runtime_digest(python)
-    plans = plan_branches(repo, main_ref, refs) if pinned_plans is None else pinned_plans
+    plans = plan_branches(repo, main_ref, refs, orphan_base=orphan_base) if pinned_plans is None else pinned_plans
     history_state = state if (state / "last-report.json").is_file() else cache_state
     historical_cached = historical_impact_results(repo, history_state, plans) if not force else {}
     dependency_bindings: dict[str, tuple[list[Path], str]] = {}
@@ -988,11 +1007,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--force", action="store_true", help="Ignore previous passing validation")
     parser.add_argument("--provision-dependencies", action="store_true",
                         help="Allow installing missing declared environments; exact cached environments are reused without this flag")
+    parser.add_argument("--orphan-base", help="Explicit 3-way merge base commit for orphan snapshot branches")
     args = parser.parse_args(argv)
     cache_dir = args.cache_dir or default_cache_dir(args.repo)
     report = audit_branches(args.repo, args.state_dir, main_ref=args.main_ref, refs=args.ref,
                             python=args.python, environment_key=args.environment_key, jobs=args.jobs, force=args.force,
-                            provision_dependencies=args.provision_dependencies, cache_dir=cache_dir)
+                            provision_dependencies=args.provision_dependencies, cache_dir=cache_dir,
+                            orphan_base=args.orphan_base)
     print(json.dumps(report, indent=2))
     return 0 if report["checks_passed"] and report["all_compatible"] else 1
 
