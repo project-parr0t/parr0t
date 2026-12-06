@@ -599,7 +599,7 @@ def inventory_sdk_branches(
             selected_ref, commit = refs[0]
             binding = _git_tree_content_binding(sdk_root, selected_ref)
             changed = _run_git(
-                sdk_root, "diff", "--name-only", f"main...{selected_ref}"
+                sdk_root, "diff", "--name-only", "main", selected_ref
             ).splitlines()
             public_paths = sorted(
                 path
@@ -925,9 +925,11 @@ def _sdk_runtime_binding(checkout: Path) -> dict[str, Any]:
             "dirty": False,
             **_portable_runtime_content_binding(checkout),
         }
-    status = _run_git(checkout, "status", "--porcelain").strip()
+    # Tests are not shipped runtime modules; editing them cannot change the executing SDK.
+    runtime_paths = ("--", ".", ":(exclude)tests")
+    status = _run_git(checkout, "status", "--porcelain", *runtime_paths).strip()
     diff = subprocess.run(
-        ["git", "diff", "--binary", "HEAD"],
+        ["git", "diff", "--binary", "HEAD", *runtime_paths],
         cwd=checkout,
         capture_output=True,
         check=False,
@@ -935,7 +937,7 @@ def _sdk_runtime_binding(checkout: Path) -> dict[str, Any]:
     )
     if diff.returncode != 0:
         raise ConfigurationError("Unable to fingerprint the SDK runtime checkout")
-    untracked = _run_git(checkout, "ls-files", "--others", "--exclude-standard").splitlines()
+    untracked = _run_git(checkout, "ls-files", "--others", "--exclude-standard", *runtime_paths).splitlines()
     dirty = hashlib.sha256(diff.stdout)
     for relative in sorted(item for item in untracked if item):
         path = checkout / relative
@@ -1066,12 +1068,8 @@ def record_sdk_activation(
     return state
 
 
-def require_sdk_activation(
-    work_dir: Path,
-    config: dict[str, Any] | None = None,
-    *,
-    runtime_root: Path | None = None,
-) -> dict[str, Any]:
+def _sdk_activation_identity(work_dir: Path, config: dict[str, Any]) -> dict[str, Any]:
+    """Read selected historical identity without declaring its runtime executable."""
     work_dir = work_dir.resolve()
     config = config or load_config(work_dir)
     decision = require_sdk_selection(config)
@@ -1099,6 +1097,18 @@ def require_sdk_activation(
         or state.get("target") != decision.get("target")
     ):
         raise ConfigurationError("SDK activation is stale for the current selection")
+    return state
+
+
+def require_sdk_activation(
+    work_dir: Path,
+    config: dict[str, Any] | None = None,
+    *,
+    runtime_root: Path | None = None,
+) -> dict[str, Any]:
+    work_dir = work_dir.resolve()
+    config = config or load_config(work_dir)
+    state = _sdk_activation_identity(work_dir, config)
 
     expected_runtime = state.get("runtime")
     if not isinstance(expected_runtime, dict) or not expected_runtime.get("path"):
@@ -1301,14 +1311,11 @@ def initialize_workspace(
         }
         config["routing"] = {
             "context_analyzers": ["native-sol", "native-luna"],
-            "translators": ["native-luna", "native-sol", *fallback],
-            "translator_retries": {
-                "native-luna": 0,
-                "native-sol": 0,
-            },
+            "translators": ["native-luna", *fallback],
+            "translator_retries": {"native-luna": 0},
             "review_triagers": ["native-luna"],
             "reviewers": ["native-sol", *fallback],
-            "rewriters": fallback or ["native-sol"],
+            "rewriters": ["native-sol"],
             "strong_review_sample_percent": 5.0,
             "strong_review_high_risk_categories": [
                 "allusion",

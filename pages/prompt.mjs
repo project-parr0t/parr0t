@@ -10,6 +10,8 @@ const policies = {
 
 function selectedRoleModels(options) {
   const roles = [
+    ["logic", "로직 수정·검증 모델", options.logicModel],
+    ["orchestration", "오케스트레이션 모델", options.orchestrationModel],
     ["translation", "기초 번역 모델", options.baseModel],
     ["triage", "약검수 모델", options.triageModel],
     ["strong-review", "강검수 모델", options.strongModel],
@@ -28,7 +30,7 @@ function selectedRoleModels(options) {
   }
   const fallback = roles.find(([role]) => role === "translation-fallback")[2];
   for (const role of roles) {
-    if (!role[2] && (role[0] === "rewrite" || role[0] === "review-fallback")) role[2] = fallback;
+    if (!role[2] && role[0] === "review-fallback") role[2] = fallback;
   }
   return roles.filter(([, , model]) => model);
 }
@@ -67,6 +69,14 @@ function composePrompt(options, roleModels) {
     if (!/^\d+$/.test(value) || BigInt(value) < 1n) throw new Error(`${label} 값을 확인하세요.`);
     limitLines.push(`${label}: ${BigInt(value)} (routing.${routing})`);
   }
+  const defaultRoles = [
+    ["logic", "로직 수정·검증", "Astra", "최고 지능"],
+    ["orchestration", "오케스트레이션", "Sol", "중간 지능"],
+    ["translation", "기초 번역", "Luna", "낮은 지능"],
+    ["triage", "약검수", "Luna", "낮은 지능"],
+    ["strong-review", "강검수", "Sol", "중간 지능"],
+    ["rewrite", "수정", "Sol", "중간 지능"],
+  ].filter(([role]) => !roleModels.some(([selected]) => selected === role));
 
   let sections;
   if (operation === "migrate") {
@@ -103,8 +113,15 @@ function composePrompt(options, roleModels) {
     operation === "migrate"
       ? "외부 bootstrap 제어 디렉터리는 이전 프로젝트의 workspace가 아니다. 지정된 기존 프로젝트와 실제 workspace를 먼저 찾아 status·호환성·요청 바인딩을 확인하라. 기존 프로젝트 위에 init-workspace를 실행하거나 bootstrap 폴더에 신규 현지화 작업을 만들어 이전을 대신하지 마라. 유효한 성공·체크포인트를 보존하고 호환되지 않는 범위만 갱신하라."
       : "외부 bootstrap 제어 디렉터리는 실제 게임 작업 workspace가 아니다. 기존 작업이 있으면 먼저 status·요청 바인딩을 확인하고 재초기화하지 마라. 새 작업에만 게임과 Core 밖의 별도 workspace를 초기화하고 최초 요청 원문을 UTF-8 파일로 보존·바인딩하라.",
-    "필수 초기화 또는 기존 상태 확인과 user-request 바인딩·검증을 완료한 뒤, 실제 작업의 절대 workspace로 parr0t_session({workspace: <실제 작업 절대 경로>, user_requested: true})을 자동 호출하여 첫 공식 제어 세션에 진입하라. 이미 요청한 자동화의 같은 모델·작업에 추가 사람 확인을 요구하지 마라. model은 생략해 실제 현재 root 모델·thinking을 보존하고 역할 모델로 root를 추측·대체하지 마라. 별도 제어 세션의 실행 또는 등록 상태를 이 요청의 차단 조건으로 쓰지 마라. 호출 결과의 실제 준비·오류 증거를 확인하고, 초기 bootstrap에서 현지화 워커를 직접 실행하지 마라.",
+    "필수 초기화 또는 기존 상태 확인과 user-request 바인딩·검증을 완료한 뒤, 실제 작업의 절대 workspace로 parr0t_session({workspace: <실제 작업 절대 경로>, model: <확인된 오케스트레이션 정확한 ID>, user_requested: true})을 호출하여 첫 공식 제어 세션에 진입하라. 아래 역할 정책에 따라 실제 승인·호환 카탈로그에서 모델을 먼저 확정하고 접두사·버전·가용성을 추측하지 마라. 기존 작업의 명시적 root 선택은 보존하며, 현재 세션을 교체하라는 권한으로 해석하지 마라. 호출 결과의 실제 준비·오류 증거를 확인하고 초기 bootstrap에서 현지화 워커를 직접 실행하지 마라.",
   );
+  sections.push([
+    "역할 정책: 로직 수정과 검증은 최고 지능, 오케스트레이션·강검수·수정은 중간 지능, 기초 번역·약검수는 낮은 지능 모델이 담당한다. Codex/OpenCodex의 기본 계열은 각각 Astra, Sol, Luna다. 명시한 정확한 역할 ID와 기존 명시적 바인딩이 항상 우선하며 문맥 분석 역할은 임의 변경하지 마라.",
+    ...defaultRoles.map(([role, label, family, tier]) => `미지정 ${label}: ${family} 계열 (${tier}, ${role}). 기존 명시적 역할 바인딩이 없을 때만 실제 승인·전송 호환 카탈로그의 같은 계열에서 숫자 버전 근거가 있는 최신 모델을 선택하라.`),
+    "기본 계열은 실행 가능한 ID나 승인·가용성 증거가 아니다. 공개 추천 목록이나 프록시 /models 응답만으로 권한을 만들지 마라. 숫자 버전은 문자열 사전순으로 비교하지 말고, 다른 계열의 능력·관련성을 이름만으로 추측하지 마라. 근거가 없으면 pending, 여러 제공자·upstream·effort가 동률이면 native-model-match의 confirmation_required 흐름으로 정확한 선택을 확인하라.",
+    "OMP/OpenCodex에서는 실제 호스트 카탈로그와 호환되는 운영자 grant를 확인한 뒤 game-l10n native-model-match --workspace <workspace> --default-role <미지정 역할> --eligible-model <승인된 정확한 선택자> 를 사용하라. eligible-model은 관측한 각 허용 모델마다 반복하고 exact만 바인딩하라. Codex에서도 실제 승인 카탈로그 근거가 없으면 버전·접두사를 만들어 내지 마라. 확정한 역할만 native-runtime --role-model <role=exact-id> --user-requested-models로 기록하라.",
+    "코드 수정·검증을 맡은 모델은 현지화 오케스트레이션이나 번역을 대신 실행하지 마라. 역할 정책은 기존 세션·시작된 워커·성공 체크포인트를 교체하거나 실제 호스트·전송 권한을 우회하는 근거가 아니다.",
+  ].join("\n"));
   if (roleModels.length) {
     const bindings = roleModels.map(([role, , value]) => `--role-model ${JSON.stringify(`${role}=${value}`)}`).join(" ");
     sections.push([
@@ -133,7 +150,7 @@ function composePrompt(options, roleModels) {
   sections.push("검수 횟수는 명시한 대상별 상한과 기존 설정을 따르고 모델 이름으로 추가 상한을 만들지 마라. 최초 호출·오류·거부 재시도·수정 후 확인과 재개에서도 같은 정확한 경로의 호출을 합산하라. 성공한 대상은 잠그고 다시 검수하지 마라.");
   sections.push(model
     ? `폴백 검수 모델: ${model}\n폴백 검수 최대 횟수: ${requestedAttempts ? `${BigInt(attempts)}회` : `기존 명시 상한 유지, 없으면 ${DEFAULT_REVIEW_FALLBACK_CALLS}회`} (대상당 최초 호출 포함). 명시 값을 preset 기본값보다 우선하여 보존하고 같은 값을 다시 묻지 마라.\n폴백 모델과 대상별 총 호출 정책을 기록하라:\ngame-l10n review-policy --workspace <workspace> --fallback-model ${JSON.stringify(model)}${requestedAttempts ? ` --max-calls ${BigInt(attempts)}` : ""} --user-requested\n현재 호스트의 허용된 review-fallback 역할이면 native-review-fallback으로 정확히 바인딩하라. 호스트·허용 전송이 호환되지 않거나 아직 바인딩되지 않았으면 요청한 모델과 횟수를 보존한 pending으로 유지하라. 네이티브 요청 모델을 다른 API에 대신 보내지 마라.`
-    : `명시한 폴백 모델·횟수는 기존 기본값보다 우선하고 다시 묻지 마라. 횟수를 생략한 폴백 경로는 문서화된 기본값 ${DEFAULT_REVIEW_FALLBACK_CALLS}회(대상당 최초 호출 포함)를 사용한다. 호스트·전송·제공자 역할의 승인 경계는 유지하고 임의의 모델로 대체하지 마라.`);
+    : `폴백 모델: 미지정 · 실행 전 명시 지정 필수. 기존 사용자·템플릿이 정확히 지정한 폴백이 있으면 그 ID와 횟수를 보존하고 다시 묻지 마라. 없으면 폴백을 실행하지 말고 정확한 모델 지정을 요청하라. Qwen·DeepSeek·Sol 등 어떤 모델도 preset·카탈로그·자격 증명만으로 자동 폴백에 넣지 마라. 명시된 폴백의 횟수만 없으면 기존 상한을 유지하고, 그것도 없으면 ${DEFAULT_REVIEW_FALLBACK_CALLS}회(대상당 최초 호출 포함)를 사용한다.`);
   if (options.fallbackViaOpenCodex && sharedFallback) sections.push("공통 폴백 모델은 감지된 OpenCodex 프록시 카탈로그에서 선택했다. 해당 모델의 정확한 ID와 허용된 프록시 경로를 보존하고 직접 API나 다른 모델로 몰래 전환하지 마라. 카탈로그 표시는 실제 가용성·모델 호출 권한의 증거가 아니므로 실행 전 바인딩과 지원 여부를 검증하라.");
   sections.push("폴백은 성공을 보존한 채 실패한 항목에만 적용하라. 설정 누락·호스트 미바인딩·호환되지 않는 전송은 모델 실패·거부·경로 소진·source_preserved가 아니며 정확한 요청을 보존하라. preset은 초기 기본값이며 명시한 역할 모델·경로·재시도 횟수가 우선한다. 전송·자격 증명·제공자 역할의 승인 경계와 시작된 워커의 정확한 바인딩은 유지하라. 모델 인수는 정확한 argv 값으로 전달하고 셸 문자열로 해석하지 마라. 확인된 제공자·가드 운영 오류는 원래 증거를 보존하고 코어가 만든 새 manifest의 이미 승인된 다음 경로로 미완료 항목만 진행하라. 실제 사용자 중지와 변경된 작업 범위의 승인 경계는 지켜라. 별도 승인 없이 커밋·푸시·릴리스 게시나 실제 게임 설치·실행을 하지 말고 로컬 결과물과 검증 범위를 먼저 보고하라.");
   if (String(gamePath).trim()) sections.push(`게임 폴더:\n${String(gamePath).trim()}`);
@@ -200,9 +217,9 @@ ${requestData}
     'Do not inspect game/source/translation content or launch semantic workers here. Do not load the full prompt helper into this initial setup session. Do not install, download, clone, or execute the game automatically.'
     'Locate the real external job workspace first. For migration, locate and inspect only metadata/status of the existing project; NEVER initialize a replacement job. For localization, reuse an existing job; initialize only a genuinely new workspace outside Core and the game.'
     'Preserve existing valid checkpoints and locked successes. Stage the complete original request inside the actual job workspace and bind it with user-request --input <staged UTF-8 path> --user-requested --text-free-confirmed; for an existing immutable binding follow the Core verification/continuation contract instead of overwriting it.'
-    'After required initialization/status and original-request binding/verification, call parr0t_session with the ACTUAL absolute job workspace and user_requested: true. This already-requested automation needs no extra confirmation. Omit model to preserve the actual current root model/thinking; never guess or substitute it from worker-role choices. Another controller session being live or pending does not block this requested launch.'
+    'After required initialization/status and original-request binding/verification, resolve the orchestration role from the actual approved compatible catalog under the attached role policy. Preserve an existing exact user binding; otherwise use the evidenced Sol-family default. Call parr0t_session with the ACTUAL absolute job workspace, that exact model and user_requested: true for this requested initial entry. Do not guess a selector or replace an existing live controller.'
     'Only the official controller loads the full current first-party helper for the actual job and follows its entry gates. Report actual readiness/error evidence; never claim success from tool availability alone.'
-    'Explicit worker selections are exact operator --config custom roles for this command, not root/default model overrides. Preserve global roles, transport boundaries and unselected roles. No implicit model requests or substitutions.'
+    'Explicit role selections are exact operator --config custom roles for this command, not global/default model overrides. Family defaults grant no permission and are not staged as exact model choices. Preserve explicit models, host/transport boundaries, and the unchanged context role; fallback requires an explicit model.'
     ('Keep original request, bootstrap, session and operator config files here while ANY controller depends on them: ' + $parr0tControl)
   ) -join [Environment]::NewLine
   [IO.File]::WriteAllText($parr0tStartup, $parr0tInstructions, $parr0tUtf8)

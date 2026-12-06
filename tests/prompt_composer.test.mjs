@@ -86,6 +86,7 @@ test("role models, tier limits and requested images combine while disabled conte
 
 test("explicit models produce exact role override and fallback policy commands in either operation", () => {
   const options = {
+    logicModel: "fixture/code@exact:high", orchestrationModel: "fixture/control:medium",
     baseModel: "fixture/translator@fixture-route:low",
     triageModel: "fixture/triager:medium",
     strongModel: "fixture/strong@fixture-route:high",
@@ -97,6 +98,8 @@ test("explicit models produce exact role override and fallback policy commands i
     const prompt = buildPrompt({ ...options, operation, repositoryUrl: "https://example.test/fixture.git" });
     assert.deepEqual(commandArgs(prompt, "native-runtime"), [
       "--workspace", "<workspace>", "--host", "<current-native-host>",
+      "--role-model", `logic=${options.logicModel}`,
+      "--role-model", `orchestration=${options.orchestrationModel}`,
       "--role-model", `translation=${options.baseModel}`,
       "--role-model", `triage=${options.triageModel}`,
       "--role-model", `strong-review=${options.strongModel}`,
@@ -114,7 +117,7 @@ test("explicit models produce exact role override and fallback policy commands i
 });
 
 test("sparse role selections never fill unspecified roles with preset defaults", () => {
-  for (const [option, role] of [["baseModel", "translation"], ["triageModel", "triage"], ["strongModel", "strong-review"], ["rewriteModel", "rewrite"], ["contextModel", "context"]]) {
+  for (const [option, role] of [["logicModel", "logic"], ["orchestrationModel", "orchestration"], ["baseModel", "translation"], ["triageModel", "triage"], ["strongModel", "strong-review"], ["rewriteModel", "rewrite"], ["contextModel", "context"]]) {
     const prompt = buildPrompt({ [option]: "  fixture/selected@fixture-route:high  " });
     assert.deepEqual(commandArgs(prompt, "native-runtime"), [
       "--workspace", "<workspace>", "--host", "<current-native-host>", "--role-model", `${role}=fixture/selected@fixture-route:high`, "--user-requested-models",
@@ -125,15 +128,22 @@ test("sparse role selections never fill unspecified roles with preset defaults",
     const prompt = buildPrompt(options);
     assert.ok(!prompt.split("\n").some(line => /^game-l10n (?:native-runtime|review-policy) /.test(line)));
   }
+  const defaults = buildPrompt({});
+  for (const [label, family] of [["로직 수정·검증", "Astra"], ["오케스트레이션", "Sol"], ["기초 번역", "Luna"], ["약검수", "Luna"], ["강검수", "Sol"], ["수정", "Sol"]]) {
+    assert.ok(defaults.includes(`미지정 ${label}: ${family} 계열`));
+  }
+  assert.ok(defaults.includes("폴백 모델: 미지정 · 실행 전 명시 지정 필수"));
+  assert.ok(!buildPrompt({ logicModel: "fixture/explicit-code" }).includes("미지정 로직 수정·검증:"));
+  assert.ok(!buildPrompt({ rewriteModel: "fixture/explicit-editor" }).includes("미지정 수정:"));
 });
 
-test("a shared fallback supplies translation, review, and rewrite without changing primary models", () => {
+test("a shared fallback supplies only translation and review without replacing the Sol correction default", () => {
   const model = "fixture/fallback@fixture-proxy:high";
   const prompt = buildPrompt({ fallbackModel: model, fallbackAttempts: "4", fallbackViaOpenCodex: true,
     analyzeContext: false, contextModel: "fixture/stale-context" });
   assert.deepEqual(commandArgs(prompt, "native-runtime"), [
     "--workspace", "<workspace>", "--host", "<current-native-host>",
-    "--role-model", `rewrite=${model}`, "--role-model", `translation-fallback=${model}`,
+    "--role-model", `translation-fallback=${model}`,
     "--role-model", `review-fallback=${model}`, "--user-requested-models",
   ]);
   assert.deepEqual(commandArgs(prompt, "review-policy"), [
@@ -190,7 +200,7 @@ test("OMP setup binds the actual job before official entry and migration never r
   const prompt = buildPrompt({ host: "omp", baseModel: "fixture/base@route:high" });
   assert.equal(commandArgs(prompt, "native-runtime")[3], "omp");
   assert.ok(prompt.includes("user-request 바인딩·검증을 완료한 뒤"));
-  assert.ok(prompt.includes("parr0t_session({workspace: <실제 작업 절대 경로>, user_requested: true})"));
+  assert.ok(prompt.includes("model: <확인된 오케스트레이션 정확한 ID>"));
   assert.ok(prompt.includes("일반 bootstrap의 존재는 현지화 통신 정책의 강제나 워커 격리 증거가 아니다"));
   const migration = buildPrompt({ host: "omp", operation: "migrate", repositoryUrl: "https://example.test/project.git" });
   assert.ok(migration.includes("기존 프로젝트 위에 init-workspace를 실행하거나"));
@@ -290,6 +300,7 @@ test("PowerShell delivers long Unicode and hostile field text losslessly through
 
 test("PowerShell stages exact selected models as additive command-scoped operator roles", windowsShell, t => {
   const selections = {
+    logicModel: "fixture/code:high", orchestrationModel: "fixture/control@route:medium",
     baseModel: "fixture/base@route:low", triageModel: "fixture/triage:medium",
     strongModel: "fixture/strong@route:high", rewriteModel: "공급자/수정(버전)+모델@경로:high",
     fallbackModel: "fixture/fallback@route:high", fallbackAttempts: "7",
@@ -303,6 +314,7 @@ test("PowerShell stages exact selected models as additive command-scoped operato
   const bySlot = Object.fromEntries(Object.entries(roles).map(([key, value]) =>
     [key.replace(/^parr0t_requested_[0-9a-f]{32}_/, ""), value]));
   assert.deepEqual(bySlot, {
+    logic: selections.logicModel, orchestration: selections.orchestrationModel,
     translation: selections.baseModel, triage: selections.triageModel,
     strong_review: selections.strongModel, rewrite: selections.rewriteModel,
     translation_fallback: selections.fallbackModel, review_fallback: selections.fallbackModel,

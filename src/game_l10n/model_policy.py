@@ -8,11 +8,14 @@ from typing import Any
 from .errors import ConfigurationError
 
 NATIVE_ROLE_ROUTES = {
+    "logic": "native-logic",
+    "orchestration": "native-orchestration",
     "translation": "native-translation",
     "translation-fallback": "native-translation-fallback",
     "triage": "native-triage",
     "strong-review": "native-strong-review",
     "context": "native-context",
+    "context-fallback": "native-context-fallback",
     "review-fallback": "native-review-fallback",
     "rewrite": "native-rewrite",
 }
@@ -23,6 +26,17 @@ _ROLE_SLOTS = {
     "context": ("context_analyzers", 0),
     "review-fallback": ("reviewers", 1),
     "rewrite": ("rewriters", 0),
+}
+
+# Family preferences are not executable selectors or host permission grants.
+# Context and fallback intentionally have no inferred default here.
+NATIVE_ROLE_FAMILIES = {
+    "logic": "astra",
+    "orchestration": "sol",
+    "translation": "luna",
+    "triage": "luna",
+    "strong-review": "sol",
+    "rewrite": "sol",
 }
 
 
@@ -98,6 +112,9 @@ def apply_native_role_models(config: dict[str, Any], models: dict[str, str]) -> 
     updated = deepcopy(config)
     routing = updated["routing"]
     for role in models:
+        if role in {"logic", "orchestration", "context-fallback"}:
+            # Control/code roles do not alter semantic queues; context fallback is explicit recovery only.
+            continue
         if role == "translation-fallback":
             key = "translators"
             routes = routing.get(key, [])

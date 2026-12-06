@@ -305,8 +305,12 @@ def historical_impact_results(repo: Path, state: Path, plans: list[dict]) -> dic
     prior_main = report.get("main_commit")
     if not isinstance(prior_main, str):
         return {}
-    current_runner = validation_runner_digest(repo, plans[0]["main_commit"])
-    if current_runner is None or validation_runner_digest(repo, prior_main) != current_runner:
+    try:
+        current_runner = validation_runner_digest(repo, plans[0]["main_commit"])
+        prior_runner = validation_runner_digest(repo, prior_main)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return {}
+    if current_runner is None or prior_runner != current_runner:
         return {}
     prior = {row.get("ref"): row for row in report["branches"] if isinstance(row, dict)}
     promoted: dict[str, dict] = {}
@@ -336,7 +340,9 @@ def historical_impact_results(repo: Path, state: Path, plans: list[dict]) -> dic
     return promoted
 
 
-def plan_branches(repo: Path, main_ref: str, refs: list[str] | None = None) -> list[dict]:
+def plan_branches(
+    repo: Path, main_ref: str, refs: list[str] | None = None, *, orphan_base: str | None = None,
+) -> list[dict]:
     # Resolve all refs once. Every later operation uses immutable commit IDs.
     inventory = {}
     output = git(repo, "for-each-ref", "--format=%(refname)%09%(objectname)%09%(symref)",
@@ -346,6 +352,10 @@ def plan_branches(repo: Path, main_ref: str, refs: list[str] | None = None) -> l
         if not symbolic:
             inventory[name] = commit
     main_commit = git(repo, "rev-parse", "--verify", f"{main_ref}^{{commit}}").decode().strip()
+    orphan_base_commit = (
+        git(repo, "rev-parse", "--verify", f"{orphan_base}^{{commit}}").decode().strip()
+        if orphan_base else None
+    )
     selected = refs if refs is not None else [name for name in inventory if name.startswith("refs/remotes/origin/")]
     pinned = [(main_ref, main_commit)]
     for ref in selected:
@@ -362,11 +372,18 @@ def plan_branches(repo: Path, main_ref: str, refs: list[str] | None = None) -> l
     for ref, commit in pinned:
         sdk = ref.rsplit("/", 1)[-1].startswith("sdk-")
         files = read_tree(commit)
+        orphan_merge_base = False
         if commit == main_commit:
             base, overrides, additions = main_commit, [], []
             owned = main_files.keys()
         else:
-            base = git(repo, "merge-base", main_commit, commit).decode().strip()
+            try:
+                base = git(repo, "merge-base", main_commit, commit).decode().strip()
+            except ValueError:
+                if orphan_base_commit is None:
+                    raise
+                base = orphan_base_commit
+                orphan_merge_base = True
             base_files = read_tree(base)
             changed = {path for path in files.keys() | base_files.keys() if files.get(path) != base_files.get(path)}
             owned = main_files.keys() | base_files.keys()
@@ -391,6 +408,7 @@ def plan_branches(repo: Path, main_ref: str, refs: list[str] | None = None) -> l
         )
         plans.append({
             "ref": ref, "commit": commit, "main_commit": main_commit, "merge_base": base,
+            "orphan_merge_base": orphan_merge_base,
             "sdk": sdk, "core_overrides": overrides,
             "core_current": all(files.get(path) == main_files.get(path) for path in owned),
             "snapshot_kind": ("latest_core_with_sdk" if sdk else "latest_core_with_branch") if overlay else "branch_tree",
@@ -465,41 +483,62 @@ def validator_digest() -> str:
 
 
 def provision_requirements(repo: Path, state: Path, plan: dict, python: str, *, retry_failed: bool = False,
-                           reuse_states: list[Path] | None = None) -> tuple[list[Path], str]:
-    """Install one branch's declared Python test requirements outside Git."""
+                           reuse_states: list[Path] | None = None, allow_install: bool = True) -> tuple[list[Path], str]:
+    """Reuse an exact dependency tree, installing only when permitted."""
     requirements = plan.get("validation_requirements", [])
     if not requirements:
         return [], "none"
+    state = state.resolve()
     python_identity = subprocess.run(
         [python, "-c", "import json,sys;print(json.dumps([sys.executable,sys.version]))"],
         capture_output=True, check=True, text=True, shell=False,
     ).stdout
     key = digest(["parr0t.branch-dependencies.v1", requirements, python_identity])
     target = state / "dependencies" / key
-    marker = target / ".parr0t-dependencies.json"
-    failure_marker = state / "dependency-failures" / f"{key}.json"
+    locator = state / "dependency-origins" / f"{key}.path"
+    expected = {
+        "schema": "parr0t.branch-dependencies.v1",
+        "key": key,
+        "requirements": requirements,
+        "python": python_identity.strip(),
+    }
+    origins = [target, *(root.resolve() / "dependencies" / key for root in reuse_states or [])]
+    registered = None
     try:
-        evidence = json.loads(marker.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        evidence = None
-    if isinstance(evidence, dict) and evidence.get("key") == key:
-        current_content = dependency_tree_digest(target)
+        candidate = Path(locator.read_text(encoding="utf-8"))
+        if (candidate.is_absolute() and candidate.name == key and candidate.parent.name == "dependencies"
+                and candidate.resolve() == candidate):
+            registered = candidate
+            origins.append(candidate)
+    except FileNotFoundError:
+        pass
+    for origin in dict.fromkeys(origins):
+        marker = origin / ".parr0t-dependencies.json"
+        try:
+            evidence = json.loads(marker.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            continue
+        except ValueError:
+            raise ValueError("E_BRANCH_DEPENDENCY_STATE_UNTRUSTED") from None
+        if (origin.resolve() != origin or marker.is_symlink() or not isinstance(evidence, dict)
+                or any(evidence.get(field) != value for field, value in expected.items())):
+            raise ValueError("E_BRANCH_DEPENDENCY_STATE_UNTRUSTED")
+        current_content = dependency_tree_digest(origin)
         if evidence.get("content_digest") != current_content:
             raise ValueError("E_BRANCH_DEPENDENCY_STATE_CHANGED")
-        return [target], digest([key, current_content])
-    for reuse_state in reuse_states or []:
-        reused = reuse_state.resolve() / "dependencies" / key
-        reused_marker = reused / ".parr0t-dependencies.json"
-        try:
-            reused_evidence = json.loads(reused_marker.read_text(encoding="utf-8"))
-        except (OSError, ValueError, json.JSONDecodeError):
-            continue
-        if not isinstance(reused_evidence, dict) or reused_evidence.get("key") != key:
-            continue
-        current_content = dependency_tree_digest(reused)
-        if reused_evidence.get("content_digest") != current_content:
-            raise ValueError("E_BRANCH_DEPENDENCY_STATE_CHANGED")
-        return [reused], digest([key, current_content])
+        if origin != target and origin != registered:
+            locator.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(dir=locator.parent, delete=False, mode="w", encoding="utf-8") as handle:
+                temporary_locator = Path(handle.name)
+                handle.write(str(origin))
+            try:
+                temporary_locator.replace(locator)
+            finally:
+                temporary_locator.unlink(missing_ok=True)
+        return [origin], digest([key, current_content])
+    if not allow_install:
+        raise ValueError("E_BRANCH_DEPENDENCIES_NOT_PROVISIONED")
+    failure_marker = state / "dependency-failures" / f"{key}.json"
     if not retry_failed:
         try:
             failure = json.loads(failure_marker.read_text(encoding="utf-8"))
@@ -556,11 +595,7 @@ def provision_requirements(repo: Path, state: Path, plan: dict, python: str, *, 
     content_digest = dependency_tree_digest(staging)
     staging_marker = staging / ".parr0t-dependencies.json"
     staging_marker.write_text(json.dumps({
-        "schema": "parr0t.branch-dependencies.v1",
-        "key": key,
-        "content_digest": content_digest,
-        "requirements": requirements,
-        "python": python_identity.strip(),
+        **expected, "content_digest": content_digest,
     }, indent=2) + "\n", encoding="utf-8")
     target.parent.mkdir(parents=True, exist_ok=True)
     staging.replace(target)
@@ -732,7 +767,8 @@ def run_checks(snapshot: Path, python: str, sdk: bool, log: Path,
 def audit_branches(repo: Path, state: Path, *, main_ref: str = "origin/main", refs: list[str] | None = None,
                    python: str = sys.executable, environment_key: str = "", jobs: int = DEFAULT_VALIDATION_JOBS, force: bool = False,
                    pinned_plans: list[dict] | None = None,
-                   provision_dependencies: bool = False, cache_dir: Path | None = None) -> dict:
+                   provision_dependencies: bool = False, cache_dir: Path | None = None,
+                   orphan_base: str | None = None) -> dict:
     repo, state = repo.resolve(), state.resolve()
     if state.is_relative_to(repo):
         raise ValueError("Audit state must be outside the repository")
@@ -767,7 +803,7 @@ def audit_branches(repo: Path, state: Path, *, main_ref: str = "origin/main", re
     validators = validator_digest()
     environment = environment_digest(python, environment_key)
     runtime = runtime_digest(python)
-    plans = plan_branches(repo, main_ref, refs) if pinned_plans is None else pinned_plans
+    plans = plan_branches(repo, main_ref, refs, orphan_base=orphan_base) if pinned_plans is None else pinned_plans
     history_state = state if (state / "last-report.json").is_file() else cache_state
     historical_cached = historical_impact_results(repo, history_state, plans) if not force else {}
     dependency_bindings: dict[str, tuple[list[Path], str]] = {}
@@ -809,14 +845,12 @@ def audit_branches(repo: Path, state: Path, *, main_ref: str = "origin/main", re
                 "E_BRANCH_EXTERNAL_TOOL_MISSING:" + ",".join(missing_environment_files)
             )
             paths, package_key = [], "missing-external-tool"
-        elif plan.get("validation_requirements") and not provision_dependencies:
-            dependency_errors[plan["content_digest"]] = "E_BRANCH_DEPENDENCIES_NOT_PROVISIONED"
-            paths, package_key = [], "not-provisioned"
-        elif provision_dependencies and plan.get("validation_requirements"):
+        elif plan.get("validation_requirements"):
             try:
                 paths, package_key = provision_requirements(
                     repo, cache_state, plan, python, retry_failed=force,
                     reuse_states=([state] if state != cache_state else []),
+                    allow_install=provision_dependencies,
                 )
             except (OSError, ValueError, subprocess.SubprocessError) as error:
                 dependency_errors[plan["content_digest"]] = str(error)
@@ -972,12 +1006,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--jobs", type=int, choices=range(1, 9), default=DEFAULT_VALIDATION_JOBS)
     parser.add_argument("--force", action="store_true", help="Ignore previous passing validation")
     parser.add_argument("--provision-dependencies", action="store_true",
-                        help="Install required branch-declared Python test dependencies into the external state directory")
+                        help="Allow installing missing declared environments; exact cached environments are reused without this flag")
+    parser.add_argument("--orphan-base", help="Explicit 3-way merge base commit for orphan snapshot branches")
     args = parser.parse_args(argv)
     cache_dir = args.cache_dir or default_cache_dir(args.repo)
     report = audit_branches(args.repo, args.state_dir, main_ref=args.main_ref, refs=args.ref,
                             python=args.python, environment_key=args.environment_key, jobs=args.jobs, force=args.force,
-                            provision_dependencies=args.provision_dependencies, cache_dir=cache_dir)
+                            provision_dependencies=args.provision_dependencies, cache_dir=cache_dir,
+                            orphan_base=args.orphan_base)
     print(json.dumps(report, indent=2))
     return 0 if report["checks_passed"] and report["all_compatible"] else 1
 

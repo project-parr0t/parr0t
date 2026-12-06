@@ -19,9 +19,10 @@ def load_dataclass_list(path: Path, cls: type) -> list[Any]:
     return [cls(**{key: value for key, value in row.items() if key in allowed}) for row in payload]
 
 
-def read_segments(path: Path) -> list[Segment]:
+def read_segments(path: Path, *, context_provenance: dict | None = None) -> list[Segment]:
     suffix = path.suffix.lower()
     corrected_scope = False
+    preserve_adjacency = False
     if suffix == ".jsonl":
         def rows() -> Iterable[dict[str, object]]:
             with path.open("r", encoding="utf-8-sig") as handle:
@@ -35,6 +36,14 @@ def read_segments(path: Path) -> list[Segment]:
     elif suffix == ".json":
         payload = json.loads(path.read_text(encoding="utf-8-sig"))
         raw_rows = payload["segments"] if isinstance(payload, dict) else payload
+        preserve_adjacency = (
+            isinstance(payload, dict)
+            and payload.get("schema") in {
+                "parr0t.context-qualified-workset.v1", "parr0t.native-review-queue.v1",
+                "parr0t.source-inventory.v1",
+            }
+            and payload.get("adjacency") == "bound"
+        )
         if isinstance(payload, dict) and payload.get("schema") == "parr0t.source-inventory.v1":
             raw_rows, correction = inventory_scope(payload, path)
             corrected_scope = correction is not None
@@ -72,11 +81,22 @@ def read_segments(path: Path) -> list[Segment]:
                 source=source,
                 speaker=str(row.get("speaker", "") or ""),
                 scene=str(row.get("scene", "") or ""),
-                previous="" if corrected_scope else str(row.get("previous", "") or ""),
-                next="" if corrected_scope else str(row.get("next", "") or ""),
+                previous="" if corrected_scope and not preserve_adjacency else str(row.get("previous", "") or ""),
+                next="" if corrected_scope and not preserve_adjacency else str(row.get("next", "") or ""),
                 metadata=metadata,
             )
         )
+        if context_provenance is not None:
+            context_provenance[segment_id] = {
+                "scope": "corrected_inventory" if corrected_scope else "source_records",
+                **{name: ("serialized_bound" if preserve_adjacency else
+                          "scope_rebuilt" if corrected_scope else
+                          "serialized_explicit" if getattr(segments[-1], name) else
+                          "serialized_empty" if name in row else "absent")
+                   for name in ("previous", "next")},
+            }
+    if preserve_adjacency:
+        return segments
     for index, segment in enumerate(segments):
         previous = segment.previous
         following = segment.next
@@ -86,6 +106,12 @@ def read_segments(path: Path) -> list[Segment]:
             following = segments[index + 1].source
         if previous != segment.previous or following != segment.next:
             segments[index] = replace(segment, previous=previous, next=following)
+        if context_provenance is not None:
+            provenance = context_provenance[segment.id]
+            if not segment.previous and index > 0:
+                provenance["previous"] = "inferred_record_neighbor"
+            if not segment.next and index + 1 < len(segments):
+                provenance["next"] = "inferred_record_neighbor"
     return segments
 
 

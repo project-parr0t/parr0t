@@ -51,7 +51,7 @@ Path(a.preparation_result).write_text(json.dumps({
 
 
 def ready_image_candidate_fixture(test_case):
-    fixture = ExtractorPreparationTests('test_cli_exposes_bound_prepare_and_worker_check')
+    fixture = ExtractorPreparationTests()
     fixture.setUp()
     test_case.addCleanup(fixture.doCleanups)
 

@@ -1405,12 +1405,11 @@ def _sealed_incomplete_output_targets(
     work_dir: Path, state_dir: Path, state: dict[str, Any], source_segments: list[Segment],
 ) -> list[str]:
     from .native_pass import (
-        OPERATIONAL_RESULT_ISSUES, _imported_native_waves, _load_task_manifest,
+        REPAIRABLE_WORKER_OUTPUT_ISSUES, _imported_native_waves, _load_task_manifest,
         _manifest_shard_path, _native_control_plan_fingerprint, _validate_manifest_task_file,
         _validated_native_wave_relay_receipt, _wave_receipt_path,
     )
 
-    repair_issues = OPERATIONAL_RESULT_ISSUES - {"worker_not_started", "worker_interrupted"}
     pending = {
         target: binding for target, binding in state.get("target_progress", {}).items()
         if binding["action"] == "repair_native_runtime"
@@ -1447,7 +1446,7 @@ def _sealed_incomplete_output_targets(
             for row in _read_jsonl(work_dir / event["result_artifact"], expected_sha256=event["result_sha256"])
             if row["target_id"] in eligible and row.get("status") == "error"
             and row.get("provider") == "native-control" and len(row.get("issues", [])) == 1
-            and row["issues"][0] in repair_issues
+            and row["issues"][0] in REPAIRABLE_WORKER_OUTPUT_ISSUES
         }
         if not failures:
             continue

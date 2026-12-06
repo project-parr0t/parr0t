@@ -318,3 +318,47 @@ class BranchUpdateTests(unittest.TestCase):
                 local_ref(name)
         self.assertEqual(local_ref("sdk-fixture-1.0"), "refs/heads/sdk-fixture-1.0")
         self.assertEqual(local_ref("fix/fixture-topic"), "refs/heads/fix/fixture-topic")
+
+    def test_orphan_snapshot_branch_updates_with_explicit_orphan_base_and_fails_without_it(self) -> None:
+        base_core = self.git("rev-parse", "main~1")
+        self.git("checkout", "--orphan", "sdk-orphan-1.0", base_core)
+        self.write("adapter.py", "# orphan adapter\n")
+        self.commit("Orphan snapshot")
+        self.git("switch", "main")
+        with self.assertRaises(ValueError):
+            plan_updates(self.repo, self.root / "orphan-fail", main_ref="main", refs=["refs/heads/sdk-orphan-1.0"])
+        with patch("scripts.update_branches.audit_branches", side_effect=self.proof):
+            report = plan_updates(
+                self.repo, self.root / "orphan-ok", main_ref="main",
+                refs=["refs/heads/sdk-orphan-1.0"], orphan_base=base_core,
+            )
+        row = report["branches"][0]
+        self.assertTrue(row["orphan_merge_base"])
+        self.assertEqual(row["action"], "update_ready")
+        expected_tree = row["merge_tree"]
+        result = apply_updates(self.repo, report)
+        self.assertEqual(result["applied"], 1)
+        self.assertEqual(self.git("rev-parse", "sdk-orphan-1.0^{tree}"), expected_tree)
+        self.assertEqual(len(self.git("rev-list", "--parents", "-n", "1", "sdk-orphan-1.0").split()), 3)
+        self.assertEqual(self.git("show", "sdk-orphan-1.0:adapter.py"), "# orphan adapter")
+        self.assertEqual(self.git("show", "sdk-orphan-1.0:core.py"), "# newer core")
+        with patch("scripts.update_branches.audit_branches") as validator:
+            next_run = plan_updates(
+                self.repo, self.root / "orphan-after", main_ref="main",
+                refs=["refs/heads/sdk-orphan-1.0"],
+            )
+            validator.assert_not_called()
+        self.assertEqual(next_run["branches"][0]["action"], "skip_up_to_date")
+
+    def test_historical_impact_results_ignores_unreachable_prior_main(self) -> None:
+        import json
+        from scripts.check_branches import historical_impact_results, plan_branches
+
+        state = self.root / "hist-state"
+        state.mkdir()
+        (state / "last-report.json").write_text(
+            json.dumps({"main_commit": "0" * 40, "branches": []}),
+            encoding="utf-8",
+        )
+        plans = plan_branches(self.repo, "main", ["refs/heads/sdk-fixture-1.0"])
+        self.assertEqual(historical_impact_results(self.repo, state, plans), {})

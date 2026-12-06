@@ -71,6 +71,8 @@ def _inventory_source_fingerprint(payload: dict[str, Any]) -> str:
     identity = {key: payload[key] for key in (
         "schema", "method", "implementation_fingerprint", "coverage", "segments"
     )}
+    if "adjacency" in payload:
+        identity["adjacency"] = payload["adjacency"]
     coverage = identity["coverage"]
     if "extraction_evidence" in coverage:
         identity["coverage"] = {key: value for key, value in coverage.items() if key != "extraction_evidence"}
@@ -101,6 +103,7 @@ def inventory_scope(
     payload: dict[str, Any], path: Path | None = None,
     *, defer_projection_constraints: bool = False,
     _basis_cache: dict[Path, _BasisSnapshot] | None = None,
+    _projection_errors: dict[tuple[str, str], int] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
     """Separate active display targets from retained canonical occurrence history.
 
@@ -204,20 +207,19 @@ def inventory_scope(
         original = snapshot.payload
         original_rows = snapshot.rows
         basis_fingerprint = snapshot.fingerprint
-        canonical_document = (
-            payload.get("method") == original.get("method")
-            and payload.get("implementation_fingerprint") == original.get("implementation_fingerprint")
-        )
-        if canonical_document:
+        # A repaired implementation may keep the same canonical method. It
+        # still has to prove lineage against the unchanged historical basis.
+        if payload.get("method") == original.get("method"):
             positions = {row["id"]: index for index, row in enumerate(rows)}
-            previous_positions: list[int] = []
+            last = -1
             for key, old in original_rows.items():
                 current = current_ids.get(old["id"])
                 if current is None or current["source"] != old["source"] or by_key.get(key) is not current:
                     raise ConfigurationError("E_INVENTORY_SCOPE_CORRECTION_LINEAGE_CONFLICT")
-                previous_positions.append(positions[old["id"]])
-            if previous_positions != sorted(previous_positions):
-                raise ConfigurationError("E_INVENTORY_SCOPE_CORRECTION_LINEAGE_CONFLICT")
+                index = positions[old["id"]]
+                if index <= last:
+                    raise ConfigurationError("E_INVENTORY_SCOPE_CORRECTION_LINEAGE_CONFLICT")
+                last = index
         for key, record in retired.items():
             old = original_rows.get(key)
             if (old is None or old["id"] != record["canonical_id"]
@@ -236,11 +238,8 @@ def inventory_scope(
     for record in retired.values():
         if record["classification"] != "control_storage_with_projection":
             continue
-        if not record["projection_ids"]:
-            projection_constraints += 1
-            continue
-        for projection_id in record["projection_ids"]:
-            candidates = active_bindings.get(projection_id, [])
+        for projection_id in record["projection_ids"] or (None,):
+            candidates = active_bindings.get(projection_id, ()) if projection_id is not None else ()
             projection = candidates[0] if len(candidates) == 1 else None
             metadata = projection.get("metadata", {}) if projection else {}
             if projection is not None:
@@ -254,6 +253,21 @@ def inventory_scope(
                     or metadata.get("display_projection_of") != record["comparison_key"]
                     or metadata.get("display_scope_evidence", {}).get("kind") != "positive_display_binding"):
                 projection_constraints += 1
+                if _projection_errors is not None:
+                    if projection_id is None:
+                        reason = "undeclared"
+                    elif not candidates:
+                        reason = "missing"
+                    elif projection is None:
+                        reason = "ambiguous"
+                    elif metadata.get("display_projection_of") != record["comparison_key"]:
+                        reason = "wrong_origin"
+                    elif metadata.get("storage_role") in _CONTROL_ROLES:
+                        reason = "storage"
+                    else:
+                        reason = "no_display_evidence"
+                    key = record["comparison_key"], reason
+                    _projection_errors[key] = _projection_errors.get(key, 0) + 1
     if projection_constraints and not defer_projection_constraints:
         raise ConfigurationError("E_INVENTORY_SCOPE_PROJECTION_REQUIRED")
     return active, {
