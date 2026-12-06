@@ -464,8 +464,21 @@ class CustomNativeRouteTests(unittest.TestCase):
                      "--pass-kind", "strong_review")
         self.assertFalse((self.root / "replay-primary/manifest.json").exists())
         fallback = "strong-joined/fallback-input.jsonl"
-        self.run_pass(fallback, "fallback", [("fixture", "success", "REWRITE voice")],
-                      kind="review", tier="strong")
+        self.run_pass(
+            fallback,
+            "fallback",
+            [(
+                "fixture",
+                "success",
+                json.dumps({
+                    "verdict": "rewrite",
+                    "issues": ["voice"],
+                    "findings": [{"issue": "voice", "candidate_span": "T", "instruction": "adjust voice"}],
+                }),
+            )],
+            kind="review",
+            tier="strong",
+        )
         self.cli("collect-native-review", "--input", fallback, "--manifest", "fallback/manifest.json",
                  "--output", "fallback-joined", "--tier", "strong")
         rewrite = "fallback-joined/rewrite-input.jsonl"
@@ -477,13 +490,13 @@ class CustomNativeRouteTests(unittest.TestCase):
         self.cli("collect-native-review", "--input", confirmation, "--manifest", "confirm/manifest.json",
                  "--output", "confirmed", "--tier", "strong")
         accepted = read_translation_results(self.root / "confirmed/accepted.json")[0]
-        self.assertEqual(accepted.reviewer, "native-sol")
+        self.assertEqual(accepted.reviewer, "native-qwen")
         self.assertEqual(accepted.text, "REVISED")
         self.assertEqual(accepted.candidate_generation, 2)
         self.assertEqual([(a.stage, a.provider) for a in accepted.attempts], [
             ("review-triage", "native-luna"),
             ("review", "native-sol"), ("review", "native-qwen"),
-            ("review-rewrite", "native-qwen"), ("review", "native-sol")])
+            ("review-rewrite", "native-qwen"), ("review", "native-qwen")])
 
     def test_custom_review_ok_uses_bound_qwen_identity_and_does_not_reopen_accepted_rows(self):
         self.config["routing"]["reviewers"] = ["native-qwen"]

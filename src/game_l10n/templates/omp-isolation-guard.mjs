@@ -3,10 +3,10 @@ import { createHash } from "node:crypto";
 import { accessSync, appendFileSync, closeSync, constants, existsSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import registerFrameworkModeApproval, { checkFrameworkToolCall, recordFrameworkExposure, registerParr0tSession } from "./framework-mode-approval.mjs";
+import registerFrameworkModeApproval, { checkFrameworkToolCall, createDiagnosticAdmission, recordFrameworkExposure, registerParr0tSession } from "./framework-mode-approval.mjs";
 import createNativeRelayLifecycle, { publishHostModels } from "./native-relay-lifecycle.mjs";
 import { deniedCall } from "./omp-prompt-isolation.mjs";
-import { captureOperatorConfigs, observeOperatorPolicy } from "./omp-host-policy.mjs";
+import { captureOperatorConfigs, controlLaunchRoot, observeOperatorPolicy } from "./omp-host-policy.mjs";
 
 const TEMPLATE = fileURLToPath(import.meta.url);
 const GUARD_SHA256 = createHash("sha256").update(readFileSync(TEMPLATE)).digest("hex");
@@ -437,31 +437,8 @@ export default function isolationGuard(pi) {
   };
   registerFrameworkModeApproval(pi, boundWorkspace);
   registerParr0tSession(pi, boundWorkspace);
-  function requireAnalysis(state) {
-    if (state.mode !== "analysis") fail("diagnostic collaboration requires analysis mode", "framework_inactive");
-  }
-  function diagnosticPath(childId) {
-    const key = createHash("sha256").update(`${process.env[SESSION_ENV]}\0${childId}`).digest("hex");
-    return path.join(workspace, ".game-l10n/diagnostics/admissions", `${key}.json`);
-  }
-  function isDiagnosticChild(ctx) {
-    if (typeof ctx.agent.id !== "string" || typeof ctx.agent.parentId !== "string") return false;
-    let record;
-    try { record = JSON.parse(readFileSync(diagnosticPath(ctx.agent.id), "utf8")); }
-    catch (error) { if (error.code === "ENOENT") return false; fail("invalid diagnostic admission", "diagnostic_admission_invalid"); }
-    const keys = ["schema", "session_id", "child_id", "parent_id", "revision"];
-    if (!record || Object.keys(record).length !== keys.length || keys.some(key => !Object.hasOwn(record, key)) || record.schema !== "parr0t.diagnostic-child.v1" || record.session_id !== process.env[SESSION_ENV] || record.child_id !== ctx.agent.id || record.parent_id !== ctx.agent.parentId || !Number.isSafeInteger(record.revision) || record.revision < 1 || record.revision > frameworkState(workspace).revision) fail("invalid diagnostic admission", "diagnostic_admission_invalid");
-    return true;
-  }
-  function admitDiagnosticChild(event, ctx, state) {
-    requireAnalysis(state);
-    if (ctx.agent.kind !== "main" && childRole !== "diagnostic") fail("localization children cannot become diagnostic parents", "framework_inactive");
-    if (event.invocationKind !== "task" || typeof event.spawnKey !== "string" || !event.spawnKey || typeof ctx.agent.id !== "string" || !ctx.agent.id) fail("diagnostic admission needs an actual built-in task child identity", "diagnostic_admission_invalid");
-    const target = diagnosticPath(event.spawnKey);
-    mkdirSync(path.dirname(target), { recursive: true });
-    try { writeFileSync(target, JSON.stringify({ schema: "parr0t.diagnostic-child.v1", session_id: process.env[SESSION_ENV], child_id: event.spawnKey, parent_id: ctx.agent.id, revision: state.revision }), { flag: "wx", mode: 0o600 }); }
-    catch { fail("diagnostic child identity was already admitted or cannot be recorded", "diagnostic_admission_invalid"); }
-  }
+  const diagnosticAdmission = createDiagnosticAdmission({ workspace: () => workspace, session: () => process.env[SESSION_ENV], fail });
+  const { requireAnalysis } = diagnosticAdmission;
   function diagnosticTaskInput(input) {
     const output = taskInput(input, false);
     for (const item of output.tasks ?? [output]) if (item.agent === "seance" || item.sourceSession !== undefined) fail("diagnosis must not inherit private session history");
@@ -509,6 +486,14 @@ export default function isolationGuard(pi) {
       try { current = readFileSync(registrationPath, "utf8"); } catch (error) { if (error.code !== "ENOENT") throw error; }
       const serialized = `${JSON.stringify(registration)}\n`;
       if (current !== serialized) {
+        if (current !== undefined) {
+          let prior;
+          try { prior = JSON.parse(current); } catch { fail("root guard registration is already bound to immutable evidence"); }
+          if (!prior || prior.schema !== SCHEMA || prior.session_id !== sessionId
+              || prior.process_id !== process.pid || prior.guard_sha256 !== GUARD_SHA256) {
+            fail("root guard registration is already bound to immutable evidence");
+          }
+        }
         mkdirSync(path.dirname(registrationPath), { recursive: true });
         const temporary = `${registrationPath}.${process.pid}.tmp`;
         writeFileSync(temporary, serialized, { mode: 0o600 });
@@ -516,8 +501,10 @@ export default function isolationGuard(pi) {
       }
       const launchDirectory = process.env.PARR0T_OMP_CONTROL_DIRECTORY;
       if (launchDirectory) {
-        const directory = resolvedLocal(launchDirectory, workspace);
-        if (path.dirname(directory) !== path.join(workspace, ".game-l10n/omp-control") || !/^[a-f0-9]{32}$/.test(path.basename(directory))) fail("invalid control launch directory");
+        const directory = path.resolve(launchDirectory);
+        if (path.dirname(directory) !== controlLaunchRoot(workspace)
+            || !/^[a-f0-9]{32}$/.test(path.basename(directory))
+            || realpathSync(directory) !== directory) fail("invalid control launch directory");
         if (typeof pi.getAllTools !== "function" || typeof pi.getActiveTools !== "function"
             || !pi.getAllTools().some(tool => tool.name === "parr0t_exec")
             || !pi.getActiveTools().includes("parr0t_exec")) fail("active native process tool unavailable");
@@ -537,7 +524,7 @@ export default function isolationGuard(pi) {
       }
     } else {
       const registration = JSON.parse(readFileSync(isolationPath(workspace), "utf8"));
-      if (childRole === undefined) childRole = isDiagnosticChild(ctx) ? "diagnostic" : "localization";
+      if (childRole === undefined) childRole = diagnosticAdmission.recognizes(ctx, frameworkState(workspace)) ? "diagnostic" : "localization";
       if (registration.schema !== SCHEMA || registration.session_id !== process.env[SESSION_ENV] || (childRole !== "diagnostic" && registration.control_generation !== generation(workspace)) || registration.guard_sha256 !== GUARD_SHA256) fail("root guard registration is absent or stale");
     }
     ready = true;
@@ -641,7 +628,7 @@ export default function isolationGuard(pi) {
     try {
       if (!ready || fatal) fail("guard startup failed");
       const state = frameworkState(workspace);
-      if (state.mode === "analysis") { admitDiagnosticChild(event, ctx, state); return; }
+      if (state.mode === "analysis") { diagnosticAdmission.admit(event, ctx, state, childRole === "diagnostic"); return; }
       if (childRole === "diagnostic") requireAnalysis(state);
       requireLocalization(state);
       if (event.invocationKind !== "task") fail("use built-in task; eval agent/workpool/custom spawns and shared callbacks are forbidden", "spawn_origin_forbidden");

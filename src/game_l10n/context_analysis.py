@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import re
@@ -27,6 +28,27 @@ CONTEXT_STATE_SCHEMA = "parr0t.context-state.v2"
 CONTEXT_PREFLIGHT_POLICY_VERSION = 1
 CONTEXT_PROMPT_CONTRACT_VERSION = 2
 CONTEXT_NESTED_SCHEMA_VERSION = 1
+CONTEXT_DEDUP_POLICY_VERSION = 1
+CONTEXT_DEDUP_WINDOW_DEFAULT = 2
+_CONTEXT_DEDUP_EXCLUDED_META = frozenset(
+    {
+        "file",
+        "location",
+        "source_root_index",
+        "display_binding_id",
+        "inventory_comparison_key",
+        "display_projection_of",
+    }
+)
+_CONTEXT_DEDUP_EXCLUDED_RENDER_APP_FIELDS = frozenset(
+    {
+        "argument_start",
+        "argument_end",
+        "owner_location",
+        "owner_file",
+        "renderer_file",
+    }
+)
 CONTEXT_DISPOSITION_DETERMINISTIC_UI = "deterministic_ui"
 CONTEXT_DISPOSITION_SEMANTIC_REQUIRED = "semantic_required"
 CONTEXT_DISPOSITION_UNCERTAIN_UI = "uncertain_ui"
@@ -499,6 +521,16 @@ def infer_segment_domains(segment: Segment) -> set[str]:
     domains: set[str] = set()
     if segment.speaker or segment.scene or tokens & _NARRATIVE_HINTS:
         domains.add(ContextMode.NARRATIVE.value)
+    elif not _is_structural_ui(segment):
+        src = segment.source or ""
+        meta_loc = f"{segment.metadata.get('file', '')} {segment.metadata.get('context', '')}".casefold()
+        has_dialogue_quotes = ("「" in src or "『" in src) and bool(segment.previous or segment.next)
+        has_rpg_event_ctx = bool(
+            (segment.previous or segment.next)
+            and re.search(r"\b(?:map\d+|commonevent\d*|troop\d*|message|script)\b", meta_loc)
+        )
+        if has_dialogue_quotes or has_rpg_event_ctx:
+            domains.add(ContextMode.NARRATIVE.value)
     if tokens & _FUNCTIONAL_HINTS:
         domains.add(ContextMode.FUNCTIONAL.value)
     if tokens & _KNOWLEDGE_HINTS:
@@ -654,6 +686,264 @@ def semantic_context_segments(
     """Return the exact records that require semantic context analysis."""
 
     return _semantic_context_segments(segments, preflight)
+
+
+def parse_context_dedup_window(raw: Any) -> int:
+    """Strictly validate ``routing.context_dedup_window`` across all entry points."""
+
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0 or raw > 8:
+        raise ValueError("context dedup window must be an integer between 0 and 8")
+    return int(raw)
+
+
+def _dedup_normalized_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
+    """Keep semantic and structural metadata while dropping positional IDs."""
+
+    normalized: dict[str, Any] = {}
+    for key, value in metadata.items():
+        if key in _CONTEXT_DEDUP_EXCLUDED_META:
+            continue
+        if key == "display_scope_evidence" and isinstance(value, dict):
+            normalized[key] = {
+                sub_key: sub_val
+                for sub_key, sub_val in value.items()
+                if sub_key != "evidence_fingerprint"
+            }
+        elif key == "render_application" and isinstance(value, dict):
+            normalized[key] = {
+                sub_key: sub_val
+                for sub_key, sub_val in value.items()
+                if sub_key not in _CONTEXT_DEDUP_EXCLUDED_RENDER_APP_FIELDS
+            }
+        else:
+            normalized[key] = value
+    return normalized
+
+
+def _segment_dedup_row_key(segment: Segment) -> str:
+    return stable_hash(
+        {
+            "source": segment.source,
+            "speaker": segment.speaker,
+            "scene": segment.scene,
+            "domains": sorted(infer_segment_domains(segment)),
+            "disposition": classify_context_disposition(segment)[0],
+            "metadata": _dedup_normalized_metadata(segment.metadata),
+        }
+    )
+
+
+def _segment_dedup_boundary(segment: Segment) -> tuple[str, str, str]:
+    root_idx = segment.metadata.get("source_root_index")
+    return (
+        segment.scene,
+        str(segment.metadata.get("file", "")),
+        "" if root_idx is None else str(root_idx),
+    )
+
+
+def build_context_dedup_plan(
+    segments: list[Segment],
+    *,
+    eligible_ids: set[str] | None = None,
+    window: int = CONTEXT_DEDUP_WINDOW_DEFAULT,
+) -> dict[str, Any]:
+    """Group eligible segments having identical clipped [-window..+window] neighbor keys."""
+
+    if type(window) is not int or window < 0 or window > 8:
+        raise ValueError("context dedup window must be an integer between 0 and 8")
+    eligible_segments = [
+        segment
+        for segment in segments
+        if eligible_ids is None or segment.id in eligible_ids
+    ]
+    source_ids = [segment.id for segment in eligible_segments]
+    if window == 0 or not eligible_segments:
+        return {
+            "policy_version": CONTEXT_DEDUP_POLICY_VERSION,
+            "window": window,
+            "semantic_records": len(eligible_segments),
+            "canonical_records": len(eligible_segments),
+            "deduplicated_records": 0,
+            "canonical_segments": list(eligible_segments),
+            "canonical_to_duplicates": {},
+            "duplicate_to_canonical": {},
+            "source_ids_digest": stable_hash(source_ids),
+            "canonical_ids_digest": stable_hash(source_ids),
+        }
+
+    n = len(segments)
+    row_keys = [_segment_dedup_row_key(segment) for segment in segments]
+    boundaries = [_segment_dedup_boundary(segment) for segment in segments]
+    seen_windows: dict[str, str] = {}
+    canonical_segments: list[Segment] = []
+    canonical_to_duplicates: dict[str, list[str]] = {}
+    duplicate_to_canonical: dict[str, str] = {}
+
+    for idx, segment in enumerate(segments):
+        if eligible_ids is not None and segment.id not in eligible_ids:
+            continue
+        cur_bnd = boundaries[idx]
+        left_tokens: list[str] = []
+        crossed_left = False
+        for offset in range(1, window + 1):
+            j = idx - offset
+            if not crossed_left and j >= 0 and boundaries[j] == cur_bnd:
+                left_tokens.append(row_keys[j])
+            else:
+                crossed_left = True
+                left_tokens.append("<BND>")
+        left_tokens.reverse()
+
+        right_tokens: list[str] = []
+        crossed_right = False
+        for offset in range(1, window + 1):
+            j = idx + offset
+            if not crossed_right and j < n and boundaries[j] == cur_bnd:
+                right_tokens.append(row_keys[j])
+            else:
+                crossed_right = True
+                right_tokens.append("<BND>")
+
+        win_sig = hashlib.sha256(
+            "\n".join([*left_tokens, row_keys[idx], *right_tokens]).encode("utf-8")
+        ).hexdigest()
+        canon_id = seen_windows.get(win_sig)
+        if canon_id is None:
+            seen_windows[win_sig] = segment.id
+            canonical_segments.append(segment)
+        else:
+            canonical_to_duplicates.setdefault(canon_id, []).append(segment.id)
+            duplicate_to_canonical[segment.id] = canon_id
+
+    canonical_ids = [segment.id for segment in canonical_segments]
+    return {
+        "policy_version": CONTEXT_DEDUP_POLICY_VERSION,
+        "window": window,
+        "semantic_records": len(eligible_segments),
+        "canonical_records": len(canonical_segments),
+        "deduplicated_records": len(eligible_segments) - len(canonical_segments),
+        "canonical_segments": canonical_segments,
+        "canonical_to_duplicates": canonical_to_duplicates,
+        "duplicate_to_canonical": duplicate_to_canonical,
+        "source_ids_digest": stable_hash(source_ids),
+        "canonical_ids_digest": stable_hash(canonical_ids),
+    }
+
+
+def _expand_evidence_ids(
+    raw_ids: Any,
+    canonical_to_duplicates: dict[str, list[str]],
+    id_order: dict[str, int] | None = None,
+) -> list[str]:
+    if not isinstance(raw_ids, list):
+        return []
+    expanded: list[str] = []
+    seen: set[str] = set()
+    for line_id in raw_ids:
+        if not isinstance(line_id, str):
+            continue
+        if line_id not in seen:
+            seen.add(line_id)
+            expanded.append(line_id)
+        for dup_id in canonical_to_duplicates.get(line_id, ()):
+            if dup_id not in seen:
+                seen.add(dup_id)
+                expanded.append(dup_id)
+    if id_order:
+        fallback_rank = len(id_order)
+        expanded.sort(key=lambda item: id_order.get(item, fallback_rank))
+    return expanded
+
+
+def project_context_pack_duplicates(
+    pack: ContextPack,
+    canonical_to_duplicates: dict[str, list[str]],
+    *,
+    id_order: dict[str, int] | None = None,
+) -> ContextPack:
+    """Project canonical ContextPack analysis and citations back onto deduplicated IDs."""
+
+    if not canonical_to_duplicates:
+        return pack
+
+    canon_set = set(canonical_to_duplicates)
+    dup_to_canon: dict[str, str] = {}
+    clean_map: dict[str, list[str]] = {}
+    for canon_id, dup_ids in canonical_to_duplicates.items():
+        if not isinstance(canon_id, str) or not canon_id or not isinstance(dup_ids, list):
+            raise ValueError("invalid context dedup projection map")
+        if canon_id in canon_set and dup_ids:
+            deduped_dups = [str(d) for d in dict.fromkeys(dup_ids) if isinstance(d, str) and d]
+            if not deduped_dups:
+                continue
+            for dup_id in deduped_dups:
+                if dup_id == canon_id or dup_id in canon_set or dup_id in dup_to_canon:
+                    raise ValueError("invalid context dedup projection map: overlapping or chained IDs")
+                dup_to_canon[dup_id] = canon_id
+            clean_map[canon_id] = deduped_dups
+    if not clean_map:
+        return pack
+
+    dialogue_contexts: dict[str, dict[str, Any]] = {
+        key: copy.deepcopy(val) for key, val in pack.dialogue_contexts.items()
+    }
+    for canon_id, dup_ids in clean_map.items():
+        canon_entry = pack.dialogue_contexts.get(canon_id)
+        if not isinstance(canon_entry, dict):
+            continue
+        orig_ev = [
+            item for item in canon_entry.get("evidence_line_ids", []) if isinstance(item, str)
+        ]
+        # Never manufacture missing canonical self-evidence; invalid entries must fail attestation.
+        if canon_id not in orig_ev:
+            continue
+        for dup_id in dup_ids:
+            if dup_id in dialogue_contexts:
+                raise ValueError("conflicting duplicate dialogue context entry")
+            cloned = copy.deepcopy(canon_entry)
+            cloned["target_id"] = dup_id
+            cloned["evidence_line_ids"] = list(
+                dict.fromkeys(dup_id if item == canon_id else item for item in orig_ev)
+            )
+            dialogue_contexts[dup_id] = cloned
+
+    def project_entries(entries: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+        projected: dict[str, dict[str, Any]] = {}
+        for key, entry in entries.items():
+            copied = copy.deepcopy(entry)
+            if "evidence_line_ids" in copied:
+                copied["evidence_line_ids"] = _expand_evidence_ids(
+                    copied.get("evidence_line_ids"), clean_map, id_order=id_order
+                )
+            projected[key] = copied
+        return projected
+
+    reference_cues: list[dict[str, Any]] = []
+    for cue in pack.reference_cues:
+        copied_cue = copy.deepcopy(cue)
+        if "evidence_line_ids" in copied_cue:
+            copied_cue["evidence_line_ids"] = _expand_evidence_ids(
+                copied_cue.get("evidence_line_ids"), clean_map, id_order=id_order
+            )
+        reference_cues.append(copied_cue)
+
+    return ContextPack(
+        context_mode=pack.context_mode,
+        story_summary=pack.story_summary,
+        functional_summary=pack.functional_summary,
+        knowledge_summary=pack.knowledge_summary,
+        global_style_rules=pack.global_style_rules,
+        terminology_rules=pack.terminology_rules,
+        scene_summaries=copy.deepcopy(pack.scene_summaries),
+        character_guides=project_entries(pack.character_guides),
+        dialogue_contexts=dialogue_contexts,
+        relationship_timeline=pack.relationship_timeline,
+        screen_flows=project_entries(pack.screen_flows),
+        feature_guides=project_entries(pack.feature_guides),
+        knowledge_nodes=project_entries(pack.knowledge_nodes),
+        reference_cues=tuple(reference_cues),
+    )
 
 
 def _chunks(segments: list[Segment], max_chars: int) -> list[list[Segment]]:
@@ -1172,6 +1462,7 @@ class ContextAnalyzer:
         max_chunk_chars: int = 30000,
         max_workers: int = 1,
         context_mode: str = ContextMode.AUTO.value,
+        dedup_window: int = CONTEXT_DEDUP_WINDOW_DEFAULT,
         project: ProjectContext | None = None,
         glossary: list[GlossaryEntry] | tuple[GlossaryEntry, ...] = (),
         characters: list[CharacterProfile] | tuple[CharacterProfile, ...] = (),
@@ -1182,6 +1473,8 @@ class ContextAnalyzer:
             raise ValueError("context chunk size must be a positive integer")
         if type(max_workers) is not int or max_workers < 1:
             raise ValueError("context worker count must be a positive integer")
+        if type(dedup_window) is not int or dedup_window < 0 or dedup_window > 8:
+            raise ValueError("context dedup window must be an integer between 0 and 8")
         if context_mode not in SUPPORTED_CONTEXT_MODES:
             raise ValueError(
                 f"unsupported context mode {context_mode!r}; expected one of "
@@ -1192,6 +1485,7 @@ class ContextAnalyzer:
         self.max_chunk_chars = max_chunk_chars
         self.max_workers = max_workers
         self.context_mode = context_mode
+        self.dedup_window = dedup_window
         self.project = project
         self.glossary = tuple(glossary)
         self.characters = tuple(characters)
@@ -1235,7 +1529,13 @@ class ContextAnalyzer:
         domains_by_id = self.domains_by_id(segments)
         preflight = preflight or build_context_preflight(segments)
         semantic_segments = _semantic_context_segments(segments, preflight)
-        chunks = _chunks(semantic_segments, self.max_chunk_chars)
+        dedup_plan = build_context_dedup_plan(
+            segments,
+            eligible_ids={item.id for item in semantic_segments},
+            window=self.dedup_window,
+        )
+        canonical_segments = dedup_plan["canonical_segments"]
+        chunks = _chunks(canonical_segments, self.max_chunk_chars)
         offsets = [0]
         for chunk in chunks[:-1]:
             offsets.append(offsets[-1] + len(chunk))
@@ -1309,9 +1609,15 @@ class ContextAnalyzer:
                 CONTEXT_DISPOSITION_DETERMINISTIC_UI
             ],
             "semantic_segment_count": len(semantic_segments),
+            "canonical_segment_count": len(canonical_segments),
+            "deduplicated_segment_count": dedup_plan["deduplicated_records"],
             "parts": part_routes,
         }
-        return _merge(completed_parts, mode)
+        pack = _merge(completed_parts, mode)
+        order_map = {segment.id: idx for idx, segment in enumerate(segments)}
+        return project_context_pack_duplicates(
+            pack, dedup_plan["canonical_to_duplicates"], id_order=order_map
+        )
 
 
 def _require_successful_execution(execution: Any) -> dict[str, Any]:
@@ -1384,6 +1690,8 @@ def analyze_with_cache(
             "schema": analyzer.schema(segments),
             "context_preflight_policy_version": CONTEXT_PREFLIGHT_POLICY_VERSION,
             "context_preflight": preflight,
+            "context_dedup_policy_version": CONTEXT_DEDUP_POLICY_VERSION,
+            "context_dedup_window": analyzer.dedup_window,
             "localization_inputs": analyzer.localization_fingerprint(),
             **contract_fingerprints,
         }

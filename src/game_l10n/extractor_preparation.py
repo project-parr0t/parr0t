@@ -421,6 +421,9 @@ def _check_extractor_preparation(work_dir: Path, relay_path: Path) -> dict[str, 
     relay, task = _load_bound_data_plane_relay(work_dir, relay_path)
     if task.get("purpose") != PURPOSE or task.get("worker_role") != "source_probe":
         _fail()
+    if task.get("sdk_repair"):
+        from .sdk_repair import check_repair
+        return check_repair(work_dir, task, relay_path)
     if task.get("sdk_operation_standalone"):
         from .sdk_operations import invoke_operation
 
@@ -487,7 +490,8 @@ def check_extractor_preparation(work_dir: Path, relay_path: Path) -> dict[str, A
     try:
         return _check_extractor_preparation(work_dir.resolve(), relay_path)
     except ConfigurationError as exc:
-        if str(exc).startswith("E_EXTRACTOR_PREPARATION_PENDING:"):
+        from .sdk_repair import REPAIR_ERROR_CODES
+        if str(exc).startswith("E_EXTRACTOR_PREPARATION_PENDING:") or str(exc) in REPAIR_ERROR_CODES:
             raise
         _fail()
     except (OSError, ValueError, TypeError, KeyError, AttributeError):

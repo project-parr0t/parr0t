@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import guard from "../src/game_l10n/templates/omp-isolation-guard.mjs";
+import { controlLaunchRoot } from "../src/game_l10n/templates/omp-host-policy.mjs";
 
 const template = fileURLToPath(new URL("../src/game_l10n/templates/omp-isolation-guard.mjs", import.meta.url));
 const core = path.resolve(path.dirname(template), "../../..");
@@ -880,8 +881,10 @@ describe("file-backed OMP host/message isolation", () => {
   });
   test("fresh control launch acknowledges actual host identity independently of an executable shim", async () => {
     const f = await fixture();
-    const directory = path.join(f.workspace, ".game-l10n/omp-control", "a".repeat(32));
+    const controlRoot = controlLaunchRoot(f.workspace);
+    const directory = path.join(controlRoot, "a".repeat(32));
     mkdirSync(directory, { recursive: true });
+    temporary.push(controlRoot);
     process.env.PARR0T_OMP_CONTROL_DIRECTORY = directory;
     await f.root.call("read", { path: "trusted-root" });
     const readyPath = path.join(directory, "ready.json");

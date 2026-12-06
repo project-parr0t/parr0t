@@ -5,6 +5,8 @@ import json
 import http.client
 import os
 import re
+import secrets
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -14,6 +16,8 @@ from .store import stable_hash
 
 PROFILE_SCHEMA = "parr0t.native-host-profile.v1"
 HOST_PROTOCOL = "parr0t.native-host-api.v1"
+NEON_OPENCODEX_PROTOCOL = "parr0t.neon-opencodex-proxy.v1"
+SUPPORTED_HOST_PROTOCOLS = (HOST_PROTOCOL, NEON_OPENCODEX_PROTOCOL)
 PROBE_SCHEMA = "parr0t.native-host-probe.v1"
 HOST_ID = re.compile(r"[a-z][a-z0-9_-]{0,47}")
 OPAQUE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,255}")
@@ -89,13 +93,23 @@ def resolve_native_model(work_dir: Path, host: str, model: str) -> str:
 
 
 def match_omp_model(
-    work_dir: Path, requested: str, *, provider: str | None, eligible: list[str]
+    work_dir: Path, requested: str = "", *, provider: str | None, eligible: list[str],
+    default_role: str | None = None,
 ) -> dict:
-    """Match catalog identities within the controller's observed host grants."""
+    """Match exact requests or evidenced role-family versions within observed host grants."""
     from difflib import SequenceMatcher
-    from .model_policy import exact_native_model
+    from .model_policy import NATIVE_ROLE_FAMILIES, exact_native_model, native_role_models
 
     requested = requested.strip()
+    if default_role is not None:
+        if requested or default_role not in NATIVE_ROLE_FAMILIES:
+            raise ValueError("E_NATIVE_MODEL_MATCH_INVALID")
+        requested = NATIVE_ROLE_FAMILIES[default_role]
+        config_path = work_dir / "game-l10n.json"
+        if config_path.is_file():
+            explicit = native_role_models(json.loads(config_path.read_text(encoding="utf-8"))).get(default_role)
+            if explicit is not None:
+                requested, default_role = explicit, None
     if (not requested or any(ord(char) < 32 for char in requested)
             or (provider is not None and (not exact_native_model(provider) or "/" in provider))
             or not all(exact_native_model(model) and "/" in model for model in eligible)):
@@ -111,6 +125,23 @@ def match_omp_model(
         for model in allowed
         if model == row["selector"] or model.startswith((row["selector"] + ":", row["selector"] + "@"))
     }
+    if default_role is not None:
+        versions: dict[tuple[int, ...], set[str]] = {}
+        for selector, identity in rows:
+            match = re.fullmatch(r"gpt-(\d+(?:\.\d+)*)-" + requested + r"(?:[:@].+)?", identity)
+            if match is None:
+                continue
+            version = [int(part) for part in match[1].split(".")]
+            while len(version) > 1 and version[-1] == 0:
+                version.pop()
+            versions.setdefault(tuple(version), set()).add(selector)
+        candidates = sorted(versions[max(versions)]) if versions else []
+        return {
+            "status": "exact" if len(candidates) == 1 else "confirmation_required" if candidates else "pending",
+            "model": candidates[0] if len(candidates) == 1 else None,
+            "candidates": candidates if len(candidates) != 1 else [],
+            "default_role": default_role, "family": requested,
+        }
     if any(selector == requested for selector, _ in rows):
         return {"status": "exact", "model": requested, "candidates": []}
     exact = sorted({selector for selector, identity in rows if identity == requested})
@@ -144,9 +175,23 @@ def match_omp_model(
 
 def _write(path: Path, value: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary = path.with_name(f"{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
     temporary.write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
-    temporary.replace(path)
+    try:
+        for attempt in range(20):
+            try:
+                temporary.replace(path)
+                return
+            except PermissionError:
+                if attempt >= 19:
+                    raise
+                time.sleep(0.025)
+    except Exception:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def _profile_path(work_dir: Path, host: str) -> Path:
@@ -173,26 +218,40 @@ def _validate_endpoint(endpoint: str, api_key_env: str | None) -> None:
 
 
 def configure_native_host(work_dir: Path, host: str, endpoint: str,
-                          api_key_env: str | None = None) -> dict:
+                          api_key_env: str | None = None, *,
+                          protocol: str = HOST_PROTOCOL,
+                          max_workers: int | None = None) -> dict:
+    if protocol not in SUPPORTED_HOST_PROTOCOLS:
+        raise ValueError("E_NATIVE_HOST_PROFILE_INVALID")
+    if max_workers is not None and (type(max_workers) is not int or max_workers < 1):
+        raise ValueError("E_NATIVE_HOST_PROFILE_INVALID")
     _validate_endpoint(endpoint, api_key_env)
     payload = {"schema": PROFILE_SCHEMA, "host": host, "endpoint": endpoint.rstrip("/"),
-               "api_key_env": api_key_env, "protocol": HOST_PROTOCOL}
+               "api_key_env": api_key_env, "protocol": protocol}
+    if max_workers is not None:
+        payload["max_workers"] = max_workers
     value = {**payload, "fingerprint": stable_hash(payload)}
     path = _profile_path(work_dir, host)
     if path.exists() and json.loads(path.read_text(encoding="utf-8")) != value:
         raise ValueError("E_NATIVE_HOST_PROFILE_IMMUTABLE: use another host id")
     _write(path, value)
     return {"host": host, "profile": path.relative_to(work_dir).as_posix(),
-            "fingerprint": value["fingerprint"], "ready": False}
+            "protocol": protocol, "fingerprint": value["fingerprint"], "ready": False}
 
 
 def native_host_profile(work_dir: Path, host: str) -> dict:
     try:
         value = json.loads(_profile_path(work_dir, host).read_text(encoding="utf-8"))
         unsigned = {key: item for key, item in value.items() if key != "fingerprint"}
-        if (set(value) != {"schema", "host", "endpoint", "api_key_env", "protocol", "fingerprint"}
+        expected_keys = {"schema", "host", "endpoint", "api_key_env", "protocol", "fingerprint"}
+        if "max_workers" in value:
+            if type(value["max_workers"]) is not int or value["max_workers"] < 1:
+                raise ValueError()
+            expected_keys.add("max_workers")
+        if (set(value) != expected_keys
                 or value["schema"] != PROFILE_SCHEMA or value["host"] != host
-                or value["protocol"] != HOST_PROTOCOL or value["fingerprint"] != stable_hash(unsigned)):
+                or value["protocol"] not in SUPPORTED_HOST_PROTOCOLS
+                or value["fingerprint"] != stable_hash(unsigned)):
             raise ValueError()
         _validate_endpoint(value["endpoint"], value["api_key_env"])
         return value
@@ -206,10 +265,24 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 class NativeHostClient:
-    def __init__(self, profile: dict):
+    def __init__(self, profile: dict, *, work_dir: Path | None = None):
         self.profile = profile
+        self.work_dir = work_dir
+        self._local_host = None
+        if profile.get("protocol") == NEON_OPENCODEX_PROTOCOL:
+            if work_dir is None:
+                raise ValueError("E_NATIVE_HOST_PROFILE_INVALID")
+            from .neon_host import OpenCodexNativeHost
+
+            self._local_host = OpenCodexNativeHost(work_dir, profile)
 
     def request(self, method: str, path: str, payload: dict | None = None) -> dict:
+        if self._local_host is not None:
+            if method == "GET" and path == "/capabilities":
+                return self._local_host.capabilities()
+            if method == "GET" and path.startswith("/waves/by-request/"):
+                return self._local_host.get_wave(path.rsplit("/", 1)[-1])
+            raise ValueError("E_NATIVE_HOST_REPLY_INVALID")
         headers = {"Content-Type": "application/json"}
         variable = self.profile["api_key_env"]
         if variable:
@@ -247,6 +320,8 @@ class NativeHostClient:
     def wave(self, request_id: str, payload: dict, *, reconcile: bool) -> dict:
         if not OPAQUE_ID.fullmatch(request_id):
             raise ValueError("E_NATIVE_HOST_REPLY_INVALID")
+        if self._local_host is not None:
+            return self._local_host.wave(request_id, payload, reconcile=reconcile)
         if reconcile:
             value = self.request("GET", "/waves/by-request/" + request_id)
             if value.get("request_id") != request_id:
@@ -265,6 +340,20 @@ def probe_path(work_dir: Path, host: str, route: str) -> Path:
 
 
 def verified_host_probe(work_dir: Path, runtime: dict, route: str) -> dict:
+    from .user_role_policy import enforce_runtime_against_user_role_policy, is_subagent_model
+
+    model = runtime["models"][route]
+    enforce_runtime_against_user_role_policy(work_dir, route, model)
+    if is_subagent_model(model):
+        return {
+            "schema": PROBE_SCHEMA,
+            "host": runtime["host"],
+            "route": route,
+            "model": model,
+            "max_workers": 4,
+            "ready": True,
+            "execution_mode": "antigravity_subagent",
+        }
     profile = native_host_profile(work_dir, runtime["host"])
     try:
         value = json.loads(probe_path(work_dir, runtime["host"], route).read_text(encoding="utf-8"))
