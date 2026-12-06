@@ -4,7 +4,7 @@ import io
 import json
 import unittest
 
-from game_l10n.progress_ui import ProcessingProgress, live_processing_ui
+from game_l10n.progress_ui import HTML, ProcessingProgress, format_count_with_unique, live_processing_ui
 
 
 class ProgressUITests(unittest.TestCase):
@@ -64,6 +64,48 @@ class ProgressUITests(unittest.TestCase):
         self.assertEqual(announcement["content_policy"], "aggregate_statistics_only")
         self.assertEqual(payload["statistics"]["completed_records"], 1)
         self.assertEqual(payload["statistics"]["total_records"], 3)
+
+    def test_optional_unique_counts_and_parenthetical_formatting(self) -> None:
+        progress = ProcessingProgress(
+            operation="translation_pipeline", total_records=100, unique_total_records=20
+        )
+        progress.apply_event(
+            {
+                "stage": "translation",
+                "completed_records": 40,
+                "unique_completed_records": 8,
+                "unique_translation_completed": 10,
+                "unique_review_completed": 8,
+            }
+        )
+        snapshot = progress.snapshot()
+        stats = snapshot["statistics"]
+        self.assertEqual(stats["unique_total_records"], 20)
+        self.assertEqual(stats["unique_completed_records"], 8)
+        self.assertEqual(stats["unique_pending_records"], 12)
+        self.assertEqual(stats["unique_completion_percent"], 40.0)
+        self.assertEqual(stats["unique_translation_completed"], 10)
+        self.assertEqual(stats["unique_review_completed"], 8)
+
+        progress.update(unique_completed_records=25)
+        self.assertEqual(progress.snapshot()["statistics"]["unique_completed_records"], 20)
+        self.assertEqual(progress.snapshot()["statistics"]["unique_pending_records"], 0)
+
+        with self.assertRaises(ValueError):
+            ProcessingProgress(operation="translation_pipeline", total_records=5, unique_total_records=-1)
+        with self.assertRaises(ValueError):
+            ProcessingProgress(operation="translation_pipeline", total_records=5, unique_total_records=True)  # type: ignore[arg-type]
+
+        label = "\uace0\uc720"
+        self.assertEqual(
+            format_count_with_unique(160734, 7862, total=204538, unique_total=10695, unique_label=label),
+            f"160,734 / 204,538 ({label} 7,862 / 10,695)",
+        )
+        self.assertEqual(format_count_with_unique(204538, 0, unique_label=label), f"204,538 ({label} 0)")
+        self.assertEqual(format_count_with_unique(204538, None, total=204538), "204,538 / 204,538")
+        self.assertEqual(format_count_with_unique(204538), "204,538")
+        self.assertIn("uniqueKeys", HTML)
+        self.assertIn(f"({label} ", HTML)
 
 
 if __name__ == "__main__":

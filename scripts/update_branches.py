@@ -102,10 +102,11 @@ def update_clean_worktree(worktree: Path, target: str, expected: str, commit: st
 
 
 def merge_tree(repo: Path, plan: dict) -> str:
-    result = subprocess.run(
-        ["git", "-C", str(repo), "merge-tree", "--write-tree", plan["commit"], plan["main_commit"]],
-        capture_output=True, shell=False,
-    )
+    args = ["git", "-C", str(repo), "merge-tree", "--write-tree"]
+    if plan.get("orphan_merge_base"):
+        args.append(f"--merge-base={plan['merge_base']}")
+    args.extend([plan["commit"], plan["main_commit"]])
+    result = subprocess.run(args, capture_output=True, shell=False)
     if result.returncode:
         raise ValueError("E_BRANCH_UPDATE_CONFLICT")
     merged = result.stdout.splitlines()[0].decode("ascii")
@@ -117,14 +118,14 @@ def merge_tree(repo: Path, plan: dict) -> str:
 def plan_updates(repo: Path, state: Path, *, main_ref: str = "origin/main", refs: list[str] | None = None,
                  python: str = sys.executable, environment_key: str = "", jobs: int = DEFAULT_VALIDATION_JOBS,
                  require_ancestry: bool = False, provision_dependencies: bool = False,
-                 cache_dir: Path | None = None) -> dict:
+                 cache_dir: Path | None = None, orphan_base: str | None = None) -> dict:
     repo, state = repo.resolve(), state.resolve()
     if state.is_relative_to(repo):
         raise ValueError("Update state must be outside the repository")
     state.mkdir(parents=True, exist_ok=True)
     # One metadata inventory, reused by validation. No repeated ref resolution
     # or full suites for branches whose update decision is already conclusive.
-    plans = plan_branches(repo, main_ref, refs)
+    plans = plan_branches(repo, main_ref, refs, orphan_base=orphan_base)
     rows, pending = [], []
     for plan in plans[1:]:
         if not plan["sdk"] and refs is None:
@@ -133,7 +134,7 @@ def plan_updates(repo: Path, state: Path, *, main_ref: str = "origin/main", refs
         rows.append(row)
         if plan["core_overrides"]:
             row["action"] = "manual_core_reconciliation"
-        elif plan["merge_base"] == plan["main_commit"]:
+        elif plan["merge_base"] == plan["main_commit"] and not plan.get("orphan_merge_base"):
             row["action"] = "skip_up_to_date"
         else:
             if not plan["core_current"] or require_ancestry:
@@ -207,7 +208,7 @@ def apply_updates(repo: Path, report: dict) -> dict:
                 raise ValueError("E_BRANCH_UPDATE_VALIDATION_CONTENT_MISMATCH")
             if validation.get("main_commit") != report.get("main_commit"):
                 raise ValueError("E_BRANCH_UPDATE_VALIDATION_MAIN_MISMATCH")
-            if row["merge_base"] == row["commit"]:
+            if row["merge_base"] == row["commit"] and not row.get("orphan_merge_base"):
                 commit = report["main_commit"]
             else:
                 signing = subprocess.run(
@@ -270,6 +271,7 @@ def main(argv: list[str] | None = None) -> int:
                         help="Allow installing missing declared environments; exact cached environments are reused without this flag")
     parser.add_argument("--apply", action="store_true",
                         help="Advance named local branches or exact clean worktrees using validated fast-forwards/merges")
+    parser.add_argument("--orphan-base", help="Explicit 3-way merge base commit for orphan snapshot branches")
     args = parser.parse_args(argv)
     if args.apply and not args.branch:
         parser.error("--apply requires explicit --branch targets")
@@ -278,7 +280,8 @@ def main(argv: list[str] | None = None) -> int:
     report = plan_updates(args.repo, args.state_dir, main_ref=args.main_ref, refs=refs,
                           python=args.python, environment_key=args.environment_key, jobs=args.jobs,
                           require_ancestry=args.require_ancestry,
-                          provision_dependencies=args.provision_dependencies, cache_dir=cache_dir)
+                          provision_dependencies=args.provision_dependencies, cache_dir=cache_dir,
+                          orphan_base=args.orphan_base)
     if args.apply:
         report = apply_updates(args.repo.resolve(), report)
         (args.state_dir / "update-result.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")

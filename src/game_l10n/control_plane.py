@@ -1022,6 +1022,49 @@ def _validate_route_evidence(
     return normalized
 
 
+_CONTROL_ENVELOPE_FIELDS = (
+    "schema", "worker_role", "stage", "status", "target_ids", "counts",
+    "issue_codes", "artifact_paths", "queue_transitions",
+)
+
+
+def _control_envelope_contract(worker_role: str, stage: str) -> dict[str, Any]:
+    """Describe the current wire format without manufacturing a worker outcome."""
+    properties = {
+        "schema": {"const": CONTROL_ENVELOPE_SCHEMA},
+        "worker_role": {"const": worker_role},
+        "stage": {"const": stage},
+        "status": {"enum": sorted(CONTROL_STATUSES)},
+        "target_ids": {"type": "array", "uniqueItems": True, "items": {
+            "type": "string", "minLength": 1, "maxLength": 512, "pattern": r"^[^\s\x00-\x1f]+$",
+        }},
+        "counts": {"type": "object", "additionalProperties": False, "properties": {
+            key: {"type": "integer", "minimum": 0} for key in sorted(COUNT_KEYS - {"refused"})
+        }},
+        "issue_codes": {"type": "array", "maxItems": 16, "items": {
+            "enum": sorted(ISSUE_CODES_BY_STAGE[stage] - {"provider_refusal"}),
+        }},
+        "artifact_paths": {"type": "array", "items": {"type": "string"},
+                           "description": "Existing workspace-relative artifact files, not source text or logs."},
+        "queue_transitions": {"type": "array", "maxItems": 32, "items": {
+            "type": "object", "additionalProperties": False, "required": ["from", "to", "count"],
+            "properties": {"from": {"enum": sorted(QUEUE_NAMES)}, "to": {"enum": sorted(QUEUE_NAMES)},
+                           "count": {"type": "integer", "minimum": 0}},
+        }},
+        "route_evidence_path": {"type": "string", "description": (
+            "Empty unless source preservation is backed by validated exhaustion evidence for every configured route."
+        )},
+    }
+    return {"type": "object", "additionalProperties": False,
+            "required": [*_CONTROL_ENVELOPE_FIELDS, "route_evidence_path"],
+            "properties": properties, "description": (
+                "Write exactly these fields to output_envelope, separately from output_artifact. "
+                "Report only observed status and counts; this schema supplies no success defaults. "
+                "fallback_required needs the same issue code and a fallback queue transition. "
+                "The Core validator additionally checks existing paths and route evidence."
+            )}
+
+
 def validate_control_envelope(
     work_dir: Path,
     source: Path,
@@ -1036,17 +1079,7 @@ def validate_control_envelope(
     if not is_within(resolved, work_dir) or not resolved.is_file():
         raise ConfigurationError("E_CONTROL_ENVELOPE_INVALID: envelope must be a workspace file")
     payload = json.loads(resolved.read_text(encoding="utf-8"))
-    required = {
-        "schema",
-        "worker_role",
-        "stage",
-        "status",
-        "target_ids",
-        "counts",
-        "issue_codes",
-        "artifact_paths",
-        "queue_transitions",
-    }
+    required = set(_CONTROL_ENVELOPE_FIELDS)
     if not isinstance(payload, dict):
         raise ConfigurationError(
             "E_CONTROL_ENVELOPE_INVALID: envelope contains missing or parent-unsafe fields"
