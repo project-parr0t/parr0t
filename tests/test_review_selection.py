@@ -119,6 +119,16 @@ class ReviewSelectionTests(unittest.TestCase):
         self.assertEqual(target_language_review_reasons(f"{tokens} Save game", "ko"),
                          ["target_script_absent"])
 
+    def test_korean_candidate_with_mixed_kanji_flags_japanese_mixed(self) -> None:
+        self.assertEqual(
+            target_language_review_reasons("\ud55c\uae00 \u82b3\u4e43", "ko"),
+            ["target_script_japanese_mixed"],
+        )
+        self.assertEqual(
+            target_language_review_reasons("\ud55c\uae00 \u3005", "ko"),
+            ["target_script_japanese_mixed"],
+        )
+
 
     def test_dialogue_risk_and_uncertainty_route_strong_review(self) -> None:
         contexts = {

@@ -1608,7 +1608,7 @@ def collect_locked_reviewed_text(
         prefer_latest=resolve_conflicts,
         resolved_out=resolved_conflicts_set,
     )
-    mixed, mixed_conflicts = _delivery_frontier_selection(mixed_frontiers)
+    mixed, mixed_conflicts = _delivery_frontier_selection(mixed_frontiers, prefer_latest=resolve_conflicts)
     binding_path = destination.with_suffix(".binding.json")
     acceptance_path = destination.with_suffix(".acceptance.json")
     if destination.exists() or binding_path.exists() or destination == binding_path or destination.name == "accepted.json" or (
