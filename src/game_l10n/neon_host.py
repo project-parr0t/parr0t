@@ -27,6 +27,7 @@ from .content_source_policy import direct_model_provenance
 from .errors import ConfigurationError
 from .framework_approval import FRAMEWORK_APPROVAL_DIRECTORY, FRAMEWORK_APPROVAL_SCHEMA
 from .framework_session import framework_session_state
+from .models import Segment
 from .native_host import HOST_PROTOCOL, NEON_OPENCODEX_PROTOCOL, OPAQUE_ID, _write
 from .panel_stream import (
     ACTIVE_WORKERS_RELATIVE,
@@ -37,6 +38,7 @@ from .panel_stream import (
 from .prompts import REVIEW_ISSUE_CODES
 from .store import stable_hash
 from .user_model_limits import USER_MODEL_LIMIT_MAX, effective_model_limit
+from .validators import empty_target_allowed
 
 DEFAULT_OPENCODEX_ENDPOINT = "http://127.0.0.1:10100/v1"
 DEFAULT_NEON_MAX_WORKERS = 20
@@ -1110,9 +1112,19 @@ class OpenCodexNativeHost:
                 if status not in {"success", "refused", "error"} or not isinstance(text, str):
                     continue
                 if status == "success" and not text.strip():
-                    # Allow empty only when source allows it; otherwise treat as malformed.
-                    seg_source = str((source_row.get("segment") or {}).get("source", ""))
-                    if seg_source.strip():
+                    seg_dict = source_row.get("segment")
+                    if not isinstance(seg_dict, dict):
+                        continue
+                    seg_source = str(seg_dict.get("source", ""))
+                    seg_obj = Segment(
+                        id=str(seg_dict.get("id", target_id)),
+                        source=seg_source,
+                        metadata=dict(seg_dict.get("metadata") or {}),
+                    )
+                    if not (
+                        (not seg_source.strip() and text == seg_source)
+                        or (text == "" and empty_target_allowed(seg_obj))
+                    ):
                         continue
                 out: dict[str, Any] = {
                     "target_id": target_id,
