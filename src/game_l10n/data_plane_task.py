@@ -2390,6 +2390,30 @@ def _context_claim_status(work_dir: Path, relay_path: Path) -> dict[str, Any]:
     return {"claims": counts, "slots_with_valid_claims": len(occupied), "issue_codes": issues}
 
 
+def _admitted_context_slots_path(claim_root: Path) -> Path:
+    return claim_root / "slots" / "admitted-max.json"
+
+
+def _load_admitted_context_max_slot(claim_root: Path) -> int | None:
+    path = _admitted_context_slots_path(claim_root)
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    val = data.get("max_admitted_slot") if isinstance(data, dict) else None
+    if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+        return val
+    return None
+
+
+def _record_admitted_context_max_slot(claim_root: Path, slot: int) -> None:
+    existing = _load_admitted_context_max_slot(claim_root)
+    if existing is None or slot > existing:
+        _atomic_json(_admitted_context_slots_path(claim_root), {"max_admitted_slot": slot})
+
+
 def _require_context_claim_binding(
     work_dir: Path,
     task: dict[str, Any],
@@ -2420,7 +2444,9 @@ def _require_context_claim_binding(
     from .user_model_limits import get_user_model_limit
     user_max = get_user_model_limit(work_dir, chunk_model) if chunk_model else None
     task_max = int(task["context_parallelism"]["max_workers"])
-    allowed_max = max(task_max, user_max) if user_max is not None else task_max
+    claim_root = work_dir / ".game-l10n/context-progress/claims" / task["task_id"]
+    admitted_max = _load_admitted_context_max_slot(claim_root)
+    allowed_max = max(v for v in (task_max, user_max, admitted_max) if v is not None)
     if (
         type(claim_slot) is not int
         or not 1 <= claim_slot <= allowed_max
@@ -2429,7 +2455,6 @@ def _require_context_claim_binding(
     ):
         raise ConfigurationError("E_CONTEXT_FRAGMENT_INVALID: claim ownership is invalid")
     chunk = _load_one_context_chunk(work_dir, chunk)
-    claim_root = work_dir / ".game-l10n/context-progress/claims" / task["task_id"]
     expected_path = claim_root / chunk["binding_id"] / "claim.json"
     unsigned = {
         "schema": CONTEXT_CHUNK_CLAIM_SCHEMA,
@@ -2497,7 +2522,11 @@ def claim_context_chunk(
             if user_max is not None:
                 allowed_max = max(max_workers, user_max)
     if slot > allowed_max:
-        raise ConfigurationError("E_CONTEXT_CLAIM_INVALID: slot is not bound to this task")
+        admitted_max = _load_admitted_context_max_slot(
+            work_dir / ".game-l10n" / "context-progress" / "claims" / str(task["task_id"])
+        )
+        if admitted_max is None or slot > admitted_max:
+            raise ConfigurationError("E_CONTEXT_CLAIM_INVALID: slot is not bound to this task")
     claim_root = (
         work_dir
         / ".game-l10n"
@@ -2536,6 +2565,8 @@ def claim_context_chunk(
                 "claim_path": active_relative,
                 "record_count": len(existing["rows"]),
             }
+    if slot > allowed_max:
+        raise ConfigurationError("E_CONTEXT_CLAIM_INVALID: slot is not bound to this task")
     chunks = manifest["chunks"]
     start = max(0, int(slot_state["cursor"]) + 1)
     for ordinal in range(start, len(chunks)):
@@ -2575,6 +2606,8 @@ def claim_context_chunk(
             "fragment_path": "",
         }
         claim_path = claim_dir / "claim.json"
+        if slot > max_workers:
+            _record_admitted_context_max_slot(claim_root, slot)
         _atomic_json(claim_path, claim)
         _atomic_json(
             slot_state_path,
