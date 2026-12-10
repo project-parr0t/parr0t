@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { buildOmpCommand, buildPrompt } from "../pages/prompt.mjs";
-import { DEFAULT_MODEL_GROUPS, proxyModelGroups } from "../pages/model-catalog.mjs";
+import { ANTIGRAVITY_MODEL_GROUP, DEFAULT_MODEL_GROUPS, catalogModelGroups, proxyModelGroups } from "../pages/model-catalog.mjs";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -332,4 +332,77 @@ test("missing current Core fails before invoking even the synthetic OMP consumer
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /Current complete Parr0t Core checkout required/);
   assert.equal(received, undefined);
+});
+
+test("catalogModelGroups exposes antigravity/neon-subagent only for Antigravity without duplicates", () => {
+  assert.deepEqual(catalogModelGroups("codex"), DEFAULT_MODEL_GROUPS);
+  assert.deepEqual(catalogModelGroups("omp"), DEFAULT_MODEL_GROUPS);
+  assert.deepEqual(catalogModelGroups("antigravity"), [...DEFAULT_MODEL_GROUPS, ANTIGRAVITY_MODEL_GROUP]);
+
+  const proxy = [{ label: "OpenCodex", models: ["gpt-6-astra", "gpt-6.1-sol"] }];
+  assert.deepEqual(catalogModelGroups("codex", proxy), proxy);
+  assert.deepEqual(catalogModelGroups("antigravity", proxy), [...proxy, ANTIGRAVITY_MODEL_GROUP]);
+
+  const proxyWithNeon = [{ label: "OpenCodex", models: ["gpt-6-astra", "antigravity/neon-subagent"] }];
+  assert.deepEqual(catalogModelGroups("antigravity", proxyWithNeon), proxyWithNeon);
+});
+
+test("Antigravity host prompts emit neon SDK, proxy, subagent, and dashboard guidance", () => {
+  const localized = buildPrompt({ host: "antigravity", baseModel: "gpt-6-luna" });
+  for (const snippet of [
+    "docs/antigravity-sdk.md",
+    "skills/antigravity-progress-dashboard/SKILL.md",
+    "framework-mode --workspace <workspace> --mode <mode> --user-requested --neon-root-session <session-id>",
+    "configure-native-host --workspace <workspace> --host neon --endpoint http://127.0.0.1:10100/v1 --protocol neon-opencodex-proxy",
+    "run-neon-pass",
+    "render-progress-dashboard",
+    "watch-progress-dashboard",
+    "~/.parr0t/user-controls/",
+    "antigravity/neon-subagent",
+  ]) {
+    assert.ok(localized.includes(snippet), `missing Antigravity snippet: ${snippet}`);
+  }
+  assert.ok(!localized.includes("parr0t_session"));
+  assert.ok(!localized.includes("omp-bootstrap"));
+
+  const migration = buildPrompt({
+    host: "antigravity",
+    operation: "migrate",
+    repositoryUrl: "https://example.test/project.git",
+  });
+  assert.ok(migration.includes("기존 프로젝트 위에 init-workspace를 실행하거나"));
+  assert.ok(migration.includes("유효한 성공·체크포인트를 보존"));
+  assert.ok(migration.includes("docs/antigravity-sdk.md"));
+});
+
+test("Antigravity explicit roles bind neon native-host-api and keep subagent fallback separate from OpenCodex proxy", () => {
+  const prompt = buildPrompt({
+    host: "antigravity",
+    baseModel: "gpt-6-luna",
+    fallbackModel: "antigravity/neon-subagent",
+    fallbackViaOpenCodex: false,
+    fallbackAttempts: "4",
+  });
+  assert.deepEqual(commandArgs(prompt, "native-runtime"), [
+    "--workspace", "<workspace>",
+    "--host", "neon",
+    "--transport", "native-host-api",
+    "--role-model", "translation=gpt-6-luna",
+    "--role-model", "translation-fallback=antigravity/neon-subagent",
+    "--role-model", "review-fallback=antigravity/neon-subagent",
+    "--user-requested-models",
+  ]);
+  assert.deepEqual(commandArgs(prompt, "review-policy"), [
+    "--workspace", "<workspace>",
+    "--fallback-model", "antigravity/neon-subagent",
+    "--max-calls", "4",
+    "--user-requested",
+  ]);
+  assert.ok(!prompt.includes("공통 폴백 모델은 감지된 OpenCodex 프록시 카탈로그에서 선택했다."));
+});
+
+test("prompt composer HTML exposes the Antigravity host option and help notice", () => {
+  const html = readFileSync(resolve("pages/index.html"), "utf8");
+  assert.match(html, /<option value="antigravity">Antigravity · 프롬프트<\/option>/);
+  assert.match(html, /id="antigravity-help" hidden/);
 });

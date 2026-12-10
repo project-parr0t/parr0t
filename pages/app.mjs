@@ -1,5 +1,5 @@
 import { buildPrompt, buildOmpCommand } from "./prompt.mjs";
-import { DEFAULT_MODEL_GROUPS, proxyModelGroups } from "./model-catalog.mjs";
+import { catalogModelGroups, proxyModelGroups } from "./model-catalog.mjs";
 
 const form = document.querySelector("#composer");
 const output = document.querySelector("#prompt");
@@ -9,7 +9,9 @@ const download = document.querySelector("#download");
 const picker = document.querySelector("#fallback-preset");
 const proxyToggle = document.querySelector("#use-proxy");
 const catalogStatus = document.querySelector("#catalog-status");
-let activeProxyModels = false;
+let activeProxyGroups = null;
+let activeProxyModelIds = new Set();
+let catalogState = "default";
 let catalogRequest;
 
 function showModels(groups) {
@@ -25,11 +27,27 @@ function showModels(groups) {
   update();
 }
 
+function renderCatalog() {
+  const host = form.elements.host.value;
+  const antigravity = host === "antigravity";
+  showModels(catalogModelGroups(host, activeProxyGroups));
+  if (catalogState === "loading") {
+    catalogStatus.textContent = "로컬 연결 확인 중";
+  } else if (catalogState === "proxy") {
+    catalogStatus.textContent = antigravity ? "OpenCodex · Antigravity" : "OpenCodex 모델 감지";
+  } else if (catalogState === "fallback") {
+    catalogStatus.textContent = antigravity ? "로컬 연결 미확인 · 기본 + Antigravity" : "로컬 연결 미확인 · 기본 목록";
+  } else {
+    catalogStatus.textContent = antigravity ? "GPT / Claude / Antigravity" : "GPT / Claude";
+  }
+}
+
 async function refreshCatalog() {
   catalogRequest?.abort();
-  activeProxyModels = false;
-  showModels(DEFAULT_MODEL_GROUPS);
-  catalogStatus.textContent = proxyToggle.checked ? "로컬 연결 확인 중" : "GPT / Claude";
+  activeProxyGroups = null;
+  activeProxyModelIds = new Set();
+  catalogState = proxyToggle.checked ? "loading" : "default";
+  renderCatalog();
   if (!proxyToggle.checked) return;
   const request = new AbortController();
   catalogRequest = request;
@@ -39,11 +57,15 @@ async function refreshCatalog() {
     const groups = proxyModelGroups(await response.json());
     if (request.signal.aborted) return;
     if (!groups) throw new Error("unavailable");
-    activeProxyModels = true;
-    showModels(groups);
-    catalogStatus.textContent = "OpenCodex 모델 감지";
+    activeProxyGroups = groups;
+    activeProxyModelIds = new Set(groups.flatMap(group => group.models));
+    catalogState = "proxy";
+    renderCatalog();
   } catch {
-    if (!request.signal.aborted) catalogStatus.textContent = "로컬 연결 미확인 · 기본 목록";
+    if (!request.signal.aborted) {
+      catalogState = "fallback";
+      renderCatalog();
+    }
   }
 }
 
@@ -53,9 +75,12 @@ function message(text, error = false) {
 }
 
 function update() {
-  const omp = form.elements.host.value === "omp";
+  const host = form.elements.host.value;
+  const omp = host === "omp";
+  const antigravity = host === "antigravity";
   document.querySelector("#core-path-field").hidden = !omp;
   document.querySelector("#omp-help").hidden = !omp;
+  document.querySelector("#antigravity-help").hidden = !antigravity;
   form.elements.corePath.disabled = !omp;
   const outputTitle = omp ? "PowerShell 실행 명령" : "프롬프트";
   document.querySelector("#output-title").textContent = outputTitle;
@@ -76,7 +101,7 @@ function update() {
     values.fonts = form.elements.fonts.checked;
     values.images = form.elements.images.checked;
     values.analyzeContext = form.elements.analyzeContext.checked;
-    values.fallbackViaOpenCodex = activeProxyModels && picker.value === values.fallbackModel && Boolean(values.fallbackModel);
+    values.fallbackViaOpenCodex = activeProxyModelIds.has(values.fallbackModel) && picker.value === values.fallbackModel && Boolean(values.fallbackModel);
     output.value = omp ? buildOmpCommand(values) : buildPrompt(values);
     copy.disabled = download.disabled = false;
     message("");
@@ -94,6 +119,7 @@ picker.addEventListener("change", () => {
   if (picker.value !== "__custom__") form.elements.fallbackModel.value = picker.value;
   update();
 });
+form.elements.host.addEventListener("change", renderCatalog);
 proxyToggle.addEventListener("change", refreshCatalog);
 copy.addEventListener("click", async () => {
   const text = output.value;
