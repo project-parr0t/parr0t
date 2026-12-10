@@ -796,5 +796,60 @@ class ContextAnalysisTests(unittest.TestCase):
         self.assertEqual(inputs["glossary"][0]["authority"], "official_localization")
         self.assertEqual(inputs["glossary"][0]["concept_id"], "synthetic.concept")
 
+    def test_context_wire_payload_and_chunking_strip_internal_provenance_metadata(self) -> None:
+        from game_l10n.context_analysis import _payload, compact_context_metadata, context_chunks
+
+        bloated_meta = {
+            "file": "scenes/intro.txt",
+            "ui_slot_role": "label",
+            "storage_role": "display_only",
+            "display_scope_evidence": {"kind": "positive_display_binding", "blob": "Z" * 8000},
+            "display_binding_id": "b" * 64,
+            "inventory_comparison_key": "k" * 64,
+            "source_root_index": 0,
+            "display_projection_of": "p" * 64,
+            "parr0t_focused_context": {"cached": "C" * 1000},
+            "parr0t_context_fragment_id": "f" * 64,
+            "render_application": {
+                "sink_kind": "ui_label",
+                "argument_start": 10,
+                "argument_end": 25,
+                "owner_location": "ui/root.json#1",
+                "owner_file": "ui/root.json",
+                "renderer_file": "runtime/label.cs",
+            },
+        }
+        compacted = compact_context_metadata(bloated_meta)
+        self.assertEqual(compacted["file"], "scenes/intro.txt")
+        self.assertEqual(compacted["ui_slot_role"], "label")
+        self.assertEqual(compacted["storage_role"], "display_only")
+        self.assertEqual(compacted["render_application"], {"sink_kind": "ui_label"})
+        for dropped in (
+            "display_scope_evidence",
+            "display_binding_id",
+            "inventory_comparison_key",
+            "source_root_index",
+            "display_projection_of",
+            "parr0t_focused_context",
+            "parr0t_context_fragment_id",
+        ):
+            self.assertNotIn(dropped, compacted)
+
+        segments = [
+            Segment(f"syn-{i}", f"SYNTHETIC LINE {i}", speaker="SpeakerA", scene="Scene1", metadata=bloated_meta)
+            for i in range(6)
+        ]
+        # With stripped provenance blobs all 6 short rows easily fit in one 3000-char chunk.
+        chunks = context_chunks(segments, 3000)
+        self.assertEqual([len(c) for c in chunks], [6])
+
+        wire = json.loads(_payload(segments, 1, 1, "narrative", {s.id: {"narrative"} for s in segments}))
+        wire_meta = wire["lines"][0]["metadata"]
+        self.assertNotIn("display_scope_evidence", wire_meta)
+        self.assertNotIn("display_binding_id", wire_meta)
+        self.assertNotIn("inventory_comparison_key", wire_meta)
+        self.assertEqual(wire_meta["file"], "scenes/intro.txt")
+        self.assertEqual(wire_meta["render_application"], {"sink_kind": "ui_label"})
+
 if __name__ == "__main__":
     unittest.main()

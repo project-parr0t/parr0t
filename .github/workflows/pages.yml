@@ -27,9 +27,26 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions/configure-pages@v5
+      - name: Prepare cache-busted site
+        shell: bash
+        run: |
+          rm -rf _site
+          cp -r pages _site
+          python3 - <<'PY'
+          import os, re, pathlib
+          ver = (os.environ.get("GITHUB_SHA") or "local")[:12]
+          root = pathlib.Path("_site")
+          pattern = re.compile(r'(["\']\./(?:style\.css|app\.mjs|prompt\.mjs|model-catalog\.mjs))(["\'])')
+          for name in ("index.html", "app.mjs", "prompt.mjs"):
+              path = root / name
+              text = path.read_text(encoding="utf-8")
+              updated, count = pattern.subn(rf"\1?v={ver}\2", text)
+              assert count > 0, f"expected asset reference in {name}"
+              path.write_text(updated, encoding="utf-8")
+          PY
       - uses: actions/upload-pages-artifact@v3
         with:
-          path: pages
+          path: _site
       - name: Deploy
         id: deployment
         uses: actions/deploy-pages@v4
