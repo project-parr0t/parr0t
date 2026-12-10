@@ -18,3 +18,21 @@ export function proxyModelGroups(catalog) {
   const models = [...new Set(catalog.data.map(model => model?.id).filter(exactModelSelector))];
   return models.length ? [{ label: "OpenCodex", models }] : null;
 }
+
+export const ANTIGRAVITY_MODEL_GROUP = {
+  label: "Antigravity (Gemini 서브에이전트)",
+  models: [
+    "antigravity/gemini-pro",
+    "antigravity/gemini-flash",
+    "antigravity/gemini-flash-lite",
+    "antigravity/neon-subagent",
+  ],
+};
+
+export function catalogModelGroups(host = "codex", proxyGroups = null) {
+  const base = Array.isArray(proxyGroups) && proxyGroups.length ? proxyGroups : DEFAULT_MODEL_GROUPS;
+  if (host !== "antigravity") return base;
+  const existing = new Set(base.flatMap(group => group.models));
+  const models = ANTIGRAVITY_MODEL_GROUP.models.filter(id => !existing.has(id));
+  return models.length ? [{ ...ANTIGRAVITY_MODEL_GROUP, models }, ...base] : base;
+}

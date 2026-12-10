@@ -1433,7 +1433,7 @@ class OpenCodexNativeHost:
         should_stop: Callable[[], bool] | None = None,
         on_exhausted: Callable[[], None] | None = None,
     ) -> tuple[dict[str, Any], int, float]:
-        from .context_analysis import _BASE_SYSTEM_PROMPT, _MODE_SYSTEM_PROMPTS, _SCHEMAS
+        from .context_analysis import _BASE_SYSTEM_PROMPT, _MODE_SYSTEM_PROMPTS, _SCHEMAS, compact_context_metadata
         from .data_plane_task import claim_context_chunk, commit_context_fragment, finalize_context_fragments
 
         worker_id = f"neon-ctx-{secrets.token_hex(8)}"
@@ -1504,7 +1504,7 @@ class OpenCodexNativeHost:
                             "scene": row.get("scene", ""),
                             "speaker": row.get("speaker", ""),
                             "source": row.get("source", ""),
-                            "metadata": row.get("metadata") or {},
+                            "metadata": compact_context_metadata(row.get("metadata")),
                             "context_domains": row.get("context_domains") or [],
                         }
                         for idx, row in enumerate(rows)
@@ -1570,8 +1570,41 @@ class OpenCodexNativeHost:
                                 worker_id, completed_units=completed_units, failed_units=failed_units
                             )
                             continue
-                    except Exception:
-                        call_error_code = "malformed_response"
+                    except Exception as exc:
+                        err_msg = str(exc)
+                        if any(
+                            marker in err_msg
+                            for marker in (
+                                "semantic result failed deterministic validation",
+                                "result shape is invalid",
+                                "success result is invalid",
+                            )
+                        ):
+                            call_error_code = "malformed_response"
+                        else:
+                            self._activity.record(
+                                stage="context_analyzer",
+                                event="context_commit_error",
+                                status="error",
+                                counts={"slot": slot},
+                            )
+                            if any(
+                                marker in err_msg
+                                for marker in (
+                                    "claim ownership",
+                                    "claim is not bound",
+                                    "claim owner",
+                                    "claim is not active",
+                                    "claim binding",
+                                )
+                            ):
+                                failed_units += 1
+                                self._update_active_worker(
+                                    worker_id, completed_units=completed_units, failed_units=failed_units
+                                )
+                                had_failure = True
+                                break
+                            call_error_code = "worker_error"
                 elif refused or (isinstance(obj, dict) and obj.get("status") == "refused"):
                     call_error_code = "fallback_required"
                 elif not call_error_code:
