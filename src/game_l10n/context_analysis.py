@@ -49,6 +49,41 @@ _CONTEXT_DEDUP_EXCLUDED_RENDER_APP_FIELDS = frozenset(
         "renderer_file",
     }
 )
+_CONTEXT_WIRE_EXCLUDED_META = frozenset(
+    {
+        "display_scope_evidence",
+        "display_binding_id",
+        "inventory_comparison_key",
+        "source_root_index",
+        "display_projection_of",
+        "parr0t_focused_context",
+        "parr0t_context_fragment_id",
+        "_parr0t_candidate",
+        "_parr0t_review_state",
+    }
+)
+
+
+def compact_context_metadata(metadata: dict[str, Any] | None) -> dict[str, Any]:
+    """Strip bulky internal provenance/hash fields before serializing context wire payloads."""
+
+    if not isinstance(metadata, dict):
+        return {}
+    compacted: dict[str, Any] = {}
+    for key, value in metadata.items():
+        if key in _CONTEXT_WIRE_EXCLUDED_META:
+            continue
+        if key == "render_application" and isinstance(value, dict):
+            stripped_render = {
+                sub_key: sub_val
+                for sub_key, sub_val in value.items()
+                if sub_key not in _CONTEXT_DEDUP_EXCLUDED_RENDER_APP_FIELDS
+            }
+            if stripped_render:
+                compacted[key] = stripped_render
+        else:
+            compacted[key] = value
+    return compacted
 CONTEXT_DISPOSITION_DETERMINISTIC_UI = "deterministic_ui"
 CONTEXT_DISPOSITION_SEMANTIC_REQUIRED = "semantic_required"
 CONTEXT_DISPOSITION_UNCERTAIN_UI = "uncertain_ui"
@@ -958,7 +993,7 @@ def _chunks(segments: list[Segment], max_chars: int) -> list[list[Segment]]:
                     "scene": segment.scene,
                     "speaker": segment.speaker,
                     "source": segment.source,
-                    "metadata": segment.metadata,
+                    "metadata": compact_context_metadata(segment.metadata),
                 },
                 ensure_ascii=False,
                 separators=(",", ":"),
@@ -1085,7 +1120,7 @@ def _payload(
                     "scene": item.scene,
                     "speaker": item.speaker,
                     "source": item.source,
-                    "metadata": item.metadata,
+                    "metadata": compact_context_metadata(item.metadata),
                     "context_domains": sorted(domains_by_id[item.id]),
                 }
                 for index, item in enumerate(chunk)
