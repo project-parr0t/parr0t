@@ -19,6 +19,7 @@ from game_l10n.data_plane_task import (
     _context_progress,
     _context_reconciliation_report,
     _load_context_manifest,
+    _require_context_claim_binding,
     _write_context_manifest,
     finalize_context_fragments,
     _context_claim_status,
@@ -381,6 +382,34 @@ class ContextClaimBindingTests(unittest.TestCase):
                 status = _context_claim_status(self.work, self.output / "relay.json")
                 self.assertEqual(status["claims"]["claimed"], 1)
                 self.assertEqual(status["claims"]["invalid"], 0)
+
+                # Lowering user_model_limits mid-wave blocks *new* high slots,
+                # while still allowing already-admitted slot=3 to commit cleanly.
+                user_model_limits.save_user_model_limits(self.work, {"native-sol": 1})
+                with self.assertRaises(ConfigurationError):
+                    claim_context_chunk(self.work, self.task_path, slot=4)
+
+                claim_path = self.work / claimed["claim_path"]
+                claim_doc = json.loads(claim_path.read_text(encoding="utf-8"))
+                committed = commit_context_fragment(
+                    self.work, self.task_path, claim_path, self.result(claim_doc)
+                )
+                self.assertEqual(committed["status"], "committed")
+                status_after = _context_claim_status(self.work, self.output / "relay.json")
+                self.assertEqual(status_after["claims"]["committed"], 1)
+                self.assertEqual(status_after["claims"]["invalid"], 0)
+
+                # Forged or never-admitted high slot claims remain rejected.
+                forged = {**claim_doc, "slot": 5}
+                with self.assertRaises(ConfigurationError):
+                    _require_context_claim_binding(
+                        self.work,
+                        json.loads(self.task_path.read_text(encoding="utf-8")),
+                        _load_context_manifest(self.work, json.loads(self.task_path.read_text(encoding="utf-8")))[1],
+                        claim_path,
+                        forged,
+                        require_active_owner=False,
+                    )
 
 
 if __name__ == "__main__":
