@@ -45,7 +45,7 @@ function composePrompt(options, roleModels) {
     gameType = "dialogue", koreanPolicy = "check", delivery = "patch",
     fonts = false, images = false, gamePath = "", fallbackAttempts = "", analyzeContext = true,
   } = options;
-  if (!["codex", "omp"].includes(host)) throw new Error("지원하는 호스트를 선택하세요.");
+  if (!["codex", "omp", "antigravity"].includes(host)) throw new Error("지원하는 호스트를 선택하세요.");
   if (!["localize", "migrate"].includes(operation) || !["dialogue", "logic"].includes(gameType) || !Object.hasOwn(policies, koreanPolicy) || !["patch", "mod"].includes(delivery)) {
     throw new Error("선택 항목을 확인하세요.");
   }
@@ -115,6 +115,14 @@ function composePrompt(options, roleModels) {
       : "외부 bootstrap 제어 디렉터리는 실제 게임 작업 workspace가 아니다. 기존 작업이 있으면 먼저 status·요청 바인딩을 확인하고 재초기화하지 마라. 새 작업에만 게임과 Core 밖의 별도 workspace를 초기화하고 최초 요청 원문을 UTF-8 파일로 보존·바인딩하라.",
     "필수 초기화 또는 기존 상태 확인과 user-request 바인딩·검증을 완료한 뒤, 실제 작업의 절대 workspace로 parr0t_session({workspace: <실제 작업 절대 경로>, model: <확인된 오케스트레이션 정확한 ID>, user_requested: true})을 호출하여 첫 공식 제어 세션에 진입하라. 아래 역할 정책에 따라 실제 승인·호환 카탈로그에서 모델을 먼저 확정하고 접두사·버전·가용성을 추측하지 마라. 기존 작업의 명시적 root 선택은 보존하며, 현재 세션을 교체하라는 권한으로 해석하지 마라. 호출 결과의 실제 준비·오류 증거를 확인하고 초기 bootstrap에서 현지화 워커를 직접 실행하지 마라.",
   );
+  else if (host === "antigravity") sections.unshift(
+    "네이티브 호스트는 Antigravity(neon)로 명시 선택했다. 현재 Parr0t Core 체크아웃의 docs/antigravity-sdk.md와 skills/antigravity-progress-dashboard/SKILL.md를 함께 따르라. 외부 작업 폴더에서 status와 user-request 바인딩·검증을 먼저 완료하고, OMP 외부의 정식 제어 승인은 game-l10n framework-mode --workspace <workspace> --mode <mode> --user-requested --neon-root-session <session-id>로 기록하라.",
+    operation === "migrate"
+      ? "기존 프로젝트의 실제 외부 workspace를 먼저 찾아 status·호환성·요청 바인딩을 확인하라. 기존 프로젝트 위에 init-workspace를 실행하거나 신규 현지화 작업으로 대체하지 말고, 유효한 성공·체크포인트를 보존한 채 호환되지 않는 범위만 갱신하라."
+      : "기존 작업이 있으면 먼저 외부 workspace의 status·요청 바인딩을 확인하고 재초기화하지 마라. 새 작업에만 게임 폴더와 Core 밖의 별도 외부 workspace를 초기화하고 최초 요청 원문을 UTF-8 파일로 보존·바인딩하라.",
+    "로컬 OpenCodex 프록시(http://127.0.0.1:10100/v1)를 사용하는 역할은 game-l10n configure-native-host --workspace <workspace> --host neon --endpoint http://127.0.0.1:10100/v1 --protocol neon-opencodex-proxy로 등록하고, game-l10n native-runtime --workspace <workspace> --host neon --transport native-host-api와 game-l10n run-neon-pass로 웨이브를 결정적으로 진행하라. antigravity/...로 명시 지정된 역할은 OpenCodex 프록시나 외부 API로 우회하지 말고 Antigravity 서브에이전트(invoke_subagent)로 실행하라(antigravity/gemini-pro→pro, antigravity/gemini-flash→flash, antigravity/gemini-flash-lite→flash_lite, antigravity/neon-subagent→inherit). ~/.parr0t/user-controls/의 사용자 잠금 역할 정책과 모델별 동시 실행 상한은 에이전트가 변경·우회하지 마라.",
+    "진행 현황은 game-l10n render-progress-dashboard로 정적 text-free HTML 대시보드 아티팩트를 1회 생성하고, 백그라운드 game-l10n watch-progress-dashboard --workspace <workspace> --serve-http로 외부 상태 JSON과 JSONL 활동 로그만 주기 갱신하라. 매 틱마다 HTML/Markdown 아티팩트를 덮어쓰거나 채팅 알림을 반복하지 말고, 패널 전용 RAM 라이브 스트림 엔드포인트는 에이전트가 조회하지 마라. 대시보드와 로그에는 원문·번역문·대상 ID·게임 파일 경로를 절대 기록하지 마라.",
+  );
   sections.push([
     "역할 정책: 로직 수정과 검증은 최고 지능, 오케스트레이션·강검수·수정은 중간 지능, 기초 번역·약검수는 낮은 지능 모델이 담당한다. Codex/OpenCodex의 기본 계열은 각각 Astra, Sol, Luna다. 명시한 정확한 역할 ID와 기존 명시적 바인딩이 항상 우선하며 문맥 분석 역할은 임의 변경하지 마라.",
     ...defaultRoles.map(([role, label, family, tier]) => `미지정 ${label}: ${family} 계열 (${tier}, ${role}). 기존 명시적 역할 바인딩이 없을 때만 실제 승인·전송 호환 카탈로그의 같은 계열에서 숫자 버전 근거가 있는 최신 모델을 선택하라.`),
@@ -129,8 +137,10 @@ function composePrompt(options, roleModels) {
       "모델 선택 우선순위: 이 초기 사용자 프롬프트·템플릿의 명시적 역할별 모델 선택이 preset 모델 기본값보다 우선한다. preset은 기본값이지 모델 선택을 고정하는 권한이 아니다. 정확한 ID(제공자·경로·접미사 포함)를 보존하고 지정한 역할 슬롯만 교체하라. 미지정 역할과 나머지 경로는 기존 설정을 유지하라.",
       host === "omp"
         ? "명시 선택한 OMP의 허용된 역할만 다음 native-runtime 명령으로 기록하라. API 역할에 적용하거나 API/native를 암묵적으로 교환하지 마라:"
-        : "현재 네이티브 호스트에서 허용된 역할의 명시 선택은 다음 native-runtime 명령으로 기록하라. <current-native-host>는 이미 선택한 codex 또는 omp로 채우고, API 역할에 이 명령을 적용하거나 API/native를 암묵적으로 교환하지 마라:",
-      `game-l10n native-runtime --workspace <workspace> --host ${host === "omp" ? "omp" : "<current-native-host>"} ${bindings} --user-requested-models`,
+        : host === "antigravity"
+          ? "명시 선택한 Antigravity(neon)의 허용된 역할만 다음 native-runtime 명령으로 기록하라. API 역할에 적용하거나 API/native를 암묵적으로 교환하지 마라:"
+          : "현재 네이티브 호스트에서 허용된 역할의 명시 선택은 다음 native-runtime 명령으로 기록하라. <current-native-host>는 이미 선택한 codex, omp 또는 neon으로 채우고, API 역할에 이 명령을 적용하거나 API/native를 암묵적으로 교환하지 마라:",
+      `game-l10n native-runtime --workspace <workspace> --host ${host === "omp" ? "omp" : host === "antigravity" ? "neon --transport native-host-api" : "<current-native-host>"} ${bindings} --user-requested-models`,
       "선택한 호스트·허용된 전송 경로와 호환되지 않거나 호스트가 아직 바인딩되지 않았으면 정확한 요청을 보존한 pending으로 유지하라. 다른 모델이나 제공자로 대체하거나 실패·거부·경로 소진으로 해석하지 마라. provider mode, 제공자 역할 권한, 엔드포인트·자격 증명, 대상별 호출 상한, 시작된 워커의 바인딩·실행 증거와 완료 결과를 변경하지 마라.",
     ].join("\n"));
   }
