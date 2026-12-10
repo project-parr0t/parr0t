@@ -402,6 +402,121 @@ class NeonHostTests(unittest.TestCase):
             self.assertEqual([w["task_key"] for w in reply["workers"]], ["worker-1", "worker-2"])
             self.assertTrue({1, 2, 3, 4}.issubset(seen_slots))
 
+    def test_context_slot_strips_internal_metadata_and_does_not_mask_claim_ownership_errors(self) -> None:
+        from game_l10n.coverage import save_inventory_attestation
+        from game_l10n.data_plane_task import prepare_data_plane_task
+        from game_l10n.neon_host import OpenCodexNativeHost
+
+        inputs = self.workspace / "inputs"
+        inputs.mkdir(exist_ok=True)
+        primary, independent = inputs / "primary.json", inputs / "independent.json"
+        seg_meta = {
+            "file": "scenes/day1.txt",
+            "ui_slot_role": "label",
+            "display_scope_evidence": {"kind": "positive_display_binding", "blob": "X" * 5000},
+            "display_binding_id": "d" * 64,
+            "inventory_comparison_key": "k" * 64,
+            "source_root_index": 0,
+        }
+        inventory = {
+            "schema": "parr0t.source-inventory.v1",
+            "method": "synthetic-primary",
+            "implementation_fingerprint": "synthetic-primary-v1",
+            "coverage": {"declared_complete": True, "exclusions": []},
+            "segments": [
+                {
+                    "id": "synthetic-ctx-1",
+                    "source": "SYNTHETIC CONTEXT LINE",
+                    "speaker": "SpeakerA",
+                    "scene": "Scene1",
+                    "metadata": seg_meta,
+                }
+            ],
+        }
+        primary.write_text(json.dumps(inventory), encoding="utf-8")
+        independent.write_text(
+            json.dumps({**inventory, "method": "synthetic-independent", "implementation_fingerprint": "syn-ind-v1"}),
+            encoding="utf-8",
+        )
+        save_inventory_attestation(self.workspace, primary, independent)
+        game_dir = self.root / "game"
+        game_dir.mkdir(exist_ok=True)
+        cfg = json.loads((self.workspace / "game-l10n.json").read_text(encoding="utf-8"))
+        cfg["game_roots"] = [str(game_dir)]
+        cfg["sdk_selection"] = {"inventory_fingerprint": "synthetic-sdk"}
+        cfg["routing"]["context_analyzers"] = ["native-luna"]
+        (self.workspace / "game-l10n.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+        profile = configure_native_host(
+            self.workspace, "neon", self.endpoint, protocol=NEON_OPENCODEX_PROTOCOL, max_workers=2
+        )
+        configure_native_runtime(
+            self.workspace,
+            "neon",
+            {"native-luna": "opencodex/gpt-6-luna:high"},
+        )
+        probe_native_host(self.workspace, "native-luna", live=True, poll_seconds=0)
+        host_profile = json.loads((self.workspace / profile["profile"]).read_text(encoding="utf-8"))
+        out_dir = self.workspace / ".game-l10n" / "data-plane" / "context_analyzer"
+        prepare_data_plane_task(
+            self.workspace,
+            out_dir,
+            worker_role="context_analyzer",
+            config=cfg,
+            sdk_activation={"status": "active"},
+        )
+        task_rel = ".game-l10n/data-plane/context_analyzer/task.json"
+        task_item = {"task_key": "worker-1", "task": task_rel, "slot": 1, "finalizer": False}
+        host = OpenCodexNativeHost(self.workspace, host_profile)
+
+        captured_users: list[dict] = []
+
+        def fake_call_model_json(self_host, *, user, **kwargs):
+            captured_users.append(json.loads(user))
+            return (
+                {
+                    "status": "success",
+                    "reason": "",
+                    "global_style_rules": [],
+                    "terminology_rules": [],
+                    "reference_cues": [],
+                    "story_summary": "SYNTHETIC STORY",
+                    "scenes": [],
+                    "characters": [],
+                    "relationship_timeline": [],
+                    "dialogue_contexts": [],
+                },
+                False,
+                42,
+                5.0,
+            )
+
+        with (
+            patch.object(OpenCodexNativeHost, "_call_model_json", new=fake_call_model_json),
+            patch(
+                "game_l10n.data_plane_task.commit_context_fragment",
+                side_effect=ValueError("E_CONTEXT_FRAGMENT_INVALID: claim ownership is invalid"),
+            ),
+        ):
+            row, tokens, _ = host._run_context_slot(
+                task_item,
+                "opencodex/gpt-6-luna:high",
+                "gpt-6-luna",
+                "high",
+                "responses",
+            )
+
+        self.assertEqual(tokens, 42)
+        self.assertEqual(row["status"], "failed")
+        self.assertEqual(len(captured_users), 1)
+        sent_meta = captured_users[0]["lines"][0]["metadata"]
+        self.assertEqual(sent_meta, {"file": "scenes/day1.txt", "ui_slot_role": "label"})
+        # Verify the result file still holds the model's success result and was NOT overwritten with malformed_response.
+        result_files = list((self.workspace / ".game-l10n/context-progress/claims").glob("*/*/neon-slot-*.result.json"))
+        self.assertEqual(len(result_files), 1)
+        result_doc = json.loads(result_files[0].read_text(encoding="utf-8"))
+        self.assertEqual(result_doc["status"], "success")
+        self.assertEqual(result_doc["issue_code"], "")
+
 
 if __name__ == "__main__":
     unittest.main()
