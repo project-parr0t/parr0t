@@ -2047,7 +2047,10 @@ def _validate_manifest_rows(
     # Ordinary results keep the existing fast path. Optional empty results must
     # join the exact prepared source, including its immutable adapter metadata.
     if not bound_segments and any(
-        row.get("status") == "success" and row.get("text") == "" for row in rows
+        row.get("status") == "success"
+        and isinstance(row.get("text"), str)
+        and not row.get("text").strip()
+        for row in rows
     ):
         from .formats import read_segments
 

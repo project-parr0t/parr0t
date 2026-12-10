@@ -2786,6 +2786,44 @@ class NativePassTests(unittest.TestCase):
         self.assertEqual(stopped["counts"]["imported_waves"], 1)
         self.assertEqual(stopped["imported_wave"]["wave"], 1)
 
+    def test_whitespace_only_success_loads_bound_segments_without_empty_string_row(self) -> None:
+        from game_l10n.native_pass import _validate_manifest_rows
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            source = root / "source.jsonl"
+            results = root / "results"
+            segments = [Segment("syn-ws-1", " "), Segment("syn-txt-2", "SYNTHETIC")]
+            self._write_rows(source, [asdict(s) for s in segments])
+            tasks = root / "tasks"
+            prepare_native_tasks(root, source, read_segments(source), tasks, max_records=2, max_workers=1)
+            manifest = json.loads((tasks / "manifest.json").read_text(encoding="utf-8"))
+
+            res_path = results / "task-0001.jsonl"
+            self._write_rows(
+                res_path,
+                [
+                    {"target_id": "syn-ws-1", "status": "success", "text": " "},
+                    {"target_id": "syn-txt-2", "status": "success", "text": "SYNTHETIC_KO"},
+                ],
+            )
+            stamped_ok = [json.loads(line) for line in res_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+            bound_segments: dict[str, Segment] = {}
+            validated = _validate_manifest_rows(
+                root, manifest, stamped_ok, bound_segments=bound_segments
+            )
+            self.assertEqual(validated[0]["text"], " ")
+            self.assertIn("syn-ws-1", bound_segments)
+
+            # Without empty_target_allowed metadata, replacing whitespace-only source with "" still fails.
+            bad_rows = [
+                {**stamped_ok[0], "text": ""},
+                stamped_ok[1],
+            ]
+            fresh_segments: dict[str, Segment] = {}
+            with self.assertRaisesRegex(ValueError, "reports success without text"):
+                _validate_manifest_rows(root, manifest, bad_rows, bound_segments=fresh_segments)
+
 
 if __name__ == "__main__":
     unittest.main()
