@@ -517,6 +517,40 @@ class NeonHostTests(unittest.TestCase):
         self.assertEqual(result_doc["status"], "success")
         self.assertEqual(result_doc["issue_code"], "")
 
+    def test_convert_batch_rows_enforces_whitespace_and_empty_target_integrity(self) -> None:
+        from game_l10n.neon_host import OpenCodexNativeHost
+
+        profile = configure_native_host(
+            self.workspace, "neon", self.endpoint, protocol=NEON_OPENCODEX_PROTOCOL, max_workers=1
+        )
+        host_profile = json.loads((self.workspace / profile["profile"]).read_text(encoding="utf-8"))
+        host = OpenCodexNativeHost(self.workspace, host_profile)
+
+        batch_rows = [
+            {"target_id": "syn-ws-keep", "segment": {"id": "syn-ws-keep", "source": " ", "metadata": {}}},
+            {"target_id": "syn-ws-drop", "segment": {"id": "syn-ws-drop", "source": " ", "metadata": {}}},
+            {"target_id": "syn-text-ws", "segment": {"id": "syn-text-ws", "source": "SYNTHETIC", "metadata": {}}},
+        ]
+        response_obj = {
+            "rows": [
+                {"target_id": "syn-ws-keep", "status": "success", "text": " "},
+                {"target_id": "syn-ws-drop", "status": "success", "text": ""},
+                {"target_id": "syn-text-ws", "status": "success", "text": "   "},
+            ]
+        }
+        converted = host._convert_batch_rows(
+            batch_rows,
+            response_obj,
+            pass_kind="translation",
+            findings_required=False,
+            provider="native-translation",
+            exact_model="opencodex/gpt-6-luna:high",
+        )
+        self.assertIn("syn-ws-keep", converted)
+        self.assertEqual(converted["syn-ws-keep"]["text"], " ")
+        self.assertNotIn("syn-ws-drop", converted)
+        self.assertNotIn("syn-text-ws", converted)
+
 
 if __name__ == "__main__":
     unittest.main()
