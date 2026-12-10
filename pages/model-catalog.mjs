@@ -20,8 +20,13 @@ export function proxyModelGroups(catalog) {
 }
 
 export const ANTIGRAVITY_MODEL_GROUP = {
-  label: "Antigravity",
-  models: ["antigravity/neon-subagent"],
+  label: "Antigravity (Gemini 서브에이전트)",
+  models: [
+    "antigravity/gemini-pro",
+    "antigravity/gemini-flash",
+    "antigravity/gemini-flash-lite",
+    "antigravity/neon-subagent",
+  ],
 };
 
 export function catalogModelGroups(host = "codex", proxyGroups = null) {
@@ -29,5 +34,5 @@ export function catalogModelGroups(host = "codex", proxyGroups = null) {
   if (host !== "antigravity") return base;
   const existing = new Set(base.flatMap(group => group.models));
   const models = ANTIGRAVITY_MODEL_GROUP.models.filter(id => !existing.has(id));
-  return models.length ? [...base, { ...ANTIGRAVITY_MODEL_GROUP, models }] : base;
+  return models.length ? [{ ...ANTIGRAVITY_MODEL_GROUP, models }, ...base] : base;
 }

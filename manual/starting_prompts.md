@@ -6,7 +6,7 @@
 
 **실행 호스트**에서 Codex, Antigravity 또는 OMP를 선택하세요. Codex와 Antigravity는 프롬프트를 복사해 게임 내용을 아직 읽지 않은 새 세션에 게임 폴더 경로와 함께 전달합니다. OMP는 설명문 대신 **PowerShell 실행 명령**을 복사하며, PowerShell에 붙여 넣어 실행합니다. 저장하면 Codex·Antigravity는 `.txt`, OMP는 UTF-8 `.ps1` 파일입니다. 호스트를 바꿔도 입력한 경로와 모델 선택은 유지됩니다. 게임 대사나 추출문을 대화에 붙여 넣지 마세요.
 
-Antigravity를 선택하면 OMP 외부의 `neon` 네이티브 호스트(`http://127.0.0.1:10100/v1`, `neon-opencodex-proxy`), `antigravity/neon-subagent` 서브에이전트 라우팅, text-free 진행 대시보드(`render-progress-dashboard` · `watch-progress-dashboard`) 규약을 함께 포함하며 공통 폴백 모델 목록에서도 `antigravity/neon-subagent`를 바로 고를 수 있습니다. 자세한 연동 규약은 [Antigravity SDK 문서](../docs/antigravity-sdk.md)를 참고하세요.
+Antigravity를 선택하면 OMP 외부의 `neon` 네이티브 호스트(`http://127.0.0.1:10100/v1`, `neon-opencodex-proxy`), Antigravity 서브에이전트 라우팅, text-free 진행 대시보드(`render-progress-dashboard` · `watch-progress-dashboard`) 규약을 함께 포함하며, **모델·문맥** 역할 입력란과 **폴백·검수** 목록 모두에서 Gemini 서브에이전트(`antigravity/gemini-pro`, `antigravity/gemini-flash`, `antigravity/gemini-flash-lite`, `antigravity/neon-subagent`)를 바로 선택할 수 있습니다. 자세한 연동 규약은 [Antigravity SDK 문서](../docs/antigravity-sdk.md)를 참고하세요.
 
 OMP에는 설치된 OMP와 현재 공식 Parr0t Core 체크아웃이 필요합니다. **현재 Parr0t Core 폴더**에는 절대 경로를 입력하며, 비우면 `$HOME/parr0t`를 사용합니다. 명령은 Core가 없으면 모델을 시작하기 전에 실패하며 자동 clone·설치·게임 실행을 하지 않습니다. 게임 폴더가 아닌 별도 외부 제어 폴더에서 정확한 Core의 `omp-native-process.mjs`를 `--trusted-extension`으로 로드하고, 명시적 전체 부트스트랩의 첫 진입점인 `parr0t_session`을 통해 요청에 따른 공식 컨트롤러를 시작합니다. 전역 확장 등록이나 전역 설정 변경은 필요 없습니다.
 

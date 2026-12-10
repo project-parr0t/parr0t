@@ -334,17 +334,26 @@ test("missing current Core fails before invoking even the synthetic OMP consumer
   assert.equal(received, undefined);
 });
 
-test("catalogModelGroups exposes antigravity/neon-subagent only for Antigravity without duplicates", () => {
+test("catalogModelGroups exposes Antigravity Gemini subagent models only for Antigravity without duplicates", () => {
   assert.deepEqual(catalogModelGroups("codex"), DEFAULT_MODEL_GROUPS);
   assert.deepEqual(catalogModelGroups("omp"), DEFAULT_MODEL_GROUPS);
-  assert.deepEqual(catalogModelGroups("antigravity"), [...DEFAULT_MODEL_GROUPS, ANTIGRAVITY_MODEL_GROUP]);
+  assert.deepEqual(ANTIGRAVITY_MODEL_GROUP.models, [
+    "antigravity/gemini-pro",
+    "antigravity/gemini-flash",
+    "antigravity/gemini-flash-lite",
+    "antigravity/neon-subagent",
+  ]);
+  assert.deepEqual(catalogModelGroups("antigravity"), [ANTIGRAVITY_MODEL_GROUP, ...DEFAULT_MODEL_GROUPS]);
 
   const proxy = [{ label: "OpenCodex", models: ["gpt-6-astra", "gpt-6.1-sol"] }];
   assert.deepEqual(catalogModelGroups("codex", proxy), proxy);
-  assert.deepEqual(catalogModelGroups("antigravity", proxy), [...proxy, ANTIGRAVITY_MODEL_GROUP]);
+  assert.deepEqual(catalogModelGroups("antigravity", proxy), [ANTIGRAVITY_MODEL_GROUP, ...proxy]);
 
-  const proxyWithNeon = [{ label: "OpenCodex", models: ["gpt-6-astra", "antigravity/neon-subagent"] }];
-  assert.deepEqual(catalogModelGroups("antigravity", proxyWithNeon), proxyWithNeon);
+  const proxyWithGemini = [{ label: "OpenCodex", models: ["gpt-6-astra", "antigravity/gemini-flash", "antigravity/neon-subagent"] }];
+  assert.deepEqual(catalogModelGroups("antigravity", proxyWithGemini), [
+    { label: ANTIGRAVITY_MODEL_GROUP.label, models: ["antigravity/gemini-pro", "antigravity/gemini-flash-lite"] },
+    ...proxyWithGemini,
+  ]);
 });
 
 test("Antigravity host prompts emit neon SDK, proxy, subagent, and dashboard guidance", () => {
@@ -358,7 +367,10 @@ test("Antigravity host prompts emit neon SDK, proxy, subagent, and dashboard gui
     "render-progress-dashboard",
     "watch-progress-dashboard",
     "~/.parr0t/user-controls/",
-    "antigravity/neon-subagent",
+    "antigravity/gemini-pro→pro",
+    "antigravity/gemini-flash→flash",
+    "antigravity/gemini-flash-lite→flash_lite",
+    "antigravity/neon-subagent→inherit",
   ]) {
     assert.ok(localized.includes(snippet), `missing Antigravity snippet: ${snippet}`);
   }
@@ -375,11 +387,12 @@ test("Antigravity host prompts emit neon SDK, proxy, subagent, and dashboard gui
   assert.ok(migration.includes("docs/antigravity-sdk.md"));
 });
 
-test("Antigravity explicit roles bind neon native-host-api and keep subagent fallback separate from OpenCodex proxy", () => {
+test("Antigravity explicit roles bind neon native-host-api and keep Gemini subagents separate from OpenCodex proxy", () => {
   const prompt = buildPrompt({
     host: "antigravity",
-    baseModel: "gpt-6-luna",
-    fallbackModel: "antigravity/neon-subagent",
+    baseModel: "antigravity/gemini-flash",
+    strongModel: "antigravity/gemini-pro",
+    fallbackModel: "antigravity/gemini-pro",
     fallbackViaOpenCodex: false,
     fallbackAttempts: "4",
   });
@@ -387,22 +400,27 @@ test("Antigravity explicit roles bind neon native-host-api and keep subagent fal
     "--workspace", "<workspace>",
     "--host", "neon",
     "--transport", "native-host-api",
-    "--role-model", "translation=gpt-6-luna",
-    "--role-model", "translation-fallback=antigravity/neon-subagent",
-    "--role-model", "review-fallback=antigravity/neon-subagent",
+    "--role-model", "translation=antigravity/gemini-flash",
+    "--role-model", "strong-review=antigravity/gemini-pro",
+    "--role-model", "translation-fallback=antigravity/gemini-pro",
+    "--role-model", "review-fallback=antigravity/gemini-pro",
     "--user-requested-models",
   ]);
   assert.deepEqual(commandArgs(prompt, "review-policy"), [
     "--workspace", "<workspace>",
-    "--fallback-model", "antigravity/neon-subagent",
+    "--fallback-model", "antigravity/gemini-pro",
     "--max-calls", "4",
     "--user-requested",
   ]);
   assert.ok(!prompt.includes("공통 폴백 모델은 감지된 OpenCodex 프록시 카탈로그에서 선택했다."));
 });
 
-test("prompt composer HTML exposes the Antigravity host option and help notice", () => {
+test("prompt composer HTML exposes the Antigravity host option, help notice, and role-model datalist", () => {
   const html = readFileSync(resolve("pages/index.html"), "utf8");
   assert.match(html, /<option value="antigravity">Antigravity · 프롬프트<\/option>/);
   assert.match(html, /id="antigravity-help" hidden/);
+  assert.match(html, /<datalist id="role-model-options"><\/datalist>/);
+  for (const name of ["logicModel", "orchestrationModel", "baseModel", "triageModel", "strongModel", "rewriteModel", "contextModel", "fallbackModel", "reviewFallbackModel"]) {
+    assert.match(html, new RegExp(`<input name="${name}"[^>]*list="role-model-options"`));
+  }
 });

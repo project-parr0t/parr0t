@@ -7,6 +7,7 @@ const status = document.querySelector("#status");
 const copy = document.querySelector("#copy");
 const download = document.querySelector("#download");
 const picker = document.querySelector("#fallback-preset");
+const roleModelOptions = document.querySelector("#role-model-options");
 const proxyToggle = document.querySelector("#use-proxy");
 const catalogStatus = document.querySelector("#catalog-status");
 let activeProxyGroups = null;
@@ -17,12 +18,24 @@ let catalogRequest;
 function showModels(groups) {
   const selected = form.elements.fallbackModel.value;
   picker.replaceChildren(new Option("미지정", ""), new Option("직접 입력", "__custom__"));
+  const roleOptions = [];
+  const seenRoleModels = new Set();
   for (const group of groups) {
     const element = document.createElement("optgroup");
     element.label = group.label;
-    for (const id of group.models) element.append(new Option(id, id));
+    for (const id of group.models) {
+      element.append(new Option(id, id));
+      if (!seenRoleModels.has(id)) {
+        seenRoleModels.add(id);
+        const option = document.createElement("option");
+        option.value = id;
+        option.label = group.label;
+        roleOptions.push(option);
+      }
+    }
     picker.append(element);
   }
+  roleModelOptions?.replaceChildren(...roleOptions);
   picker.value = selected && [...picker.options].some(option => option.value === selected) ? selected : selected ? "__custom__" : "";
   update();
 }
@@ -34,11 +47,11 @@ function renderCatalog() {
   if (catalogState === "loading") {
     catalogStatus.textContent = "로컬 연결 확인 중";
   } else if (catalogState === "proxy") {
-    catalogStatus.textContent = antigravity ? "OpenCodex · Antigravity" : "OpenCodex 모델 감지";
+    catalogStatus.textContent = antigravity ? "Antigravity (Gemini) · OpenCodex" : "OpenCodex 모델 감지";
   } else if (catalogState === "fallback") {
-    catalogStatus.textContent = antigravity ? "로컬 연결 미확인 · 기본 + Antigravity" : "로컬 연결 미확인 · 기본 목록";
+    catalogStatus.textContent = antigravity ? "로컬 연결 미확인 · Antigravity (Gemini) + 기본" : "로컬 연결 미확인 · 기본 목록";
   } else {
-    catalogStatus.textContent = antigravity ? "GPT / Claude / Antigravity" : "GPT / Claude";
+    catalogStatus.textContent = antigravity ? "Antigravity (Gemini) / GPT / Claude" : "GPT / Claude";
   }
 }
 
