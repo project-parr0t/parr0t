@@ -95,6 +95,17 @@ def read_segments(path: Path, *, context_provenance: dict | None = None) -> list
                           "serialized_empty" if name in row else "absent")
                    for name in ("previous", "next")},
             }
+    if not preserve_adjacency and suffix == ".jsonl" and segments and all(
+        isinstance(seg.metadata.get("_parr0t_review_state"), dict)
+        and isinstance(seg.metadata["_parr0t_review_state"].get("queue_receipt"), str)
+        and bool(seg.metadata["_parr0t_review_state"].get("queue_receipt"))
+        for seg in segments
+    ):
+        preserve_adjacency = True
+        if context_provenance is not None:
+            for provenance in context_provenance.values():
+                provenance["previous"] = "serialized_bound"
+                provenance["next"] = "serialized_bound"
     if preserve_adjacency:
         return segments
     for index, segment in enumerate(segments):
