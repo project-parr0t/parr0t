@@ -138,6 +138,34 @@ class FormatTests(unittest.TestCase):
         self.assertEqual(segments[0].next, "SOURCE_1")
         self.assertEqual(segments[-1].previous, "SOURCE_998")
 
+    def test_bound_jsonl_review_queue_preserves_adjacency(self) -> None:
+        rows = [
+            {
+                "id": "syn-q-1",
+                "source": "SYNTHETIC A",
+                "previous": "",
+                "next": "",
+                "metadata": {"_parr0t_review_state": {"queue_receipt": "a" * 64}},
+            },
+            {
+                "id": "syn-q-2",
+                "source": "SYNTHETIC B",
+                "previous": "",
+                "next": "",
+                "metadata": {"_parr0t_review_state": {"queue_receipt": "a" * 64}},
+            },
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "strong-input.jsonl"
+            path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+            construction = {}
+            segments = read_segments(path, context_provenance=construction)
+            self.assertEqual([(s.previous, s.next) for s in segments], [("", ""), ("", "")])
+            self.assertTrue(
+                all(p["previous"] == "serialized_bound" and p["next"] == "serialized_bound"
+                    for p in construction.values())
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
