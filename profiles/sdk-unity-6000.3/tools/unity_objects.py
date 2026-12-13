@@ -422,12 +422,15 @@ _SERIALIZED_KEY_EXACT = frozenset({
     'document', 'key', 'id', 'guid', 'hash', 'path', 'scriptPath', 'lineHash',
     'sourceFontFileGUID', 'referencedFontAssetGUID', 'referencedTextAssetGUID',
     'variableKey', 'targetVariable', 'targetVariableKey', 'fieldId', 'locationId',
-    'categoryId',
+    'categoryId', 'tag', 'tags',
 })
 _SERIALIZED_KEY_SUFFIXES = (
     'Key', 'Keys', 'Id', 'Ids', 'Variable', 'VariableKey', 'VariableKeys',
     'ManagedTextKey', 'Guid', 'GUID', 'Hash', 'SceneName', 'PrefabName',
-    'ShaderName', 'AssetPath', 'FilePath',
+    'ShaderName', 'AssetPath', 'FilePath', 'Tag', 'Tags',
+)
+_SERIALIZED_KEY_CONTAINS = (
+    'ResultTag', 'StateTag', 'TransitionTag', 'VariableKey', 'ManagedTextKey',
 )
 _SERIALIZED_DISPLAY_LEAF_ALLOW = frozenset({
     'DisplayName', 'displayName', 'displayLabel', 'description', 'm_Text', 'm_text',
@@ -449,7 +452,11 @@ def _is_serialized_key_field(field_path):
     leaf = next((p for p in reversed(field_path) if isinstance(p, str) and p != 'value'), None)
     if leaf is None or leaf in _SERIALIZED_DISPLAY_LEAF_ALLOW:
         return False
-    return leaf in _SERIALIZED_KEY_EXACT or leaf.endswith(_SERIALIZED_KEY_SUFFIXES)
+    return (
+        leaf in _SERIALIZED_KEY_EXACT
+        or leaf.endswith(_SERIALIZED_KEY_SUFFIXES)
+        or any(tok in leaf for tok in _SERIALIZED_KEY_CONTAINS)
+    )
 
 
 def _display_field_reason(class_id, path, binding, ui_type, descriptor=None, source=None):

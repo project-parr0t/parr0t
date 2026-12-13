@@ -609,9 +609,11 @@ class ObjectPatchTests(unittest.TestCase):
         patched = objects.patch_serialized(raw, [replacement(1, ['caption'], 'VISIBLE', 'REPLACED')], managed_types=types_)
         self.assertEqual([r['source'] for r in scan(patched, managed_types=types_)['occurrences']
                           if r['location']['field_path'] == ['caption']], ['REPLACED'])
-        # Fixtures omitting 'serializable' remain untouched and still parse.
         raw_legacy, legacy_types = managed_fixture()
         self.assertTrue(any(r['source'] == 'DUPLICATE' for r in scan(raw_legacy, managed_types=legacy_types)['occurrences']))
+        self.assertTrue(objects._is_serialized_key_field(['maxTransitionResultTag']))
+        self.assertTrue(objects._is_serialized_key_field(['maxTransitionResultTagWhenSleeping']))
+        self.assertFalse(objects._is_serialized_key_field(['categories', 0, 'defaultLabel']))
 
 
 if __name__ == '__main__':
