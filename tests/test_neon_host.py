@@ -551,6 +551,354 @@ class NeonHostTests(unittest.TestCase):
         self.assertNotIn("syn-ws-drop", converted)
         self.assertNotIn("syn-text-ws", converted)
 
+    def test_compact_task_payload_strips_binary_meta_and_stale_review_findings(self) -> None:
+        from game_l10n.neon_host import _compact_task_payload
+
+        row = {
+            "target_id": "syn-rev-1",
+            "segment": {
+                "id": "syn-rev-1",
+                "source": "SYNTHETIC_SOURCE",
+                "metadata": {
+                    "file": "resources.assets",
+                    "order": 7,
+                    "location": {"object_id": 999, "field_path": ["m_text"]},
+                    "unity_kind": "serialized_string",
+                    "display_scope_evidence": {"kind": "positive"},
+                    "_parr0t_candidate": {"text": "SYNTHETIC_KO"},
+                    "_parr0t_review_state": {
+                        "metadata": {
+                            "rewrite_issues": ["meaning"],
+                            "rewrite_findings": {"items": [{"issue": "meaning", "candidate_span": "OLD"}]},
+                            "target_language_risk": ["target_script_absent"],
+                        },
+                        "attempts": [{"stage": "review-rewrite", "status": "error", "issues": ["formatting"]}],
+                    },
+                },
+            },
+        }
+        review_obj = json.loads(_compact_task_payload([row], "review"))
+        rev_item = review_obj["items"][0]
+        self.assertEqual(rev_item["metadata"], {"unity_kind": "serialized_string"})
+        self.assertEqual(rev_item["review_feedback"], {"target_language_risk": ["target_script_absent"]})
+
+        rewrite_obj = json.loads(_compact_task_payload([row], "rewrite"))
+        rw_fb = rewrite_obj["items"][0]["review_feedback"]
+        self.assertEqual(rw_fb["rewrite_issues"], ["meaning"])
+        self.assertIn("rewrite_findings", rw_fb)
+        self.assertEqual(rw_fb["last_rewrite_issues"], ["formatting"])
+
+    def test_render_native_task_view_and_validate_native_task_result(self) -> None:
+        from game_l10n.content_source_policy import direct_model_provenance
+        from game_l10n.errors import ConfigurationError
+        from game_l10n.native_runtime import configure_native_runtime
+        from game_l10n.neon_host import _hoist_shared_guidance, render_native_task_view, validate_native_task_result
+
+        cfg_path = self.workspace / "game-l10n.json"
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        cfg["routing"]["review_triagers"] = []
+        cfg_path.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+        configure_native_host(
+            self.workspace, "neon", self.endpoint, protocol=NEON_OPENCODEX_PROTOCOL, max_workers=2
+        )
+        configure_native_runtime(
+            self.workspace,
+            "neon",
+            {"native-review-fallback": "antigravity/neon-subagent"},
+        )
+        shared_fc = {
+            "functional_context": {
+                "summary": "SYNTHETIC_SUMMARY",
+                "relevant_screens": [{"screen": "MENU", "evidence_line_ids": ["ev-1", "ev-2"]}],
+            },
+            "localization_context": {"terminology_rules": ["MENU -> 메뉴"]},
+        }
+        segments = [
+            Segment(
+                "syn-fb-1",
+                "SYNTHETIC_SRC_1",
+                metadata={
+                    "file": "a.assets",
+                    "order": 0,
+                    "location": {"object_id": 1},
+                    "parr0t_focused_context": shared_fc,
+                    "_parr0t_candidate": {"text": "합성 번역 1", "generation": 1, "digest": stable_hash("합성 번역 1"), "provider": "native-luna"},
+                    "_parr0t_review_state": {
+                        "candidate_digest": stable_hash("합성 번역 1"),
+                        "candidate_generation": 1,
+                        "metadata": {
+                            "rewrite_issues": ["stale_issue"],
+                            "rewrite_findings": {"items": [{"issue": "meaning"}]},
+                        },
+                    },
+                },
+            ),
+            Segment(
+                "syn-fb-2",
+                "SYNTHETIC_SRC_2",
+                metadata={
+                    "file": "b.assets",
+                    "order": 1,
+                    "location": {"object_id": 2},
+                    "parr0t_focused_context": shared_fc,
+                    "_parr0t_candidate": {"text": "잘못된 표현 2", "generation": 1, "digest": stable_hash("잘못된 표현 2"), "provider": "native-luna"},
+                },
+            ),
+        ]
+        source = self.workspace / "fb-source.jsonl"
+        source.write_text("".join(json.dumps(asdict(s)) + "\n" for s in segments), encoding="utf-8")
+        tasks_dir = self.workspace / ".game-l10n/native-passes/fb-test/tasks"
+        manifest_info = prepare_native_tasks(
+            self.workspace,
+            source,
+            segments,
+            tasks_dir,
+            pass_kind="review",
+            review_tier="strong",
+            content_source_task_kind="strong_review",
+            route_binding={"provider": "native-review-fallback", "model": "antigravity/neon-subagent", "attempt": 1},
+        )
+        manifest_path = Path(manifest_info["manifest"])
+        task_path = Path(manifest_info["artifacts"][0])
+
+        # Hoist shared guidance (>=2 items) into top-level tables while leaving unique entries inline
+        synthetic_items = [
+            {
+                "target_id": "a",
+                "matched_global_guidance": {
+                    "matched_terminology_rules": ["RULE_SHARED", "RULE_UNIQUE_1"],
+                    "active_conflict_warnings": [{"source": "MENU", "choices": ["메뉴", "차림"]}],
+                },
+            },
+            {
+                "target_id": "b",
+                "matched_global_guidance": {
+                    "matched_terminology_rules": ["RULE_SHARED", "RULE_UNIQUE_2"],
+                    "active_conflict_warnings": [{"source": "MENU", "choices": ["메뉴", "차림"]}],
+                },
+            },
+        ]
+        shared_terms, shared_conflicts = _hoist_shared_guidance(synthetic_items)
+        self.assertEqual(shared_terms, {"tr_1": "RULE_SHARED"})
+        self.assertEqual(shared_conflicts, {"cw_1": {"source": "MENU", "choices": ["메뉴", "차림"]}})
+        self.assertEqual(synthetic_items[0]["matched_global_guidance"]["matched_terminology_rules"], ["tr_1", "RULE_UNIQUE_1"])
+        self.assertEqual(synthetic_items[1]["matched_global_guidance"]["matched_terminology_rules"], ["tr_1", "RULE_UNIQUE_2"])
+        self.assertEqual(synthetic_items[0]["matched_global_guidance"]["active_conflict_warnings"], ["cw_1"])
+
+        with (
+            patch("game_l10n.terminology_guidance.load_compiled_guidance", return_value={"indexed": True}),
+            patch(
+                "game_l10n.terminology_guidance.match_guidance_for_segment",
+                return_value={
+                    "matched_terminology_rules": ["GLOBAL_SHARED"],
+                    "active_conflict_warnings": [{"source": "HUD", "choices": ["HUD", "화면"]}],
+                },
+            ),
+        ):
+            hoisted_view = render_native_task_view(self.workspace, manifest_path, task_path)
+        self.assertEqual(hoisted_view.get("shared_terminology_rules"), {"tr_1": "GLOBAL_SHARED"})
+        self.assertEqual(
+            hoisted_view.get("shared_conflict_warnings"),
+            {"cw_1": {"source": "HUD", "choices": ["HUD", "화면"]}},
+        )
+        for item in hoisted_view["items"]:
+            self.assertEqual(item["matched_global_guidance"]["matched_terminology_rules"], ["tr_1"])
+            self.assertEqual(item["matched_global_guidance"]["active_conflict_warnings"], ["cw_1"])
+
+        # CLI stdout compact view
+        code, out, err = self._cli(
+            "render-native-task-view",
+            "--workspace", str(self.workspace),
+            "--manifest", str(manifest_path),
+            "--task", str(task_path),
+        )
+        self.assertEqual((code, err), (0, ""))
+        view = json.loads(out)
+        self.assertEqual(view["schema"], "parr0t.native-task-view.v1")
+        self.assertEqual(view["record_count"], 2)
+        self.assertIn("shared_focused_contexts", view)
+        self.assertTrue(view["policy_digest"])
+        for item in view["items"]:
+            self.assertNotIn("location", item.get("metadata", {}))
+            self.assertNotIn("file", item.get("metadata", {}))
+            self.assertNotIn("review_feedback", item)
+
+        # --output returns text-free receipt only
+        receipt_out = tasks_dir.parent / "rendered-view.json"
+        receipt = render_native_task_view(self.workspace, manifest_path, task_path, output_path=receipt_out)
+        self.assertEqual(receipt["schema"], "parr0t.native-task-view-receipt.v1")
+        self.assertNotIn("SYNTHETIC_SRC_1", json.dumps(receipt))
+        self.assertTrue(receipt_out.is_file())
+
+        # Out-of-workspace rejection
+        with self.assertRaises(ConfigurationError):
+            render_native_task_view(self.workspace, manifest_path, self.root / "outside.jsonl")
+
+        # Validate valid result via CLI (exit 0, strictly text-free)
+        task_rows = [json.loads(l) for l in task_path.read_text(encoding="utf-8").splitlines() if l.strip()]
+        prov1 = direct_model_provenance(
+            policy=task_rows[0]["content_source_policy"],
+            model="antigravity/neon-subagent",
+            route="native-review-fallback",
+        )
+        prov2 = direct_model_provenance(
+            policy=task_rows[1]["content_source_policy"],
+            model="antigravity/neon-subagent",
+            route="native-review-fallback",
+        )
+        valid_rows = [
+            {
+                "target_id": "syn-fb-1",
+                "status": "success",
+                "text": json.dumps({"verdict": "ok", "issues": [], "findings": []}, ensure_ascii=False),
+                "provider": "native-review-fallback",
+                "issues": [],
+                "content_provenance": prov1,
+            },
+            {
+                "target_id": "syn-fb-2",
+                "status": "success",
+                "text": json.dumps({
+                    "verdict": "rewrite",
+                    "issues": ["meaning"],
+                    "findings": [{
+                        "issue": "meaning",
+                        "candidate_span": "잘못된 표현",
+                        "instruction": "원문에 맞게 수정",
+                    }],
+                }, ensure_ascii=False),
+                "provider": "native-review-fallback",
+                "issues": ["meaning"],
+                "content_provenance": prov2,
+            },
+        ]
+        result_path = tasks_dir.parent / "results/task-0001.jsonl"
+        result_path.parent.mkdir(parents=True, exist_ok=True)
+        result_path.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in valid_rows), encoding="utf-8")
+        code, out, err = self._cli(
+            "validate-native-task-result",
+            "--workspace", str(self.workspace),
+            "--manifest", str(manifest_path),
+            "--task", str(task_path),
+            "--result", str(result_path),
+        )
+        self.assertEqual((code, err), (0, ""))
+        vreport = json.loads(out)
+        self.assertTrue(vreport["valid"])
+        self.assertEqual(vreport["verdicts"], {"ok": 1, "rewrite": 1})
+        self.assertEqual(vreport["error_count"], 0)
+        self.assertNotIn("syn-fb-1", out)
+        self.assertNotIn("SYNTHETIC_SRC", out)
+        self.assertNotIn("잘못된 표현", out)
+
+        # Invalid result (span missing in candidate + wrong provider + bad target_id) -> exit 1, still text-free
+        bad_rows = [
+            {**valid_rows[0], "target_id": "wrong-id", "provider": "wrong-provider"},
+            {
+                **valid_rows[1],
+                "text": json.dumps({
+                    "verdict": "rewrite",
+                    "issues": ["meaning"],
+                    "findings": [{
+                        "issue": "meaning",
+                        "candidate_span": "존재하지않는스팬",
+                        "instruction": "수정",
+                    }],
+                }, ensure_ascii=False),
+                "content_provenance": {**prov2, "policy_digest": "0" * 64},
+            },
+        ]
+        bad_path = tasks_dir.parent / "results/task-bad.jsonl"
+        bad_path.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in bad_rows), encoding="utf-8")
+        code, out, err = self._cli(
+            "validate-native-task-result",
+            "--workspace", str(self.workspace),
+            "--manifest", str(manifest_path),
+            "--task", str(task_path),
+            "--result", str(bad_path),
+        )
+        self.assertEqual((code, err), (1, ""))
+        breport = json.loads(out)
+        self.assertFalse(breport["valid"])
+        error_codes = {e["code"] for e in breport["errors"]}
+        self.assertTrue({"target_id_mismatch", "provider_mismatch", "finding_span_not_in_candidate", "content_provenance_mismatch"} <= error_codes)
+        self.assertNotIn("wrong-id", out)
+        self.assertNotIn("존재하지않는스팬", out)
+
+    def test_wave_dispatch_includes_low_turn_contract_only_for_antigravity_models(self) -> None:
+        from game_l10n.native_pass import _write_wave_relay_dispatch
+        from game_l10n.native_runtime import configure_native_runtime
+
+        cfg_path = self.workspace / "game-l10n.json"
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        cfg["routing"]["review_triagers"] = []
+        cfg_path.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+        configure_native_host(
+            self.workspace, "neon", self.endpoint, protocol=NEON_OPENCODEX_PROTOCOL, max_workers=2
+        )
+        configure_native_runtime(
+            self.workspace,
+            "neon",
+            {
+                "native-review-fallback": "antigravity/neon-subagent",
+                "native-luna": "opencodex/gpt-6-luna:high",
+            },
+        )
+        segments = [Segment("seg-1", "SYNTHETIC_ONE")]
+        src = self.workspace / "dispatch-src.jsonl"
+        src.write_text(json.dumps(asdict(segments[0])) + "\n", encoding="utf-8")
+
+        cand_seg = Segment(
+            "seg-1",
+            "SYNTHETIC_ONE",
+            metadata={"_parr0t_candidate": {"text": "합성", "generation": 1, "digest": stable_hash("합성"), "provider": "native-luna"}},
+        )
+        review_src = self.workspace / "dispatch-review-src.jsonl"
+        review_src.write_text(json.dumps(asdict(cand_seg)) + "\n", encoding="utf-8")
+
+        ag_dir = self.workspace / ".game-l10n/native-passes/ag-dispatch/tasks"
+        ag_info = prepare_native_tasks(
+            self.workspace,
+            review_src,
+            [cand_seg],
+            ag_dir,
+            pass_kind="review",
+            review_tier="strong",
+            route_binding={"provider": "native-review-fallback", "model": "antigravity/neon-subagent", "attempt": 1},
+        )
+        ag_step = native_control_step(
+            self.workspace,
+            Path(ag_info["manifest"]),
+            self.workspace / ".game-l10n/native-passes/ag-dispatch/results",
+            require_relay_receipt=True,
+            require_runtime=True,
+        )
+        ag_dispatch_rel = ag_step["relay"]["dispatch"]
+        ag_tpl = json.loads((self.workspace / ag_dispatch_rel).read_text(encoding="utf-8"))["relay_contract"]["worker_message_template"]
+        self.assertIn("render-native-task-view", ag_tpl)
+        self.assertIn("validate-native-task-result", ag_tpl)
+
+        probe_native_host(self.workspace, "native-luna", live=True, poll_seconds=0)
+        oc_dir = self.workspace / ".game-l10n/native-passes/oc-dispatch/tasks"
+        oc_info = prepare_native_tasks(
+            self.workspace,
+            src,
+            segments,
+            oc_dir,
+            route_binding={"provider": "native-luna", "model": "opencodex/gpt-6-luna:high", "attempt": 1},
+        )
+        oc_step = native_control_step(
+            self.workspace,
+            Path(oc_info["manifest"]),
+            self.workspace / ".game-l10n/native-passes/oc-dispatch/results",
+            require_relay_receipt=True,
+            require_runtime=True,
+        )
+        oc_dispatch_rel = oc_step["relay"]["dispatch"]
+        oc_tpl = json.loads((self.workspace / oc_dispatch_rel).read_text(encoding="utf-8"))["relay_contract"]["worker_message_template"]
+        self.assertNotIn("render-native-task-view", oc_tpl)
+        self.assertNotIn("validate-native-task-result", oc_tpl)
+
 
 if __name__ == "__main__":
     unittest.main()

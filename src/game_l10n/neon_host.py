@@ -7,6 +7,7 @@ All semantic payloads stay strictly inside the private workspace data plane.
 """
 from __future__ import annotations
 
+from collections import Counter
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, as_completed, wait
 from datetime import datetime, timezone
 import hashlib
@@ -481,6 +482,9 @@ def _compact_task_payload(
             "display_binding_id",
             "inventory_comparison_key",
             "source_root_index",
+            "location",
+            "file",
+            "order",
         ):
             meta.pop(drop, None)
         entry: dict[str, Any] = {
@@ -498,9 +502,14 @@ def _compact_task_payload(
             review_state = meta.get("_parr0t_review_state")
             if isinstance(review_state, dict):
                 rs_meta = review_state.get("metadata") or {}
+                rs_keys = (
+                    ("target_language_risk",)
+                    if pass_kind == "review"
+                    else ("rewrite_issues", "rewrite_findings", "target_language_risk")
+                )
                 focused_rs = {
                     k: rs_meta[k]
-                    for k in ("rewrite_issues", "rewrite_findings", "target_language_risk")
+                    for k in rs_keys
                     if rs_meta.get(k)
                 }
                 attempts = review_state.get("attempts") or []
@@ -1959,3 +1968,352 @@ class OpenCodexNativeHost:
                     counts={"workers": len(workers), "tokens": int(total_tokens)},
                 )
         return result
+
+
+def _resolve_manifest_and_task(
+    work_dir: Path, manifest_path: Path, task_path: Path
+) -> tuple[Path, Path, Path, dict[str, Any], list[dict[str, Any]]]:
+    """Resolve and validate workspace-confined manifest and bound task rows."""
+    from .native_pass import _load_task_manifest
+
+    resolved_work = work_dir.resolve()
+    resolved_manifest = manifest_path.resolve()
+    resolved_task = task_path.resolve()
+    try:
+        resolved_manifest.relative_to(resolved_work)
+        resolved_task.relative_to(resolved_work)
+    except ValueError as exc:
+        raise ConfigurationError("E_NATIVE_TASK_PATH_INVALID") from exc
+    if not resolved_manifest.is_file() or not resolved_task.is_file():
+        raise ConfigurationError("E_NATIVE_TASK_PATH_INVALID")
+    manifest = _load_task_manifest(resolved_work, resolved_manifest)
+    bound_tasks = {
+        (resolved_manifest.parent / item["file"]).resolve()
+        for item in (manifest.get("tasks") or [])
+        if isinstance(item, dict) and isinstance(item.get("file"), str)
+    }
+    if resolved_task not in bound_tasks:
+        raise ConfigurationError("E_NATIVE_TASK_UNBOUND")
+    rows: list[dict[str, Any]] = []
+    for raw_line in resolved_task.read_text(encoding="utf-8").splitlines():
+        if not raw_line.strip():
+            continue
+        rows.append(json.loads(raw_line))
+    return resolved_work, resolved_manifest, resolved_task, manifest, rows
+
+
+def _hoist_shared_guidance(
+    items: list[dict[str, Any]],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Hoist terminology rules and conflict warnings shared by >=2 items into top-level tables."""
+
+    def _hoist_field(field: str, prefix: str) -> dict[str, Any]:
+        counts: dict[str, int] = {}
+        first_values: dict[str, Any] = {}
+        item_keys_list: list[tuple[dict[str, Any], list[Any], list[str | None]]] = []
+        for item in items:
+            guidance = item.get("matched_global_guidance")
+            if not isinstance(guidance, dict):
+                continue
+            entries = guidance.get(field)
+            if not isinstance(entries, list) or not entries:
+                continue
+            seen_in_item: set[str] = set()
+            row_keys: list[str | None] = []
+            for entry in entries:
+                canonical = json.dumps(entry, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+                row_keys.append(canonical)
+                first_values.setdefault(canonical, entry)
+                if canonical not in seen_in_item:
+                    seen_in_item.add(canonical)
+                    counts[canonical] = counts.get(canonical, 0) + 1
+            item_keys_list.append((guidance, entries, row_keys))
+
+        shared_map: dict[str, str] = {}
+        shared_table: dict[str, Any] = {}
+        next_idx = 1
+        for canonical, count in counts.items():
+            if count >= 2:
+                ref_id = f"{prefix}{next_idx}"
+                next_idx += 1
+                shared_map[canonical] = ref_id
+                shared_table[ref_id] = first_values[canonical]
+
+        if shared_map:
+            for guidance, entries, row_keys in item_keys_list:
+                guidance[field] = [
+                    shared_map[key] if (key is not None and key in shared_map) else entry
+                    for entry, key in zip(entries, row_keys)
+                ]
+        return shared_table
+
+    shared_terms = _hoist_field("matched_terminology_rules", "tr_")
+    shared_conflicts = _hoist_field("active_conflict_warnings", "cw_")
+    return shared_terms, shared_conflicts
+
+
+def render_native_task_view(
+    work_dir: Path,
+    manifest_path: Path,
+    task_path: Path,
+    *,
+    output_path: Path | None = None,
+) -> dict[str, Any]:
+    """Build a compact deduplicated task view for isolated semantic subagents.
+
+    When ``output_path`` is provided, write the full view inside the workspace
+    and return only a strictly text-free receipt.
+    """
+    from .terminology_guidance import (
+        load_compiled_guidance,
+        load_rewrite_finding_filters,
+        load_workspace_glossary,
+    )
+
+    resolved_work, resolved_manifest, resolved_task, manifest, rows = _resolve_manifest_and_task(
+        work_dir, manifest_path, task_path
+    )
+    pass_kind = str(manifest.get("pass_kind") or "translation")
+    findings_required = (
+        manifest.get("execution_contract", {}).get("private_review_findings") == "candidate-bound-v1"
+    )
+    compiled_guidance = load_compiled_guidance(resolved_work)
+    glossary = load_workspace_glossary(resolved_work)
+    rw_filters = load_rewrite_finding_filters(resolved_work) if pass_kind == "rewrite" else {}
+    compact_text = _compact_task_payload(
+        rows,
+        pass_kind,
+        compiled_guidance=compiled_guidance,
+        glossary=glossary,
+        rewrite_filters=rw_filters,
+    )
+    compact_obj = json.loads(compact_text)
+    items = compact_obj.get("items") or []
+    shared_terms, shared_conflicts = _hoist_shared_guidance(items)
+    digests = [
+        str((row.get("content_source_policy") or {}).get("policy_digest") or "")
+        for row in rows
+    ]
+    unique_digests = list(dict.fromkeys(digests))
+    if len(unique_digests) > 1:
+        for item, digest in zip(items, digests):
+            item["policy_digest"] = digest
+    view: dict[str, Any] = {
+        "schema": "parr0t.native-task-view.v1",
+        "pass_kind": pass_kind,
+        "review_tier": manifest.get("execution_contract", {}).get("review_tier"),
+        "findings_required": findings_required,
+        "route_binding": dict(manifest.get("route_binding") or {}),
+        "record_count": len(rows),
+    }
+    if len(unique_digests) == 1 and unique_digests[0]:
+        view["policy_digest"] = unique_digests[0]
+    if "shared_focused_contexts" in compact_obj:
+        view["shared_focused_contexts"] = compact_obj["shared_focused_contexts"]
+    if shared_terms:
+        view["shared_terminology_rules"] = shared_terms
+    if shared_conflicts:
+        view["shared_conflict_warnings"] = shared_conflicts
+    view["items"] = items
+    if output_path is not None:
+        resolved_out = output_path.resolve()
+        namespace_root = resolved_manifest.parent.parent.resolve()
+        try:
+            resolved_out.relative_to(resolved_work)
+            resolved_out.relative_to(namespace_root)
+        except ValueError as exc:
+            raise ConfigurationError("E_NATIVE_TASK_OUTPUT_INVALID") from exc
+        if resolved_out in {resolved_manifest, resolved_task}:
+            raise ConfigurationError("E_NATIVE_TASK_OUTPUT_INVALID")
+        _write(resolved_out, view)
+        return {
+            "schema": "parr0t.native-task-view-receipt.v1",
+            "output": resolved_out.relative_to(resolved_work).as_posix(),
+            "records": len(rows),
+            "bytes": resolved_out.stat().st_size,
+        }
+    return view
+
+
+def validate_native_task_result(
+    work_dir: Path,
+    manifest_path: Path,
+    task_path: Path,
+    result_path: Path,
+) -> dict[str, Any]:
+    """Deterministically validate one JSONL worker result against its bound manifest and task.
+
+    Returns strictly text-free aggregate metadata and line-indexed error codes so
+    subagents do not spend additional turns writing ad-hoc Python validators.
+    """
+    from .models import ReviewVerdict
+    from .native_review import _compact_verdict
+
+    resolved_work, _, _, manifest, task_rows = _resolve_manifest_and_task(
+        work_dir, manifest_path, task_path
+    )
+    resolved_result = result_path.resolve()
+    try:
+        resolved_result.relative_to(resolved_work)
+    except ValueError as exc:
+        raise ConfigurationError("E_NATIVE_RESULT_PATH_INVALID") from exc
+
+    errors: list[dict[str, Any]] = []
+    status_counts: Counter[str] = Counter()
+    verdict_counts: Counter[str] = Counter()
+    expected_count = len(task_rows)
+
+    def add_error(line_no: int, code: str) -> None:
+        errors.append({"line": line_no, "code": code})
+
+    if not resolved_result.is_file():
+        add_error(0, "result_file_missing")
+        return {
+            "schema": "parr0t.native-task-result-validation.v1",
+            "valid": False,
+            "records": expected_count,
+            "actual_records": 0,
+            "statuses": {},
+            "verdicts": {},
+            "error_count": len(errors),
+            "errors": errors,
+        }
+
+    raw_lines = resolved_result.read_text(encoding="utf-8").splitlines()
+    non_empty = [line for line in raw_lines if line.strip()]
+    parsed_rows: list[tuple[int, dict[str, Any] | None]] = []
+    for idx, line in enumerate(non_empty, start=1):
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            add_error(idx, "invalid_json")
+            parsed_rows.append((idx, None))
+            continue
+        if not isinstance(obj, dict):
+            add_error(idx, "row_not_object")
+            parsed_rows.append((idx, None))
+            continue
+        parsed_rows.append((idx, obj))
+
+    if len(non_empty) != expected_count:
+        add_error(0, "record_count_mismatch")
+
+    pass_kind = str(manifest.get("pass_kind") or "translation")
+    findings_required = (
+        manifest.get("execution_contract", {}).get("private_review_findings") == "candidate-bound-v1"
+    )
+    route_binding = manifest.get("route_binding") or {}
+    expected_provider = str(route_binding.get("provider") or "")
+    expected_model = str(route_binding.get("model") or "")
+    allowed_statuses = {"success", "refused", "error", "invalid"}
+
+    for idx, (task_row, (line_no, actual)) in enumerate(zip(task_rows, parsed_rows), start=1):
+        if actual is None:
+            continue
+        expected_id = str(task_row.get("target_id") or "")
+        if actual.get("target_id") != expected_id:
+            add_error(line_no, "target_id_mismatch")
+        status = actual.get("status")
+        if not isinstance(status, str) or status not in allowed_statuses:
+            add_error(line_no, "invalid_status")
+            continue
+        status_counts[status] += 1
+
+        if expected_provider and actual.get("provider") != expected_provider:
+            add_error(line_no, "provider_mismatch")
+        issues = actual.get("issues")
+        if not isinstance(issues, list) or not all(isinstance(item, str) for item in issues):
+            add_error(line_no, "invalid_issues")
+
+        policy = task_row.get("content_source_policy") or {}
+        provenance = actual.get("content_provenance")
+        if policy and expected_model and expected_provider:
+            expected_prov = direct_model_provenance(
+                policy=policy, model=expected_model, route=expected_provider,
+            )
+            if provenance != expected_prov:
+                add_error(line_no, "content_provenance_mismatch")
+        elif (
+            not isinstance(provenance, dict)
+            or provenance.get("schema") != "parr0t.content-provenance.v1"
+            or provenance.get("mode") != "direct_model"
+            or (expected_model and provenance.get("model") != expected_model)
+            or (expected_provider and provenance.get("route") != expected_provider)
+            or provenance.get("external_sources_used") != []
+        ):
+            add_error(line_no, "content_provenance_mismatch")
+
+        text = actual.get("text")
+        if not isinstance(text, str):
+            add_error(line_no, "text_not_string")
+            continue
+        if status != "success":
+            if text != "":
+                add_error(line_no, "non_success_text_not_empty")
+            continue
+
+        seg_dict = task_row.get("segment") or {}
+        if pass_kind == "review":
+            try:
+                verdict = _compact_verdict(text)
+            except (ValueError, TypeError):
+                add_error(line_no, "invalid_review_verdict")
+                continue
+            verdict_counts[verdict.verdict.value] += 1
+            if findings_required:
+                stripped = text.strip()
+                if not stripped.startswith("{"):
+                    add_error(line_no, "findings_json_required")
+                    continue
+                if verdict.verdict is ReviewVerdict.OK:
+                    findings = verdict.raw.get("findings")
+                    if verdict.issues or findings != []:
+                        add_error(line_no, "ok_verdict_nonempty_findings")
+                elif verdict.verdict is ReviewVerdict.REWRITE:
+                    cand = (seg_dict.get("metadata") or {}).get("_parr0t_candidate") or {}
+                    cand_text = str(cand.get("text") or "")
+                    findings = verdict.raw.get("findings")
+                    if (
+                        not verdict.issues
+                        or not isinstance(findings, list)
+                        or len(findings) != len(verdict.issues)
+                        or any(
+                            not isinstance(item, dict)
+                            or set(item) != {"issue", "candidate_span", "instruction"}
+                            or any(
+                                not isinstance(val, str) or not val.strip() or len(val) > 4000
+                                for val in item.values()
+                            )
+                            for item in findings
+                        )
+                        or {item["issue"] for item in findings} != set(verdict.issues)
+                    ):
+                        add_error(line_no, "invalid_review_findings")
+                    elif cand_text and any(item["candidate_span"] not in cand_text for item in findings):
+                        add_error(line_no, "finding_span_not_in_candidate")
+                else:
+                    add_error(line_no, "invalid_review_verdict")
+        elif pass_kind in {"translation", "rewrite"}:
+            if not text.strip():
+                seg_source = str(seg_dict.get("source", ""))
+                seg_obj = Segment(
+                    id=str(seg_dict.get("id", expected_id)),
+                    source=seg_source,
+                    metadata=dict(seg_dict.get("metadata") or {}),
+                )
+                if not (
+                    (not seg_source.strip() and text == seg_source)
+                    or (text == "" and empty_target_allowed(seg_obj))
+                ):
+                    add_error(line_no, "empty_target_text")
+
+    return {
+        "schema": "parr0t.native-task-result-validation.v1",
+        "valid": not errors,
+        "records": expected_count,
+        "actual_records": len(non_empty),
+        "statuses": dict(sorted(status_counts.items())),
+        "verdicts": dict(sorted(verdict_counts.items())),
+        "error_count": len(errors),
+        "errors": errors[:50],
+    }
