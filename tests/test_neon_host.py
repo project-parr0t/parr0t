@@ -611,7 +611,7 @@ class NeonHostTests(unittest.TestCase):
                 "summary": "SYNTHETIC_SUMMARY",
                 "relevant_screens": [{"screen": "MENU", "evidence_line_ids": ["ev-1", "ev-2"]}],
             },
-            "localization_context": {"terminology_rules": ["MENU -> 메뉴"]},
+            "localization_context": {"terminology_rules": ["MENU -> SYNTHETIC_MENU"]},
         }
         segments = [
             Segment(
@@ -622,9 +622,9 @@ class NeonHostTests(unittest.TestCase):
                     "order": 0,
                     "location": {"object_id": 1},
                     "parr0t_focused_context": shared_fc,
-                    "_parr0t_candidate": {"text": "합성 번역 1", "generation": 1, "digest": stable_hash("합성 번역 1"), "provider": "native-luna"},
+                    "_parr0t_candidate": {"text": "SYNTHETIC_CAND_1", "generation": 1, "digest": stable_hash("SYNTHETIC_CAND_1"), "provider": "native-luna"},
                     "_parr0t_review_state": {
-                        "candidate_digest": stable_hash("합성 번역 1"),
+                        "candidate_digest": stable_hash("SYNTHETIC_CAND_1"),
                         "candidate_generation": 1,
                         "metadata": {
                             "rewrite_issues": ["stale_issue"],
@@ -641,7 +641,7 @@ class NeonHostTests(unittest.TestCase):
                     "order": 1,
                     "location": {"object_id": 2},
                     "parr0t_focused_context": shared_fc,
-                    "_parr0t_candidate": {"text": "잘못된 표현 2", "generation": 1, "digest": stable_hash("잘못된 표현 2"), "provider": "native-luna"},
+                    "_parr0t_candidate": {"text": "SYNTHETIC_BAD_EXPR_2", "generation": 1, "digest": stable_hash("SYNTHETIC_BAD_EXPR_2"), "provider": "native-luna"},
                 },
             ),
         ]
@@ -667,20 +667,20 @@ class NeonHostTests(unittest.TestCase):
                 "target_id": "a",
                 "matched_global_guidance": {
                     "matched_terminology_rules": ["RULE_SHARED", "RULE_UNIQUE_1"],
-                    "active_conflict_warnings": [{"source": "MENU", "choices": ["메뉴", "차림"]}],
+                    "active_conflict_warnings": [{"source": "MENU", "choices": ["SYNTHETIC_OPT_A", "SYNTHETIC_OPT_B"]}],
                 },
             },
             {
                 "target_id": "b",
                 "matched_global_guidance": {
                     "matched_terminology_rules": ["RULE_SHARED", "RULE_UNIQUE_2"],
-                    "active_conflict_warnings": [{"source": "MENU", "choices": ["메뉴", "차림"]}],
+                    "active_conflict_warnings": [{"source": "MENU", "choices": ["SYNTHETIC_OPT_A", "SYNTHETIC_OPT_B"]}],
                 },
             },
         ]
         shared_terms, shared_conflicts = _hoist_shared_guidance(synthetic_items)
         self.assertEqual(shared_terms, {"tr_1": "RULE_SHARED"})
-        self.assertEqual(shared_conflicts, {"cw_1": {"source": "MENU", "choices": ["메뉴", "차림"]}})
+        self.assertEqual(shared_conflicts, {"cw_1": {"source": "MENU", "choices": ["SYNTHETIC_OPT_A", "SYNTHETIC_OPT_B"]}})
         self.assertEqual(synthetic_items[0]["matched_global_guidance"]["matched_terminology_rules"], ["tr_1", "RULE_UNIQUE_1"])
         self.assertEqual(synthetic_items[1]["matched_global_guidance"]["matched_terminology_rules"], ["tr_1", "RULE_UNIQUE_2"])
         self.assertEqual(synthetic_items[0]["matched_global_guidance"]["active_conflict_warnings"], ["cw_1"])
@@ -691,7 +691,7 @@ class NeonHostTests(unittest.TestCase):
                 "game_l10n.terminology_guidance.match_guidance_for_segment",
                 return_value={
                     "matched_terminology_rules": ["GLOBAL_SHARED"],
-                    "active_conflict_warnings": [{"source": "HUD", "choices": ["HUD", "화면"]}],
+                    "active_conflict_warnings": [{"source": "HUD", "choices": ["HUD", "SYNTHETIC_HUD_ALT"]}],
                 },
             ),
         ):
@@ -699,7 +699,7 @@ class NeonHostTests(unittest.TestCase):
         self.assertEqual(hoisted_view.get("shared_terminology_rules"), {"tr_1": "GLOBAL_SHARED"})
         self.assertEqual(
             hoisted_view.get("shared_conflict_warnings"),
-            {"cw_1": {"source": "HUD", "choices": ["HUD", "화면"]}},
+            {"cw_1": {"source": "HUD", "choices": ["HUD", "SYNTHETIC_HUD_ALT"]}},
         )
         for item in hoisted_view["items"]:
             self.assertEqual(item["matched_global_guidance"]["matched_terminology_rules"], ["tr_1"])
@@ -763,8 +763,8 @@ class NeonHostTests(unittest.TestCase):
                     "issues": ["meaning"],
                     "findings": [{
                         "issue": "meaning",
-                        "candidate_span": "잘못된 표현",
-                        "instruction": "원문에 맞게 수정",
+                        "candidate_span": "SYNTHETIC_BAD_EXPR",
+                        "instruction": "SYNTHETIC_FIX_INSTRUCTION",
                     }],
                 }, ensure_ascii=False),
                 "provider": "native-review-fallback",
@@ -789,7 +789,7 @@ class NeonHostTests(unittest.TestCase):
         self.assertEqual(vreport["error_count"], 0)
         self.assertNotIn("syn-fb-1", out)
         self.assertNotIn("SYNTHETIC_SRC", out)
-        self.assertNotIn("잘못된 표현", out)
+        self.assertNotIn("SYNTHETIC_BAD_EXPR", out)
 
         # Invalid result (span missing in candidate + wrong provider + bad target_id) -> exit 1, still text-free
         bad_rows = [
@@ -801,8 +801,8 @@ class NeonHostTests(unittest.TestCase):
                     "issues": ["meaning"],
                     "findings": [{
                         "issue": "meaning",
-                        "candidate_span": "존재하지않는스팬",
-                        "instruction": "수정",
+                        "candidate_span": "SYNTHETIC_MISSING_SPAN",
+                        "instruction": "SYNTHETIC_FIX_INSTRUCTION",
                     }],
                 }, ensure_ascii=False),
                 "content_provenance": {**prov2, "policy_digest": "0" * 64},
@@ -823,7 +823,7 @@ class NeonHostTests(unittest.TestCase):
         error_codes = {e["code"] for e in breport["errors"]}
         self.assertTrue({"target_id_mismatch", "provider_mismatch", "finding_span_not_in_candidate", "content_provenance_mismatch"} <= error_codes)
         self.assertNotIn("wrong-id", out)
-        self.assertNotIn("존재하지않는스팬", out)
+        self.assertNotIn("SYNTHETIC_MISSING_SPAN", out)
 
     def test_wave_dispatch_includes_low_turn_contract_only_for_antigravity_models(self) -> None:
         from game_l10n.native_pass import _write_wave_relay_dispatch
@@ -851,7 +851,7 @@ class NeonHostTests(unittest.TestCase):
         cand_seg = Segment(
             "seg-1",
             "SYNTHETIC_ONE",
-            metadata={"_parr0t_candidate": {"text": "합성", "generation": 1, "digest": stable_hash("합성"), "provider": "native-luna"}},
+            metadata={"_parr0t_candidate": {"text": "SYNTHETIC_CAND_ONE", "generation": 1, "digest": stable_hash("SYNTHETIC_CAND_ONE"), "provider": "native-luna"}},
         )
         review_src = self.workspace / "dispatch-review-src.jsonl"
         review_src.write_text(json.dumps(asdict(cand_seg)) + "\n", encoding="utf-8")
