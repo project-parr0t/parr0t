@@ -154,6 +154,45 @@ class ReviewSelectionTests(unittest.TestCase):
         )
         self.assertEqual(dialogue_review_reasons("other", contexts), [])
 
+    def test_minor_uncertainties_on_confident_baseline_dialogue_do_not_escalate(self) -> None:
+        contexts = {
+            "confident_high": {
+                "register_shift": "baseline",
+                "consistency_status": "stable",
+                "confidence": "high",
+                "uncertainties": ["minor_addressee_nuance"],
+            },
+            "confident_medium": {
+                "register_shift": "baseline",
+                "consistency_status": "stable",
+                "confidence": "medium",
+                "uncertainties": ["minor_tone_note"],
+            },
+            "low_conf": {
+                "register_shift": "baseline",
+                "consistency_status": "stable",
+                "confidence": "low",
+                "uncertainties": ["missing_speaker"],
+            },
+            "uncertain_reg": {
+                "register_shift": "uncertain",
+                "consistency_status": "stable",
+                "confidence": "high",
+                "uncertainties": [],
+            },
+            "uncertain_cons": {
+                "register_shift": "baseline",
+                "consistency_status": "uncertain",
+                "confidence": "medium",
+                "uncertainties": [],
+            },
+        }
+        self.assertEqual(dialogue_review_reasons("confident_high", contexts), [])
+        self.assertEqual(dialogue_review_reasons("confident_medium", contexts), [])
+        self.assertEqual(dialogue_review_reasons("low_conf", contexts), ["dialogue_context_uncertain"])
+        self.assertEqual(dialogue_review_reasons("uncertain_reg", contexts), ["dialogue_context_uncertain"])
+        self.assertEqual(dialogue_review_reasons("uncertain_cons", contexts), ["dialogue_context_uncertain"])
+
     def test_provenance_reasons_need_exact_cue_ids_or_fallback_origin(self) -> None:
         from game_l10n.review_selection import provenance_review_reasons
 
