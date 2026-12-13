@@ -57,6 +57,7 @@ _OMP_ENV_MARKERS = (
 _EFFORT_SUFFIXES = frozenset({"none", "minimal", "low", "medium", "high", "xhigh", "max"})
 _VALID_REVIEW_ISSUES = frozenset(REVIEW_ISSUE_CODES)
 _RETRYABLE_HTTP_CODES = frozenset({408, 429, 500, 502, 503, 504})
+_STRONG_REVIEW_MAX_BATCH_ROWS = 24
 
 
 def issue_neon_framework_approval(
@@ -358,7 +359,9 @@ def _system_instructions(pass_kind: str, manifest: dict[str, Any], *, findings_r
         "register, forms of address, glossary authority, names, placeholders, markup, escape "
         "sequences, line breaks, and engine control codes verbatim. When matched_global_guidance "
         "is present, treat its matched_glossary, matched_terminology_rules, matched_slot_definitions, "
-        "and active_conflict_warnings as read-only workspace evidence alongside parr0t_focused_context. "
+        "and active_conflict_warnings as read-only workspace evidence alongside parr0t_focused_context; "
+        "resolve string reference IDs (gl_*, tr_*, sd_*, cw_*) in top-level shared_glossary, "
+        "shared_terminology_rules, shared_slot_definitions, and shared_conflict_warnings maps when present. "
         "When an item includes focused_context_ref, resolve it in the top-level "
         "shared_focused_contexts map as its parr0t_focused_context. "
         "Never invent a character identity, grammatical agent, or possessive relation for an undefined "
@@ -424,7 +427,8 @@ def _system_instructions(pass_kind: str, manifest: dict[str, Any], *, findings_r
             "\nFor verdict='ok', findings must be []. For verdict='rewrite', supply exactly one "
             "finding per listed issue with exact fields: issue, candidate_span (quoting the exact "
             "affected current wording), and instruction (concrete correction grounded in source or "
-            "bound context, nonempty, <= 4000 chars)."
+            "bound context, nonempty, <= 4000 chars). Keep each finding instruction concise "
+            "(one short concrete sentence, <= 160 chars unless quoting a longer span)."
         )
     return base + review_extra
 
@@ -448,6 +452,78 @@ def _slim_focused_context(fc: Any) -> Any:
                 ]
         slim_fc["functional_context"] = new_func
     return slim_fc
+
+
+_GUIDANCE_HOIST_SPECS = (
+    ("matched_terminology_rules", "tr_", "shared_terminology_rules"),
+    ("active_conflict_warnings", "cw_", "shared_conflict_warnings"),
+    ("matched_slot_definitions", "sd_", "shared_slot_definitions"),
+    ("matched_glossary", "gl_", "shared_glossary"),
+)
+
+
+def _hoist_shared_guidance_tables(
+    items: list[dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Hoist guidance entries shared by >=2 items into top-level lookup tables."""
+
+    def _hoist_field(field: str, prefix: str) -> dict[str, Any]:
+        counts: dict[str, int] = {}
+        first_values: dict[str, Any] = {}
+        item_keys_list: list[tuple[dict[str, Any], list[Any], list[str]]] = []
+        for item in items:
+            guidance = item.get("matched_global_guidance")
+            if not isinstance(guidance, dict):
+                continue
+            entries = guidance.get(field)
+            if not isinstance(entries, list) or not entries:
+                continue
+            seen_in_item: set[str] = set()
+            row_keys: list[str] = []
+            for entry in entries:
+                canonical = json.dumps(entry, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+                row_keys.append(canonical)
+                first_values.setdefault(canonical, entry)
+                if canonical not in seen_in_item:
+                    seen_in_item.add(canonical)
+                    counts[canonical] = counts.get(canonical, 0) + 1
+            item_keys_list.append((guidance, entries, row_keys))
+
+        shared_map: dict[str, str] = {}
+        shared_table: dict[str, Any] = {}
+        next_idx = 1
+        for canonical, count in counts.items():
+            if count >= 2:
+                ref_id = f"{prefix}{next_idx}"
+                next_idx += 1
+                shared_map[canonical] = ref_id
+                shared_table[ref_id] = first_values[canonical]
+
+        if shared_map:
+            for guidance, entries, row_keys in item_keys_list:
+                guidance[field] = [
+                    shared_map[key] if key in shared_map else entry
+                    for entry, key in zip(entries, row_keys)
+                ]
+        return shared_table
+
+    tables: dict[str, dict[str, Any]] = {}
+    for field, prefix, out_key in _GUIDANCE_HOIST_SPECS:
+        table = _hoist_field(field, prefix)
+        if table:
+            tables[out_key] = table
+    return tables
+
+
+def _hoist_shared_guidance(
+    items: list[dict[str, Any]],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Hoist terminology rules and conflict warnings shared by >=2 items into top-level tables."""
+    tables = _hoist_shared_guidance_tables(items)
+    return (
+        tables.get("shared_terminology_rules", {}),
+        tables.get("shared_conflict_warnings", {}),
+    )
 
 
 def _compact_task_payload(
@@ -569,9 +645,12 @@ def _compact_task_payload(
                 item.pop("metadata", None)
         item["focused_context_ref"] = ref_id
 
+    shared_guidance = _hoist_shared_guidance_tables(items)
     payload_obj: dict[str, Any] = {}
     if shared_focused_contexts:
         payload_obj["shared_focused_contexts"] = shared_focused_contexts
+    for key, table in shared_guidance.items():
+        payload_obj[key] = table
     payload_obj["items"] = items
     return json.dumps(payload_obj, ensure_ascii=False, separators=(",", ":"))
 
@@ -1402,26 +1481,45 @@ class OpenCodexNativeHost:
             role=pass_kind,
             model=model,
         )
+        chunk_size = (
+            _STRONG_REVIEW_MAX_BATCH_ROWS
+            if pass_kind == "review" and findings_required
+            else (len(source_rows) or 1)
+        )
+        chunks = (
+            [source_rows[i : i + chunk_size] for i in range(0, len(source_rows), chunk_size)]
+            if source_rows
+            else [[]]
+        )
+        stream_meta = {
+            "worker_id": worker_id,
+            "slot": task.get("slot"),
+            "role": pass_kind,
+            "model": exact_model,
+        }
+        by_id: dict[str, dict[str, Any]] = {}
+        tokens = 0
+        elapsed_ms = 0.0
         try:
-            by_id, tokens, elapsed_ms = self._process_semantic_batch(
-                source_rows,
-                manifest=manifest,
-                pass_kind=pass_kind,
-                findings_required=findings_required,
-                provider=provider,
-                exact_model=exact_model,
-                wire_model=wire_model,
-                effort=effort,
-                api_kind=api_kind,
-                allow_split=allow_split,
-                stream_meta={
-                    "worker_id": worker_id,
-                    "slot": task.get("slot"),
-                    "role": pass_kind,
-                    "model": exact_model,
-                },
-            )
-            self._update_active_worker(worker_id, completed_units=len(source_rows), failed_units=0)
+            for chunk in chunks:
+                chunk_by_id, chunk_tokens, chunk_elapsed = self._process_semantic_batch(
+                    chunk,
+                    manifest=manifest,
+                    pass_kind=pass_kind,
+                    findings_required=findings_required,
+                    provider=provider,
+                    exact_model=exact_model,
+                    wire_model=wire_model,
+                    effort=effort,
+                    api_kind=api_kind,
+                    allow_split=allow_split,
+                    stream_meta=stream_meta,
+                )
+                by_id.update(chunk_by_id)
+                tokens += chunk_tokens
+                elapsed_ms += chunk_elapsed
+                failed_cnt = sum(1 for row in by_id.values() if row.get("status") != "success")
+                self._update_active_worker(worker_id, completed_units=len(by_id), failed_units=failed_cnt)
         finally:
             self._unregister_active_worker(worker_id)
         ordered = [by_id[row["target_id"]] for row in source_rows]
@@ -2002,56 +2100,6 @@ def _resolve_manifest_and_task(
     return resolved_work, resolved_manifest, resolved_task, manifest, rows
 
 
-def _hoist_shared_guidance(
-    items: list[dict[str, Any]],
-) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Hoist terminology rules and conflict warnings shared by >=2 items into top-level tables."""
-
-    def _hoist_field(field: str, prefix: str) -> dict[str, Any]:
-        counts: dict[str, int] = {}
-        first_values: dict[str, Any] = {}
-        item_keys_list: list[tuple[dict[str, Any], list[Any], list[str | None]]] = []
-        for item in items:
-            guidance = item.get("matched_global_guidance")
-            if not isinstance(guidance, dict):
-                continue
-            entries = guidance.get(field)
-            if not isinstance(entries, list) or not entries:
-                continue
-            seen_in_item: set[str] = set()
-            row_keys: list[str | None] = []
-            for entry in entries:
-                canonical = json.dumps(entry, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-                row_keys.append(canonical)
-                first_values.setdefault(canonical, entry)
-                if canonical not in seen_in_item:
-                    seen_in_item.add(canonical)
-                    counts[canonical] = counts.get(canonical, 0) + 1
-            item_keys_list.append((guidance, entries, row_keys))
-
-        shared_map: dict[str, str] = {}
-        shared_table: dict[str, Any] = {}
-        next_idx = 1
-        for canonical, count in counts.items():
-            if count >= 2:
-                ref_id = f"{prefix}{next_idx}"
-                next_idx += 1
-                shared_map[canonical] = ref_id
-                shared_table[ref_id] = first_values[canonical]
-
-        if shared_map:
-            for guidance, entries, row_keys in item_keys_list:
-                guidance[field] = [
-                    shared_map[key] if (key is not None and key in shared_map) else entry
-                    for entry, key in zip(entries, row_keys)
-                ]
-        return shared_table
-
-    shared_terms = _hoist_field("matched_terminology_rules", "tr_")
-    shared_conflicts = _hoist_field("active_conflict_warnings", "cw_")
-    return shared_terms, shared_conflicts
-
-
 def render_native_task_view(
     work_dir: Path,
     manifest_path: Path,
@@ -2089,7 +2137,6 @@ def render_native_task_view(
     )
     compact_obj = json.loads(compact_text)
     items = compact_obj.get("items") or []
-    shared_terms, shared_conflicts = _hoist_shared_guidance(items)
     digests = [
         str((row.get("content_source_policy") or {}).get("policy_digest") or "")
         for row in rows
@@ -2108,12 +2155,15 @@ def render_native_task_view(
     }
     if len(unique_digests) == 1 and unique_digests[0]:
         view["policy_digest"] = unique_digests[0]
-    if "shared_focused_contexts" in compact_obj:
-        view["shared_focused_contexts"] = compact_obj["shared_focused_contexts"]
-    if shared_terms:
-        view["shared_terminology_rules"] = shared_terms
-    if shared_conflicts:
-        view["shared_conflict_warnings"] = shared_conflicts
+    for shared_key in (
+        "shared_focused_contexts",
+        "shared_terminology_rules",
+        "shared_conflict_warnings",
+        "shared_slot_definitions",
+        "shared_glossary",
+    ):
+        if shared_key in compact_obj:
+            view[shared_key] = compact_obj[shared_key]
     view["items"] = items
     if output_path is not None:
         resolved_out = output_path.resolve()
