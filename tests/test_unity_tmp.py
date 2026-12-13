@@ -10,7 +10,8 @@ sys.path.insert(0, str(TOOLS))
 import unity_raw as reader
 from unity_objects_fixture import node, serialized, string, unityfs
 from unity_tmp import (StaticTmpFace, StaticTmpFont, StaticTmpGlyph, StaticTmpPage,
-                       TmpRendererBinding, apply_static_tmp_font, validate_tmp_renderer)
+                       TmpRendererBinding, append_tmp_settings_fallback, apply_dynamic_tmp_fallback,
+                       apply_static_tmp_font, check_font_weight_compatibility, validate_tmp_renderer)
 
 A, OMEGA, MUSIC, STAR = 0x41, 0x3a9, 0x266b, 0x2605
 ASSEMBLY = 'Unity.TextMeshPro'
@@ -247,6 +248,176 @@ class OfflineTmpTests(unittest.TestCase):
         bad = replace(font, pages=(replace(first, pixels=bytes(len(first.pixels))), second))
         with self.assertRaisesRegex(reader.FormatError, 'TMP_STATIC_GLYPH_PIXELS_MISSING'):
             apply_static_tmp_font(fixture(), BINDING, bad, managed_types=layouts())
+
+    @staticmethod
+    def _synthetic_ttf(weight=400, units=1000):
+        head = bytearray(20)
+        struct.pack_into('>H', head, 18, units)
+        hhea = bytearray(10)
+        struct.pack_into('>hhh', hhea, 4, 800, -200, 0)
+        os2 = bytearray(90)
+        struct.pack_into('>HHH', os2, 0, 2, 0, weight)
+        struct.pack_into('>hh', os2, 26, 50, 250)
+        struct.pack_into('>hh', os2, 86, 500, 700)
+        post = bytearray(12)
+        struct.pack_into('>hh', post, 8, -100, 50)
+        tables = [(b'OS/2', os2), (b'head', head), (b'hhea', hhea), (b'post', post)]
+        header = bytearray(b'\x00\x01\x00\x00' + struct.pack('>HHHH', len(tables), 64, 2, 0))
+        offset = len(header) + len(tables) * 16
+        blobs = bytearray()
+        for tag, data in tables:
+            header.extend(tag + struct.pack('>III', 0, offset, len(data)))
+            blobs.extend(data)
+            offset += len(data)
+        return bytes(header + blobs)
+
+    @staticmethod
+    def _rich_tmp_fixture(*, style_name='Regular', weight_cycle=False):
+        i, u, f = primitive('int32'), primitive('uint32'), primitive('float32')
+        s = {'kind': 'string'}
+        types_ = layouts()
+        types_[ASSEMBLY + '::Wire.Face'] = {'fields': fields(
+            ('m_FamilyName', s), ('m_StyleName', s),
+            ('m_PointSize', i), ('m_UnitsPerEM', i),
+            *[(name, f) for name in (
+                'm_Scale', 'm_LineHeight', 'm_AscentLine', 'm_CapLine', 'm_MeanLine',
+                'm_Baseline', 'm_DescentLine', 'm_TabWidth',
+            )],
+        )}
+        types_[ASSEMBLY + '::TMPro.TMP_FontWeightPair'] = {'fields': fields(
+            ('regularTypeface', reference('TMPro.TMP_FontAsset')),
+            ('italicTypeface', reference('TMPro.TMP_FontAsset')),
+        )}
+        types_['UnityEngine.TextCoreFontEngineModule::UnityEngine.TextCore.LowLevel.GlyphRenderMode'] = {
+            'fields': fields(('value__', i)), 'enum': False,
+        }
+        types_[ASSEMBLY + '::TMPro.FontAssetCreationSettings'] = {'fields': fields(
+            ('sourceFontFileName', s), ('sourceFontFileGUID', s), ('padding', i),
+            ('atlasWidth', i), ('atlasHeight', i), ('characterSequence', s),
+            ('referencedFontAssetGUID', s), ('referencedTextAssetGUID', s),
+        )}
+        font_fields = [
+            *types_[ASSEMBLY + '::TMPro.TMP_FontAsset']['fields'][:-1],
+            {'name': 'm_SourceFontFile', 'type': reference('UnityEngine.Font'), 'serialized': True, 'static': False},
+            {'name': 'm_SourceFontFileGUID', 'type': s, 'serialized': True, 'static': False},
+            {'name': 'm_AtlasRenderMode',
+             'type': dict(kind='named', assembly='UnityEngine.TextCoreFontEngineModule',
+                          name='UnityEngine.TextCore.LowLevel.GlyphRenderMode'),
+             'serialized': True, 'static': False},
+            {'name': 'm_FontWeightTable', 'type': rows(named('TMPro.TMP_FontWeightPair')), 'serialized': True, 'static': False},
+            {'name': 'm_CreationSettings', 'type': named('TMPro.FontAssetCreationSettings'), 'serialized': True, 'static': False},
+        ]
+        types_[ASSEMBLY + '::TMPro.TMP_FontAsset'] = {'fields': font_fields}
+        types_[ASSEMBLY + '::TMPro.TMP_Settings'] = {'fields': [
+            {'name': 'm_linebreakingRules', 'type': named('TMPro.TMP_Settings/LineBreakingTable'), 'serialized': True, 'static': False},
+            {'name': 'm_fallbackFontAssets', 'type': rows(reference('TMPro.TMP_FontAsset')), 'serialized': True, 'static': False},
+        ], 'serializable': False}
+        types_[ASSEMBLY + '::TMPro.TMP_Settings/LineBreakingTable'] = {
+            'fields': [{'name': 'opaque', 'type': {'kind': 'unsupported', 'reason': 'hashset'}, 'serialized': True, 'static': False}],
+            'serializable': False,
+        }
+        def rich_font(material_id, texture_id, cp, glyph, *, fallback=(), weights=(), style='Regular'):
+            face = (string('OrigFamily') + string(style)
+                    + struct.pack('<2i8f', 24, 1024, 1, 29, 23, 20, 15, 0, -6, 10))
+            glyph_data = struct.pack('<I5f4ifii', glyph, 2, 2, 0, 2, 3, 2, 3, 2, 2, 1, 0, 0)
+            char = struct.pack('<iIIf', 1, cp, glyph, 1)
+            weight_rows = [ptr(r) + ptr(it) for r, it in weights]
+            creation = (string('OldSrc') + string('DEADGUID') + struct.pack('<3i', 4, 512, 512)
+                        + string('ABCDE') + string('REF1') + string('REF2'))
+            return (prefix(11) + ptr(material_id) + face + struct.pack('<4i', 1, 8, 8, 1)
+                    + array([ptr(texture_id)]) + struct.pack('<i', 0) + b'\x01PAD' + array([glyph_data])
+                    + array([char]) + array([]) + array([]) + array(list(fallback))
+                    + ptr(40) + string('SRCGUID123') + struct.pack('<i', 4165) + array(weight_rows) + creation)
+
+        font_native_tree = [
+            node(0, 'Font', 'Base'), node(1, 'string', 'm_Name'),
+            node(1, 'vector', 'm_FontNames'), node(2, 'Array', 'Array', flags=1),
+            node(3, 'int', 'size', 4), node(3, 'string', 'data'),
+            node(1, 'TypelessData', 'm_FontData', meta=0x4000),
+            *pointer_tree(1, 'Material', 'm_DefaultMaterial'),
+            *pointer_tree(1, 'Texture', 'm_Texture'),
+        ]
+        native_font_body = string('OrigFont') + array([string('OrigFamily')]) + struct.pack('<i', 4) + b'OTTO' + ptr(0) + ptr(0)
+        ink = alpha(8, 8, 2, 3)
+        weight_table = [(0, 0)] * 10
+        weight_table[7] = (30 if weight_cycle else 32, 0)
+        bold_renderer = (prefix(10) + string('DISPLAY', b'?') + ptr(30) + ptr(60)
+                         + struct.pack('<ii', 0, 700) + b'TAIL' + ptr(30) + ptr(60))
+        settings_script = string('TMP_Settings') + bytes(20) + string('TMP_Settings') + string('TMPro') + string(ASSEMBLY + '.dll')
+        settings_obj = prefix(12) + array([])
+        raw = serialized([
+            (114, []), (115, []), (28, texture_tree()), (21, material_tree()), (48, []), (128, font_native_tree),
+        ], [
+            (1, 0, bold_renderer),
+            (10, 1, script('TextMeshProUGUI')), (11, 1, script('TMP_FontAsset')), (12, 1, settings_script),
+            (30, 0, rich_font(60, 50, A, 12, fallback=(ptr(31),), weights=weight_table, style=style_name)),
+            (31, 0, rich_font(61, 51, OMEGA, 608, style='Regular')),
+            (32, 0, rich_font(62, 52, MUSIC, 301, style='Bold')),
+            (40, 5, native_font_body),
+            (50, 2, texture(ink)), (51, 2, texture(ink)), (52, 2, texture(ink)),
+            (60, 3, material(50)), (61, 3, material(51)), (62, 3, material(52)),
+            (70, 4, b'SYNTHETIC-OPAQUE-SHADER'),
+            (80, 0, settings_obj),
+        ])
+        return raw, types_
+
+    def test_weight_table_traversal_fallback_propagation_settings_and_clean_metadata(self):
+        raw, types_ = self._rich_tmp_fixture()
+        report = validate_tmp_renderer(raw, BINDING, [A, MUSIC, OMEGA], managed_types=types_)
+        self.assertEqual(report.missing, ())
+        self.assertEqual(report.font_search_order, ((None, 30), (None, 32), (None, 31)))
+
+        cycle_raw, cycle_types = self._rich_tmp_fixture(weight_cycle=True)
+        with self.assertRaisesRegex(reader.FormatError, 'TMP_FALLBACK_CYCLE'):
+            validate_tmp_renderer(cycle_raw, BINDING, [A], managed_types=cycle_types)
+
+        ttf_reg = self._synthetic_ttf(weight=400)
+        patched = apply_dynamic_tmp_fallback(
+            raw, (None, 30), ((None, 40), (None, 30), (None, 60), (None, 50)),
+            ttf_reg, ('SynthSans', 'Regular'), 'SynthSans-Reg-SDF',
+            atlas_size=128, managed_types=types_, settings_key=(None, 80), enforce_weight_match=True,
+        )
+        from unity_tmp import _font
+        from unity_tmp_wire import Container, pointer
+        chk = Container(patched, types_)
+        root_after = _font(chk, (None, 30))
+        weight_alt_after = _font(chk, (None, 32))
+        new_tmp_key = root_after.children[-1]
+        self.assertEqual(weight_alt_after.children, (new_tmp_key,))
+        created = _font(chk, new_tmp_key)
+        self.assertEqual(created.value['m_SourceFontFileGUID'], '')
+        self.assertEqual(created.value['m_AtlasRenderMode']['value__'], 4169)
+        self.assertEqual(created.value['m_CreationSettings']['characterSequence'], '')
+        self.assertEqual(created.value['m_CreationSettings']['sourceFontFileGUID'], '')
+        self.assertEqual(created.value['m_CreationSettings']['atlasWidth'], 128)
+        settings_after, _ = chk.behaviour((None, 80), frozenset({'TMPro.TMP_Settings'}))
+        self.assertIn((0, new_tmp_key[1]), [pointer(r) for r in settings_after['value']['m_fallbackFontAssets']])
+
+        standalone_settings = append_tmp_settings_fallback(raw, (None, 80), 32, managed_types=types_)
+        chk_s = Container(standalone_settings, types_)
+        s_after, _ = chk_s.behaviour((None, 80), frozenset({'TMPro.TMP_Settings'}))
+        self.assertEqual([pointer(r) for r in s_after['value']['m_fallbackFontAssets']], [(0, 32)])
+
+    def test_weight_compatibility_guard_detects_thin_mismatch(self):
+        raw, types_ = self._rich_tmp_fixture(style_name='ExtraBold')
+        from unity_tmp import _font
+        from unity_tmp_wire import Container
+        ttf_reg = self._synthetic_ttf(weight=400)
+        ttf_bold = self._synthetic_ttf(weight=700)
+        c = Container(raw, types_)
+        target_asset = _font(c, (None, 30))
+        bad_compat = check_font_weight_compatibility(c, target_asset, ttf_reg)
+        self.assertFalse(bad_compat['compatible'])
+        self.assertEqual((bad_compat['target_weight'], bad_compat['candidate_weight']), (800, 400))
+        with self.assertRaisesRegex(reader.FormatError, 'TMP_FONT_WEIGHT_MISMATCH'):
+            apply_dynamic_tmp_fallback(
+                raw, (None, 30), ((None, 40), (None, 30), (None, 60), (None, 50)),
+                ttf_reg, ('SynthSans', 'Regular'), 'SynthSans-Reg-SDF',
+                managed_types=types_, enforce_weight_match=True,
+            )
+        ok_compat = check_font_weight_compatibility(c, target_asset, ttf_bold)
+        self.assertTrue(ok_compat['compatible'])
+        self.assertEqual(ok_compat['delta'], -100)
 
 
 if __name__ == '__main__':

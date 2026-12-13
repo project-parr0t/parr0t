@@ -326,6 +326,23 @@ def lookup_type(types, descriptor):
     return types[key]
 
 
+def _is_non_serializable_field_type(types, desc):
+    """Return True only when CLR metadata explicitly marks a non-Object class/struct unserializable."""
+    kind = desc.get('kind') if isinstance(desc, dict) else None
+    if kind not in ('named', 'generic'):
+        return False
+    inner = desc.get('generic') if kind == 'generic' else desc
+    if not isinstance(inner, dict) or inner.get('kind') != 'named':
+        return False
+    name = inner.get('name') or ''
+    if name in NATIVE_LAYOUTS or name in UNSUPPORTED_NATIVE_LAYOUTS or name in NATIVE_BASES:
+        return False
+    typ = types.get((inner.get('assembly') or '') + '::' + name)
+    if not isinstance(typ, dict):
+        return False
+    return typ.get('serializable') is False and not typ.get('enum') and not is_object_type(types, inner)
+
+
 def managed_fields(types, descriptor, seen=()):
     name = descriptor.get('name')
     if name in NATIVE_BASES:
@@ -344,6 +361,8 @@ def managed_fields(types, descriptor, seen=()):
         if field.get('serialized') and not field.get('static'):
             if any(previous['name'] == field['name'] for previous in fields):
                 raise FormatError('FIELD_BINDING_AMBIGUOUS')
+            if _is_non_serializable_field_type(types, field['type']):
+                continue
             fields.append(field)
     return fields
 

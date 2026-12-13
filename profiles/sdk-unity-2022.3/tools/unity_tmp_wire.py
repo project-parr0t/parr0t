@@ -75,11 +75,12 @@ def pptr(pid):
 
 
 class Container:
-    def __init__(self, raw, managed_types):
+    def __init__(self, raw, managed_types, *, relative_file=''):
         if not isinstance(raw, bytes):
             raise FormatError('TMP_SERIALIZED_BYTES_REQUIRED')
         self.raw = raw
         self.types = managed_types or {}
+        self.relative_file = relative_file
         documents, self.archive = _raw_documents(raw)
         self.entries = {}
         for entry, payload, document in documents:
@@ -88,6 +89,7 @@ class Container:
             self.entries[entry] = (payload, document, {o['path_id']: o for o in document['objects']})
         self._decoded = {}
         self._behaviours = {}
+        self._external_scripts = {}
 
     def object(self, key, class_id):
         entry, pid = key
@@ -138,6 +140,33 @@ class Container:
     def native(self, key, class_id):
         return self.native_data(key, class_id)['value']
 
+    def _external_descriptor(self, key, script_ref):
+        fid, pid = pointer(script_ref)
+        entry, obj_id = key
+        document = self.entries[entry][1]
+        ext_path = (document['externals'][fid - 1]['path'].replace('\\', '/')
+                    if fid and fid <= len(document['externals']) else None)
+        if ext_path is not None and (entry, ext_path, pid) in self._external_scripts:
+            return self._external_scripts[(entry, ext_path, pid)]
+        bindings = self.types.get('__script_bindings__', [])
+        matches = []
+        for binding in bindings:
+            if self.relative_file and binding.get('file') != self.relative_file:
+                if ext_path is None or binding.get('script_file') != ext_path or binding.get('script_object_id') != pid:
+                    continue
+            if binding.get('container_entry') == entry and binding.get('object_id') == obj_id:
+                matches.append((binding.get('assembly'), binding.get('name')))
+            elif ext_path is not None and binding.get('script_file') == ext_path and binding.get('script_object_id') == pid:
+                matches.append((binding.get('assembly'), binding.get('name')))
+        unique = {(asm, name) for asm, name in matches if asm and name}
+        if len(unique) == 1:
+            asm, name = next(iter(unique))
+            descriptor = {'kind': 'named', 'assembly': asm, 'name': name}
+            if ext_path is not None:
+                self._external_scripts[(entry, ext_path, pid)] = descriptor
+            return descriptor
+        raise FormatError('TMP_EXTERNAL_REFERENCE_UNSUPPORTED')
+
     def behaviour(self, key, names, *, allow_prefix=False):
         cache_key = key, names, allow_prefix
         if cache_key in self._behaviours:
@@ -146,11 +175,17 @@ class Container:
         prefix = reader.tree_object(payload, obj, typ) if typ['nodes'] else _native_object(payload, obj)
         script_ref = prefix['value'].get('m_Script')
         require_references(prefix, [(('m_Script',), script_ref)])
-        script_key = self.target(key, script_ref, 115)
-        script_raw, script_obj, script_typ = self.object(script_key, 115)
-        script = (reader.tree_object(script_raw, script_obj, script_typ) if script_typ['nodes']
-                  else _native_object(script_raw, script_obj))
-        descriptor = _descriptor(script['value'])
+        try:
+            script_key = self.target(key, script_ref, 115)
+        except FormatError as exc:
+            if str(exc) != 'TMP_EXTERNAL_REFERENCE_UNSUPPORTED':
+                raise
+            descriptor = self._external_descriptor(key, script_ref)
+        else:
+            script_raw, script_obj, script_typ = self.object(script_key, 115)
+            script = (reader.tree_object(script_raw, script_obj, script_typ) if script_typ['nodes']
+                      else _native_object(script_raw, script_obj))
+            descriptor = _descriptor(script['value'])
         if descriptor['assembly'] != 'Unity.TextMeshPro' or descriptor['name'] not in names:
             raise FormatError('TMP_SCRIPT_TYPE_MISMATCH')
         result = prefix, None
@@ -164,7 +199,13 @@ class Container:
     def rewrite(self, key, class_id, changes, wire=None):
         if wire is not None:
             payload, obj, _ = self.object(key, class_id)
-            slots = _managed_spans(payload, obj, self.types, *wire, set(changes))
+            wanted = set(changes)
+            slots = _managed_spans(payload, obj, self.types, *wire, wanted)
+            if ('m_Name',) in wanted and ('m_Name',) not in slots:
+                prefix = _native_object(payload, obj)
+                name_entries = [s for s in prefix.get('strings', []) if s.get('field_path') == ['m_Name']]
+                if len(name_entries) == 1:
+                    slots[('m_Name',)] = (name_entries[0]['offset'], name_entries[0]['end'])
         else:
             payload, obj, typ = self._native(key, class_id)
             slots = _tree_spans(payload, obj, typ['nodes'], set(changes))
@@ -187,8 +228,11 @@ class Container:
         return b''.join(parts)
 
     def append(self, entry, replacement_id, replacement, additions):
+        return self.append_and_patch(entry, {replacement_id: replacement}, additions)
+
+    def append_and_patch(self, entry, replacements, additions):
         payload, _, objects = self.entries[entry]
-        built = _append(payload, objects, replacement_id, replacement, additions)
+        built = _append(payload, objects, replacements, additions)
         if self.archive is None:
             return built
         return reader.rebuild_bundle(self.raw, self.archive, {entry: built})
@@ -320,8 +364,8 @@ def replace_fields(payload, obj, references, changes):
     return bytes(body)
 
 
-def _append(raw, objects, replacement_id, replacement, additions):
-    """Append v22 records without changing any prior object, except fixed-width renderer pointers."""
+def _append(raw, objects, replacements, additions):
+    """Patch selected v22 objects and append new v22 records without disturbing others."""
     ordered = sorted(objects.values(), key=lambda obj: obj['table_pos'])
     first, last = ordered[0]['table_pos'], ordered[-1]['table_pos'] + 24
     if last != first + 24 * len(ordered):
@@ -333,22 +377,45 @@ def _append(raw, objects, replacement_id, replacement, additions):
     count_at, = matches
     metadata_size, _, data_offset = struct.unpack_from('>IQQ', raw, 20)
     metadata_end = 48 + metadata_size
-    replaced = objects[replacement_id]
-    if len(replacement) != replaced['size']:
-        raise FormatError('TMP_RENDERER_SIZE_CHANGED')
+    if not set(replacements) <= set(objects):
+        raise FormatError('TMP_OBJECT_MISSING')
     source = memoryview(raw)
-    data_size, start = len(raw) - data_offset, replaced['offset']
-    data = [source[data_offset:start], replacement, source[start + len(replacement):]]
+    cursor = data_offset
+    data = []
+    positions = {}
+    data_size = 0
+    for obj in sorted(objects.values(), key=lambda item: item['offset']):
+        start, size, pid = obj['offset'], obj['size'], obj['path_id']
+        gap = source[cursor:start]
+        data.append(gap)
+        data_size += len(gap)
+        body = replacements[pid] if pid in replacements else source[start:start + size]
+        positions[pid] = (data_size, len(body))
+        data.append(body)
+        data_size += len(body)
+        reloc_pad = (size - len(body)) % 8
+        if reloc_pad:
+            data.append(bytes(reloc_pad))
+            data_size += reloc_pad
+        cursor = start + size
+    tail = source[cursor:]
+    data.append(tail)
+    data_size += len(tail)
     records = bytearray()
     for pid, type_index, body in additions:
         pad = (-data_size) % 8
         data_size += pad
         records.extend(struct.pack('<qqIi', pid, data_size, len(body), type_index))
-        data.extend((bytes(pad), body))
+        if pad:
+            data.append(bytes(pad))
+        data.append(body)
         data_size += len(body)
     header = bytearray(source[:count_at])
     header.extend(struct.pack('<i', len(ordered) + len(additions)))
     header.extend(source[count_at + 4:last])
+    for obj in ordered:
+        off, size = positions[obj['path_id']]
+        struct.pack_into('<qI', header, obj['table_pos'] + 8, off, size)
     header.extend(records)
     header.extend(source[last:metadata_end])
     header.extend(source[metadata_end:data_offset])

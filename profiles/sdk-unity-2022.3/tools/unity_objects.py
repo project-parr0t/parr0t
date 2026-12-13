@@ -363,15 +363,56 @@ def _field_binding(types, descriptor, path):
             bound, desc = found[0], found[0]['type']
     return bound
 
-def _display_field_reason(class_id, path, binding, ui_type):
+_SERIALIZED_KEY_EXACT = frozenset({
+    'document', 'key', 'id', 'guid', 'hash', 'path', 'scriptPath', 'lineHash',
+    'sourceFontFileGUID', 'referencedFontAssetGUID', 'referencedTextAssetGUID',
+    'variableKey', 'targetVariable', 'targetVariableKey', 'fieldId', 'locationId',
+    'categoryId',
+})
+_SERIALIZED_KEY_SUFFIXES = (
+    'Key', 'Keys', 'Id', 'Ids', 'Variable', 'VariableKey', 'VariableKeys',
+    'ManagedTextKey', 'Guid', 'GUID', 'Hash', 'SceneName', 'PrefabName',
+    'ShaderName', 'AssetPath', 'FilePath',
+)
+_SERIALIZED_DISPLAY_LEAF_ALLOW = frozenset({
+    'DisplayName', 'displayName', 'displayLabel', 'description', 'm_Text', 'm_text',
+})
+
+
+def _contains_cjk(text):
+    return isinstance(text, str) and any(
+        0x3040 <= ord(ch) <= 0x30FF
+        or 0x4E00 <= ord(ch) <= 0x9FFF
+        or 0xAC00 <= ord(ch) <= 0xD7AF
+        or 0x1100 <= ord(ch) <= 0x11FF
+        or 0x3130 <= ord(ch) <= 0x318F
+        for ch in text
+    )
+
+
+def _is_serialized_key_field(field_path):
+    leaf = next((p for p in reversed(field_path) if isinstance(p, str) and p != 'value'), None)
+    if leaf is None or leaf in _SERIALIZED_DISPLAY_LEAF_ALLOW:
+        return False
+    return leaf in _SERIALIZED_KEY_EXACT or leaf.endswith(_SERIALIZED_KEY_SUFFIXES)
+
+
+def _display_field_reason(class_id, path, binding, ui_type, source=None):
     if len(path) == 1 and path[0] in _NATIVE_TEXT.get(class_id, ()):
         return 'NATIVE_SERIALIZED_DISPLAY_SLOT'
     if ui_type and tuple(path) in (('m_Text',), ('m_text',)):
         return 'UI_SERIALIZED_TEXT_SLOT'
+    if class_id == 114 and _is_serialized_key_field(path):
+        return None
     if binding and binding.get('display_consumers'):
         return 'MANAGED_FIELD_DISPLAY_FLOW'
     if binding and binding.get('native_display'):
         return 'NATIVE_SERIALIZED_DISPLAY_SLOT'
+    leaf = next((p for p in reversed(path) if isinstance(p, str)), None)
+    if class_id == 114 and leaf == 'displayLabel':
+        return 'SERIALIZED_DISPLAY_LABEL'
+    if class_id == 114 and leaf == 'defaultValue' and _contains_cjk(source):
+        return 'SERIALIZED_LOCALIZED_DEFAULT_VALUE'
     return None
 
 
@@ -762,8 +803,10 @@ def scan_serialized(path: Path, relative_path: str, *, method='primary', managed
                         binding = _field_binding(types, descriptor, field_path)
                     except FormatError:
                         pass
-                display_reason = _display_field_reason(obj['class_id'], field_path, binding, ui_type)
-                if display_reason:
+                display_reason = _display_field_reason(obj['class_id'], field_path, binding, ui_type, string['source'])
+                if obj['class_id'] == 114 and _is_serialized_key_field(field_path):
+                    classification, reason = 'non_display', 'SERIALIZED_KEY_OR_IDENTIFIER_FIELD'
+                elif display_reason:
                     classification, reason = 'display', display_reason
                 elif binding and binding.get('native_identity'):
                     classification, reason = 'non_display', 'NATIVE_UI_IDENTITY_FIELD'

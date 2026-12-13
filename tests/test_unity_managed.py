@@ -463,6 +463,96 @@ class ManagedTests(unittest.TestCase):
         unrelated = raw.replace(b'MessageBoxW', b'NotDisplayW')
         self.assertEqual(native.scan_native_dependencies(unrelated, 'SyntheticNative.dll')['occurrences'], [])
 
+    def test_flow_propagates_dictionary_initobj_out_param_and_toast_sink(self):
+        tok_call = lambda op, t: bytes([op]) + struct.pack('<I', t)
+        class SyntheticImage:
+            assembly = 'Synthetic'
+            def __init__(self, sigs, members, field_sigs=()):
+                self._sigs = sigs
+                self._members = members
+                self._field_sigs = dict(field_sigs)
+                self.rows = {}
+                self.field_owner = {}
+            def method_signature(self, token):
+                return self._sigs[token]
+            def member(self, token):
+                return self._members[token]
+            def coded(self, kind, value):
+                return (value >> 24, value & 0xffffff)
+            def row(self, table, rid):
+                if table == 4:
+                    return (6, 0, self._field_sigs[rid])
+                return (0, 0, 0)
+            def blob(self, offset):
+                return b''
+            def type_ref_scope(self, rid):
+                return (0, 1)
+
+        void = {'kind': 'void'}
+        str_t = {'kind': 'string'}
+        loc_t = {'kind': 'named', 'assembly': 'Elringus.Naninovel.Runtime', 'name': 'Naninovel.LocalizableText'}
+        dict_t = {'kind': 'generic', 'generic': {'kind': 'named', 'name': 'System.Collections.Generic.Dictionary`2'},
+                  'arguments': [str_t, str_t]}
+        sigs = {
+            0x06000001: {'instance': True, 'vararg': False, 'return': void, 'arguments': []},
+            0x06000002: {'instance': True, 'vararg': False, 'return': str_t, 'arguments': [str_t]},
+            0x06000003: {'instance': True, 'vararg': False, 'return': {'kind': 'primitive', 'name': 'bool'}, 'arguments': [{'kind': 'byref'}]},
+            0x06000004: {'instance': True, 'vararg': False, 'return': void, 'arguments': [str_t]},
+            0x0a000001: {'instance': True, 'vararg': False, 'return': void, 'arguments': [str_t, str_t]},
+            0x0a000002: {'instance': True, 'vararg': False, 'return': {'kind': 'primitive', 'name': 'bool'}, 'arguments': [str_t, {'kind': 'byref'}]},
+            0x0a000003: {'instance': False, 'vararg': False, 'return': loc_t, 'arguments': [str_t]},
+            0x0a000004: {'instance': True, 'vararg': False, 'return': void, 'arguments': [loc_t, str_t, {'kind': 'primitive', 'name': 'int32'}]},
+        }
+        members = {
+            0x06000002: ({'assembly': 'Synthetic', 'name': 'Synthetic.ItemCategoryConfig'}, 'GetDisplayName'),
+            0x06000003: ({'assembly': 'Synthetic', 'name': 'Synthetic.ItemUseMessageConfig'}, 'TryBuildMessage'),
+            0x0a000001: ({'assembly': 'netstandard', 'name': 'System.Collections.Generic.Dictionary`2'}, 'set_Item'),
+            0x0a000002: ({'assembly': 'netstandard', 'name': 'System.Collections.Generic.Dictionary`2'}, 'TryGetValue'),
+            0x0a000003: ({'assembly': 'Elringus.Naninovel.Runtime', 'name': 'Naninovel.LocalizableText'}, 'op_Implicit'),
+            0x0a000004: ({'assembly': 'Elringus.Naninovel.Runtime', 'name': 'Naninovel.UI.IToastUI'}, 'Show'),
+        }
+        image = SyntheticImage(sigs, members, field_sigs={1: dict_t, 2: str_t, 3: str_t})
+        fields = {
+            0x04000001: {'name': 'labelMap', 'type': dict_t},
+            0x04000002: {'name': 'defaultLabel', 'type': str_t},
+            0x04000003: {'name': 'fallbackTemplate', 'type': str_t},
+        }
+        c1 = (b'\x02' + tok_call(0x7b, 0x04000001) + tok_call(0x72, 0x70000001)
+              + b'\x02' + tok_call(0x7b, 0x04000002) + tok_call(0x6f, 0x0a000001) + b'\x2a')
+        c2 = (b'\x02' + tok_call(0x7b, 0x04000001) + b'\x03' + bytes((0x12, 0))
+              + tok_call(0x6f, 0x0a000002) + b'\x26\x06\x2a')
+        c3 = b'\x03\x02' + tok_call(0x7b, 0x04000003) + b'\x51\x16\x2a'
+        c4 = (b'\x14\x02\x03' + tok_call(0x28, 0x06000002) + tok_call(0x28, 0x0a000003)
+              + b'\x14' + bytes((0x12, 1)) + bytes((0xfe, 0x15)) + b'\x16' + tok_call(0x6f, 0x0a000004)
+              + b'\x14\x02' + bytes((0x12, 2)) + tok_call(0x28, 0x06000003) + b'\x26\x08'
+              + tok_call(0x28, 0x0a000003) + b'\x14' + bytes((0x12, 1)) + bytes((0xfe, 0x15)) + b'\x16'
+              + tok_call(0x6f, 0x0a000004) + b'\x2a')
+        def decode(code):
+            res, p = [], 0
+            while p < len(code):
+                op = code[p]
+                off = p
+                p += 1
+                if op in (0x12,):
+                    operand = code[p:p + 1]; p += 1
+                elif op in (0x28, 0x6f, 0x72, 0x7b):
+                    operand = code[p:p + 4]; p += 4
+                elif op == 0xfe:
+                    op = 0xfe00 | code[p]; p += 1
+                    operand = b''
+                else:
+                    operand = b''
+                res.append({'offset': off, 'opcode': op, 'operand': operand, 'end': p, 'targets': []})
+            return {'instructions': res, 'code': code, 'handlers': []}
+        bodies = {0x06000001: decode(c1), 0x06000002: decode(c2), 0x06000003: decode(c3), 0x06000004: decode(c4)}
+        occ = [{'kind': 'managed_literal', 'file': 'Synthetic.dll',
+                'location': {'method_token': 0x06000001, 'il_offset': 6, 'string_token': 0x70000001},
+                'source': 'DICT_KEY_LITERAL'}]
+        m._flow(image, bodies, occ, fields, {}, [])
+        self.assertEqual(fields[0x04000002].get('classification'), 'display')
+        self.assertEqual(fields[0x04000003].get('classification'), 'display')
+        self.assertEqual(occ[0]['classification'], 'uncertain')
+
 
 if __name__ == '__main__':
     unittest.main()

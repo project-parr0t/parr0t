@@ -579,6 +579,38 @@ class ObjectPatchTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'PIXEL_OBJECT_PATCH_FORBIDDEN'):
             objects.patch_serialized(raw, [replacement(1, ['m_Name'], 'TEXTURE_ID', 'OTHER')])
 
+    def test_non_serializable_class_field_skipped_while_unmarked_fixture_kept(self):
+        named = lambda asm, name: dict(kind='named', assembly=asm, name=name)
+        flow = [dict(method_token=0x06000001, il_offset=0, sink=dict(
+            assembly='UnityEngine.UI', type='UnityEngine.UI.Text', member='set_text'))]
+        types_ = {
+            'Synthetic::Synthetic.Settings': dict(
+                name='Synthetic.Settings', assembly='Synthetic', enum=False, serializable=False,
+                base=dict(kind='named', assembly='UnityEngine.CoreModule', name='UnityEngine.MonoBehaviour'),
+                fields=[
+                    dict(name='rules', type=named('Synthetic', 'Synthetic.LineTable'), serialized=True, static=False),
+                    dict(name='caption', type=dict(kind='string'), serialized=True, static=False, display_consumers=flow),
+                ],
+            ),
+            'Synthetic::Synthetic.LineTable': dict(
+                name='Synthetic.LineTable', assembly='Synthetic', enum=False, serializable=False,
+                base=dict(kind='named', assembly='mscorlib', name='System.Object'),
+                fields=[dict(name='unsupported', type=dict(kind='unsupported', reason='hashset'), serialized=True, static=False)],
+            ),
+        }
+        prefix = struct.pack('<iqB', 0, 0, 1) + bytes(3) + struct.pack('<iq', 0, 2) + string('SETTINGS')
+        script = string('SCRIPT') + struct.pack('<i', 0) + bytes(16)
+        script += string('Settings') + string('Synthetic') + string('Synthetic.dll')
+        raw = serialized([(114, []), (115, [])], [(1, 0, prefix + string('VISIBLE')), (2, 1, script)], trees=False)
+        scanned = scan(raw, managed_types=types_)
+        self.assertEqual([r['source'] for r in scanned['occurrences'] if r['location']['field_path'] == ['caption']], ['VISIBLE'])
+        self.assertFalse(scanned['pending'])
+        patched = objects.patch_serialized(raw, [replacement(1, ['caption'], 'VISIBLE', 'REPLACED')], managed_types=types_)
+        self.assertEqual([r['source'] for r in scan(patched, managed_types=types_)['occurrences']
+                          if r['location']['field_path'] == ['caption']], ['REPLACED'])
+        raw_legacy, legacy_types = managed_fixture()
+        self.assertTrue(any(r['source'] == 'DUPLICATE' for r in scan(raw_legacy, managed_types=legacy_types)['occurrences']))
+
 
 if __name__ == '__main__':
     unittest.main()
