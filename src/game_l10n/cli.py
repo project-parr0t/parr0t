@@ -2644,6 +2644,32 @@ def cmd_run_neon_pass(args: argparse.Namespace) -> int:
     return 0 if subagent_handoff is not None or step["action"] in {"aggregate_completed_pass", "dispatch_isolated_wave_relay"} else 1
 
 
+def cmd_render_native_task_view(args: argparse.Namespace) -> int:
+    from .neon_host import render_native_task_view
+
+    work_dir = Path(args.workspace).resolve()
+    load_config(work_dir)
+    manifest = _path_in_workspace(work_dir, args.manifest, must_exist=True)
+    task = _path_in_workspace(work_dir, args.task, must_exist=True)
+    output = _path_in_workspace(work_dir, args.output) if getattr(args, "output", None) else None
+    result = render_native_task_view(work_dir, manifest, task, output_path=output)
+    print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
+    return 0
+
+
+def cmd_validate_native_task_result(args: argparse.Namespace) -> int:
+    from .neon_host import validate_native_task_result
+
+    work_dir = Path(args.workspace).resolve()
+    load_config(work_dir)
+    manifest = _path_in_workspace(work_dir, args.manifest, must_exist=True)
+    task = _path_in_workspace(work_dir, args.task, must_exist=True)
+    result_path = _path_in_workspace(work_dir, args.result)
+    report = validate_native_task_result(work_dir, manifest, task, result_path)
+    print(json.dumps(report, ensure_ascii=False))
+    return 0 if report.get("valid") else 1
+
+
 def cmd_compile_terminology_guidance(args: argparse.Namespace) -> int:
     from .terminology_guidance import audit_review_context_readiness, compile_terminology_guidance
 
@@ -6434,6 +6460,26 @@ def build_parser() -> argparse.ArgumentParser:
     neon_pass.add_argument("--results-dir", required=True)
     neon_pass.add_argument("--max-waves", type=int, help="Optional limit on waves executed in this invocation")
     neon_pass.set_defaults(func=cmd_run_neon_pass)
+
+    render_task_view = sub.add_parser(
+        "render-native-task-view",
+        help="Render a compact deduplicated task view for an isolated semantic worker (never call from root)",
+    )
+    render_task_view.add_argument("--workspace", required=True)
+    render_task_view.add_argument("--manifest", required=True)
+    render_task_view.add_argument("--task", required=True)
+    render_task_view.add_argument("--output", help="Optional workspace path inside the task namespace for a text-free receipt")
+    render_task_view.set_defaults(func=cmd_render_native_task_view)
+
+    validate_task_result = sub.add_parser(
+        "validate-native-task-result",
+        help="Deterministically validate one native worker JSONL result and emit text-free status counts",
+    )
+    validate_task_result.add_argument("--workspace", required=True)
+    validate_task_result.add_argument("--manifest", required=True)
+    validate_task_result.add_argument("--task", required=True)
+    validate_task_result.add_argument("--result", required=True)
+    validate_task_result.set_defaults(func=cmd_validate_native_task_result)
 
     compile_guidance = sub.add_parser(
         "compile-terminology-guidance",
