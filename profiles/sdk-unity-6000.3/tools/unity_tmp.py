@@ -15,11 +15,24 @@ from unity_tmp_wire import Container, FormatError, pointer, pptr, replace_fields
 
 _RENDERERS = frozenset({'TMPro.TextMeshPro', 'TMPro.TextMeshProUGUI'})
 _FONT = frozenset({'TMPro.TMP_FontAsset'})
+_SETTINGS = frozenset({'TMPro.TMP_Settings'})
+_SETTINGS_FALLBACK_FIELDS = ('m_fallbackFontAssets', 'fallbackFontAssets')
 _FONT_FIELD = 'm_fontAsset'
 _RENDERER_MATERIAL = 'm_sharedMaterial'
 _RENDERER_FIELDS = {_FONT_FIELD, _RENDERER_MATERIAL, 'm_fontMaterial',
                     'm_fontSharedMaterials', 'm_fontMaterials', 'm_fontStyle', 'm_fontWeight'}
 _FALLBACK_FIELDS = ('m_FallbackFontAssetTable', 'fallbackFontAssets')
+_STYLE_WEIGHTS = (
+    ('extralight', 200), ('ultralight', 200),
+    ('extrabold', 800), ('ultrabold', 800),
+    ('semibold', 600), ('demibold', 600),
+    ('thin', 100), ('hairline', 100),
+    ('light', 300),
+    ('regular', 400), ('normal', 400), ('book', 400),
+    ('medium', 500),
+    ('bold', 700),
+    ('black', 900), ('heavy', 900),
+)
 _FACE_FIELDS = {
     'm_PointSize': ('i', 'point_size'), 'm_UnitsPerEM': ('i', 'units_per_em'),
     'm_Scale': ('f', 'scale'), 'm_LineHeight': ('f', 'line_height'),
@@ -311,7 +324,7 @@ def _binding(container, binding):
 
 
 def _fonts(container, root, italic, weight):
-    """Iterative depth-first search, rejecting cycles even on unused branches."""
+    """Iterative depth-first search across weight alternates and fallbacks, rejecting cycles."""
     found, active, pending = {}, set(), [(root, False)]
     while pending:
         key, leave = pending.pop()
@@ -323,17 +336,57 @@ def _fonts(container, root, italic, weight):
             continue
         active.add(key)
         font = found[key] = _font(container, key)
+        alt_child = None
         for field in ('m_FontWeightTable', 'fontWeights'):
             if field in font.value:
                 table = _list(font.value[field], 'TMP_FONT_WEIGHT_LAYOUT_UNSUPPORTED')
                 if weight < len(table):
                     pair = _dict(table[weight], 'TMP_FONT_WEIGHT_LAYOUT_UNSUPPORTED')
                     alternate = pair.get('italicTypeface' if italic else 'regularTypeface')
-                    _require(alternate is not None and pointer(alternate) == (0, 0),
-                             'TMP_ALTERNATE_TYPEFACE_UNSUPPORTED')
+                    _require(alternate is not None, 'TMP_FONT_WEIGHT_LAYOUT_UNSUPPORTED')
+                    alt_key = container.target(key, alternate, 114, nullable=True)
+                    if alt_key is not None and alt_child is None:
+                        alt_child = alt_key
         pending.append((key, True))
         pending.extend((child, False) for child in reversed(font.children))
+        if alt_child is not None:
+            pending.append((alt_child, False))
     return found
+
+
+def _font_weight_targets(container, asset, *, entry=None):
+    targets = []
+    for field in ('m_FontWeightTable', 'fontWeights'):
+        table = asset.value.get(field)
+        if not isinstance(table, list):
+            continue
+        for pair in table:
+            if not isinstance(pair, dict):
+                continue
+            for slot in ('regularTypeface', 'italicTypeface'):
+                ref = pair.get(slot)
+                if ref is None:
+                    continue
+                target = container.target(asset.key, ref, 114, nullable=True)
+                if target is not None and (entry is None or target[0] == entry) and target not in targets:
+                    targets.append(target)
+    return tuple(targets)
+
+
+def _expand_weight_target_assets(container, initial_keys, *, entry, propagate_weight_table):
+    ordered = []
+    queue = list(initial_keys)
+    assets = {}
+    while queue:
+        key = queue.pop(0)
+        if key in assets:
+            continue
+        asset = _font(container, key)
+        assets[key] = asset
+        ordered.append((asset, key))
+        if propagate_weight_table:
+            queue.extend(_font_weight_targets(container, asset, entry=entry))
+    return ordered
 
 
 def _check_glyph(font, character):
@@ -672,9 +725,55 @@ def sfnt_metrics(data: bytes, *, allow_variable: bool = False) -> dict[str, int]
     }
 
 
+def _style_weight(style: str | None) -> int | None:
+    if not isinstance(style, str):
+        return None
+    normalized = ''.join(ch for ch in style.lower() if ch.isalnum())
+    for token, weight in _STYLE_WEIGHTS:
+        if token in normalized:
+            return weight
+    return None
+
+
+def check_font_weight_compatibility(
+    container: Container,
+    asset: _Font,
+    font_bytes: bytes,
+    *,
+    max_weight_delta: int = 200,
+) -> dict[str, int | bool | str | None]:
+    """Compare target TMP_FontAsset style/source weight against candidate SFNT weight."""
+    candidate_weight = sfnt_metrics(font_bytes)['weight']
+    target_weight = None
+    src_ref = asset.value.get('m_SourceFontFile')
+    if isinstance(src_ref, dict):
+        try:
+            src_key = container.target(asset.key, src_ref, 128, nullable=True)
+            if src_key is not None:
+                font_data = container.native(src_key, 128).get('m_FontData')
+                if isinstance(font_data, (bytes, bytearray)) and font_data:
+                    target_weight = sfnt_metrics(bytes(font_data), allow_variable=True)['weight']
+        except FormatError:
+            target_weight = None
+    if target_weight is None:
+        face_info = asset.value.get('m_FaceInfo')
+        if isinstance(face_info, dict):
+            target_weight = _style_weight(face_info.get('m_StyleName'))
+    delta = (candidate_weight - target_weight) if target_weight is not None else None
+    compatible = target_weight is None or abs(delta) <= max_weight_delta
+    return {
+        'target_weight': target_weight,
+        'candidate_weight': candidate_weight,
+        'delta': delta,
+        'compatible': compatible,
+        'reason': 'ok' if compatible else 'TMP_FONT_WEIGHT_MISMATCH',
+    }
+
+
 def _dynamic_font_changes(
     asset: _Font, metrics: dict[str, int], names: tuple[str, str], label: str,
     font_id: int, texture_id: int, material_id: int, padding: int, atlas_size: int, space_advance: float,
+    *, is_ttf: bool = False,
 ) -> dict:
     value = asset.value
     old_face = _dict(value.get('m_FaceInfo'), 'TMP_DYNAMIC_FACE_LAYOUT_UNSUPPORTED')
@@ -682,9 +781,11 @@ def _dynamic_font_changes(
     _require(_float(point_size) and point_size > 0, 'TMP_DYNAMIC_POINT_SIZE_INVALID')
     scale = float(point_size) / float(metrics['units'])
     mat_field = 'material' if 'material' in value else 'm_Material'
+    pop_val = value.get('m_AtlasPopulationMode')
+    pop_path = ('m_AtlasPopulationMode', 'value__') if isinstance(pop_val, dict) and 'value__' in pop_val else ('m_AtlasPopulationMode',)
     changes: dict = {
         (mat_field,): (pptr(material_id), 12),
-        ('m_AtlasPopulationMode',): _scalar('i', 1),
+        pop_path: _scalar('i', 1),
         ('m_AtlasPadding',): _scalar('i', padding),
         ('m_AtlasWidth',): _scalar('i', atlas_size),
         ('m_AtlasHeight',): _scalar('i', atlas_size),
@@ -696,6 +797,14 @@ def _dynamic_font_changes(
         changes[('m_Name',)] = (_pack_string(label), None)
     if 'm_SourceFontFile' in value:
         changes[('m_SourceFontFile',)] = (pptr(font_id), 12)
+    if isinstance(value.get('m_SourceFontFileGUID'), str):
+        changes[('m_SourceFontFileGUID',)] = (_pack_string(''), None)
+    if is_ttf:
+        render_mode = value.get('m_AtlasRenderMode')
+        if isinstance(render_mode, dict) and render_mode.get('value__') == 4165:
+            changes[('m_AtlasRenderMode', 'value__')] = _scalar('i', 4169)
+        elif render_mode == 4165:
+            changes[('m_AtlasRenderMode',)] = _scalar('i', 4169)
     for legacy_field in ('m_AtlasTexture', 'atlas'):
         if legacy_field in value:
             changes[(legacy_field,)] = (pptr(texture_id), 12)
@@ -713,6 +822,20 @@ def _dynamic_font_changes(
     for field in _FALLBACK_FIELDS:
         if field in value:
             changes[(field,)] = _table([])
+    creation = value.get('m_CreationSettings')
+    if isinstance(creation, dict):
+        for sfield, sval in (
+            ('sourceFontFileName', label),
+            ('sourceFontFileGUID', ''),
+            ('characterSequence', ''),
+            ('referencedFontAssetGUID', ''),
+            ('referencedTextAssetGUID', ''),
+        ):
+            if isinstance(creation.get(sfield), str):
+                changes[('m_CreationSettings', sfield)] = (_pack_string(sval), None)
+        for ifield, ival in (('padding', padding), ('atlasWidth', atlas_size), ('atlasHeight', atlas_size)):
+            if isinstance(creation.get(ifield), int):
+                changes[('m_CreationSettings', ifield)] = _scalar('i', ival)
     face_values = {
         'm_FamilyName': ('s', names[0]),
         'm_StyleName': ('s', names[1]),
@@ -748,6 +871,42 @@ def _dynamic_font_changes(
     return changes
 
 
+def _settings_fallback_rewrite(container: Container, settings_key: _Asset, fallback_font_id: int):
+    settings_data, settings_wire = container.behaviour(settings_key, _SETTINGS)
+    settings_val = settings_data['value']
+    fallback_field = next((f for f in _SETTINGS_FALLBACK_FIELDS if isinstance(settings_val.get(f), list)), None)
+    _require(fallback_field is not None, 'TMP_SETTINGS_FALLBACK_LAYOUT_UNSUPPORTED')
+    existing_ptrs = [pointer(ref) for ref in settings_val[fallback_field]]
+    if (0, fallback_font_id) not in existing_ptrs:
+        existing_ptrs.append((0, fallback_font_id))
+    packed = [struct.pack('<iq', fid, pid) for fid, pid in existing_ptrs]
+    body = container.rewrite(settings_key, 114, {(fallback_field,): _table(packed)}, settings_wire)
+    return fallback_field, existing_ptrs, body
+
+
+def append_tmp_settings_fallback(
+    raw: bytes,
+    settings_key: _Asset,
+    fallback_font_id: int,
+    *,
+    managed_types=None,
+    relative_file: str = '',
+) -> bytes:
+    """Append a same-entry TMP_FontAsset reference to TMP_Settings.m_fallbackFontAssets."""
+    container = Container(raw, managed_types, relative_file=relative_file)
+    entry = settings_key[0]
+    _font(container, (entry, fallback_font_id))
+    fallback_field, _, body = _settings_fallback_rewrite(container, settings_key, fallback_font_id)
+    result = container.append_and_patch(entry, {settings_key[1]: body}, [])
+    check = Container(result, managed_types, relative_file=relative_file)
+    reloaded, _ = check.behaviour(settings_key, _SETTINGS)
+    _require(
+        (0, fallback_font_id) in [pointer(ref) for ref in reloaded['value'][fallback_field]],
+        'TMP_SETTINGS_FALLBACK_ROUNDTRIP_FAILED',
+    )
+    return result
+
+
 def apply_dynamic_tmp_fallback(
     raw: bytes,
     target_font_key: _Asset,
@@ -762,6 +921,10 @@ def apply_dynamic_tmp_fallback(
     space_advance: float = 250.0,
     managed_types=None,
     relative_file: str = '',
+    propagate_weight_table: bool = True,
+    settings_key: _Asset | None = None,
+    enforce_weight_match: bool = False,
+    max_weight_delta: int = 200,
 ) -> bytes:
     """Clone a dynamic TMP_FontAsset/Font/Material/1x1 Alpha8 Texture2D group and append it as fallback."""
     _require(isinstance(names, (tuple, list)) and len(names) == 2 and all(isinstance(n, str) and n for n in names),
@@ -771,12 +934,22 @@ def apply_dynamic_tmp_fallback(
              'TMP_DYNAMIC_ARGS_INVALID')
     metrics = sfnt_metrics(font_bytes)
     container = Container(raw, managed_types, relative_file=relative_file)
-    entry, target_id = target_font_key
+    entry, _ = target_font_key
     extra_targets = tuple(tuple(k) for k in additional_target_font_keys)
     font_key, tmp_key, material_key, texture_key = template_keys
     _require(all(key[0] == entry for key in (target_font_key, *extra_targets, font_key, tmp_key, material_key, texture_key)),
              'TMP_DYNAMIC_CROSS_ENTRY_UNSUPPORTED')
-    target_assets = [(_font(container, key), key) for key in (target_font_key, *extra_targets)]
+    if settings_key is not None:
+        settings_key = tuple(settings_key)
+        _require(settings_key[0] == entry, 'TMP_DYNAMIC_CROSS_ENTRY_UNSUPPORTED')
+    target_assets = _expand_weight_target_assets(
+        container, (target_font_key, *extra_targets), entry=entry, propagate_weight_table=propagate_weight_table,
+    )
+    if enforce_weight_match:
+        weight_check = check_font_weight_compatibility(
+            container, target_assets[0][0], font_bytes, max_weight_delta=max_weight_delta,
+        )
+        _require(bool(weight_check['compatible']), 'TMP_FONT_WEIGHT_MISMATCH')
     template_asset = _font(container, tmp_key)
     native_font = container.native(font_key, 128)
     material = container.native(material_key, 21)
@@ -812,7 +985,8 @@ def apply_dynamic_tmp_fallback(
     tmp_body = container.rewrite(
         tmp_key, 114,
         _dynamic_font_changes(template_asset, metrics, tuple(names), label,
-                              new_font_id, new_tex_id, new_mat_id, padding, atlas_size, space_advance),
+                              new_font_id, new_tex_id, new_mat_id, padding, atlas_size, space_advance,
+                              is_ttf=font_bytes[:4] == b'\0\1\0\0'),
         template_asset.wire,
     )
     target_replacements = {}
@@ -821,6 +995,10 @@ def apply_dynamic_tmp_fallback(
         existing_fallbacks = [pptr(child[1]) for child in t_asset.children]
         target_changes = {(fallback_field,): _table([*existing_fallbacks, pptr(new_tmp_id)])}
         target_replacements[t_key[1]] = container.rewrite(t_key, 114, target_changes, t_asset.wire)
+    settings_field = None
+    if settings_key is not None:
+        settings_field, _, settings_body = _settings_fallback_rewrite(container, settings_key, new_tmp_id)
+        target_replacements[settings_key[1]] = settings_body
     additions = [
         (new_font_id, objects[font_key[1]]['type_index'], font_body),
         (new_tex_id, objects[texture_key[1]]['type_index'], tex_body),
@@ -844,6 +1022,17 @@ def apply_dynamic_tmp_fallback(
         and check.target((entry, new_tmp_id), created.atlases[0], 28) == (entry, new_tex_id),
         'TMP_DYNAMIC_FALLBACK_ROUNDTRIP_FAILED',
     )
+    if 'm_SourceFontFileGUID' in created.value:
+        _require(created.value['m_SourceFontFileGUID'] == '', 'TMP_DYNAMIC_FALLBACK_ROUNDTRIP_FAILED')
+    if isinstance(created.value.get('m_CreationSettings'), dict):
+        cs = created.value['m_CreationSettings']
+        _require(
+            cs.get('sourceFontFileGUID', '') == ''
+            and cs.get('characterSequence', '') == ''
+            and cs.get('referencedFontAssetGUID', '') == ''
+            and cs.get('referencedTextAssetGUID', '') == '',
+            'TMP_DYNAMIC_FALLBACK_ROUNDTRIP_FAILED',
+        )
     if 'm_FreeGlyphRects' in created.value:
         _require(
             created.value['m_FreeGlyphRects'] == [{'m_X': 0, 'm_Y': 0, 'm_Width': atlas_size - 1, 'm_Height': atlas_size - 1}],
@@ -877,6 +1066,12 @@ def apply_dynamic_tmp_fallback(
             (entry, new_tmp_id) in updated_target.children
             and updated_target.children[:-1] == t_asset.children,
             'TMP_DYNAMIC_FALLBACK_ROUNDTRIP_FAILED',
+        )
+    if settings_key is not None and settings_field is not None:
+        reloaded_settings, _ = check.behaviour(settings_key, _SETTINGS)
+        _require(
+            (0, new_tmp_id) in [pointer(ref) for ref in reloaded_settings['value'][settings_field]],
+            'TMP_SETTINGS_FALLBACK_ROUNDTRIP_FAILED',
         )
     return result
 

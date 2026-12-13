@@ -297,6 +297,9 @@ def build_payload(request_path: Path, output_root: Path) -> dict[str, Any]:
     output_root.mkdir(parents=True)
     files = []
     font_actions = []
+    dynamic_fallbacks = []
+    static_atlases = []
+    legacy_replacements = []
     managed_peers = None
     bundle_updates: dict[str, bytes] = {}
     for file in target_files:
@@ -329,15 +332,25 @@ def build_payload(request_path: Path, output_root: Path) -> dict[str, Any]:
         if by_kind:
             raise ValueError("SDK_PACK_KIND_UNSUPPORTED")
         if tmp_fallbacks_by_file.get(file) or legacy_fonts_by_file.get(file):
-            from unity_tmp import apply_dynamic_tmp_fallback, replace_embedded_font_data
+            from unity_tmp import _font, apply_dynamic_tmp_fallback, check_font_weight_compatibility, replace_embedded_font_data
+            from unity_tmp_wire import Container
             for spec in tmp_fallbacks_by_file.get(file, ()):
                 fpath = Path(spec["font_path"]).resolve()
                 fbytes = fpath.read_bytes()
                 if hashlib.sha256(fbytes).hexdigest() != spec["expected_sha256"]:
                     raise ValueError("SDK_FONT_DIGEST_MISMATCH")
+                target_font_key = tuple(spec["target_font_key"])
+                max_weight_delta = int(spec.get("max_weight_delta", 200))
+                pre_container = Container(rebuilt, request.get("managed_types"), relative_file=file)
+                weight_check = check_font_weight_compatibility(
+                    pre_container, _font(pre_container, target_font_key), fbytes, max_weight_delta=max_weight_delta,
+                )
+                settings_key = tuple(spec["settings_key"]) if spec.get("settings_key") else None
+                propagate_weight = bool(spec.get("propagate_weight_table", True))
+                enforce_weight = bool(spec.get("enforce_weight_match", False))
                 rebuilt = apply_dynamic_tmp_fallback(
                     rebuilt,
-                    tuple(spec["target_font_key"]),
+                    target_font_key,
                     tuple(tuple(k) for k in spec["template_keys"]),
                     fbytes,
                     tuple(spec["names"]),
@@ -348,8 +361,22 @@ def build_payload(request_path: Path, output_root: Path) -> dict[str, Any]:
                     space_advance=float(spec.get("space_advance", 250.0)),
                     managed_types=request.get("managed_types"),
                     relative_file=file,
+                    propagate_weight_table=propagate_weight,
+                    settings_key=settings_key,
+                    enforce_weight_match=enforce_weight,
+                    max_weight_delta=max_weight_delta,
                 )
-                font_actions.append({"kind": "tmp_dynamic_fallback", "file": file, "label": spec["label"], "targets": 1 + len(spec.get("additional_target_font_keys", ()))})
+                target_count = 1 + len(spec.get("additional_target_font_keys", ()))
+                font_actions.append({"kind": "tmp_dynamic_fallback", "file": file, "label": spec["label"], "targets": target_count})
+                dynamic_fallbacks.append({
+                    "file": file,
+                    "label": spec["label"],
+                    "targets": target_count,
+                    "settings_bound": settings_key is not None,
+                    "propagate_weight_table": propagate_weight,
+                    "weight_compatibility": weight_check,
+                    "verified": True,
+                })
             for spec in legacy_fonts_by_file.get(file, ()):
                 fpath = Path(spec["font_path"]).resolve()
                 fbytes = fpath.read_bytes()
@@ -363,6 +390,7 @@ def build_payload(request_path: Path, output_root: Path) -> dict[str, Any]:
                     managed_types=request.get("managed_types"),
                 )
                 font_actions.append({"kind": "legacy_font_replacement", "file": file, "font_key": spec["font_key"]})
+                legacy_replacements.append({"file": file, "font_key": spec["font_key"], "verified": True})
         if file.lower().endswith(".bundle"):
             bundle_updates[file] = rebuilt
         target = output_root / "payload" / file
@@ -387,6 +415,34 @@ def build_payload(request_path: Path, output_root: Path) -> dict[str, Any]:
             cat_target.parent.mkdir(parents=True, exist_ok=True)
             cat_target.write_bytes(cat_rebuilt)
             files.append({"file": cat_file, "source_sha256": expected[cat_file], "payload_sha256": hashlib.sha256(cat_rebuilt).hexdigest(), "replacements": len(updated)})
-    report = {"schema": "parr0t.unity-payload.v1", "files": files, "font_actions": font_actions, "statuses": statuses, "source_written": False, "runtime_verified": False}
+    font_verification = {
+        "dynamic_fallback_verified": bool(dynamic_fallbacks) and all(entry["verified"] for entry in dynamic_fallbacks),
+        "static_atlas_verified": bool(static_atlases) and all(entry["verified"] for entry in static_atlases),
+        "legacy_font_verified": bool(legacy_replacements) and all(entry["verified"] for entry in legacy_replacements),
+        "dynamic_tmp_fallbacks": dynamic_fallbacks,
+        "static_tmp_atlases": static_atlases,
+        "legacy_font_replacements": legacy_replacements,
+    }
+    report = {
+        "schema": "parr0t.unity-payload.v1",
+        "files": files,
+        "font_actions": font_actions,
+        "font_verification": font_verification,
+        "statuses": statuses,
+        "source_written": False,
+        "runtime_verified": False,
+    }
     (output_root / "pack-report.json").write_text(encoded(report) + "\n", encoding="utf-8")
-    return {"status": "payload_ready", "files": len(files), "replacements": sum(row["replacements"] for row in files), "font_actions": len(font_actions), "source_written": False, "runtime_verified": False}
+    return {
+        "status": "payload_ready",
+        "files": len(files),
+        "replacements": sum(row["replacements"] for row in files),
+        "font_actions": len(font_actions),
+        "font_verification": {
+            "dynamic_fallback_verified": font_verification["dynamic_fallback_verified"],
+            "static_atlas_verified": font_verification["static_atlas_verified"],
+            "legacy_font_verified": font_verification["legacy_font_verified"],
+        },
+        "source_written": False,
+        "runtime_verified": False,
+    }

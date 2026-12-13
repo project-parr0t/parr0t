@@ -127,6 +127,8 @@ SINKS = {
     ('UnityEngine.IMGUIModule', 'UnityEngine.GUILayout', 'Label'): 'string_arguments',
     ('UnityEngine.IMGUIModule', 'UnityEngine.GUILayout', 'Box'): 'string_arguments',
     ('UnityEngine.IMGUIModule', 'UnityEngine.GUILayout', 'Button'): 'string_arguments',
+    ('Elringus.Naninovel.Runtime', 'Naninovel.UI.IToastUI', 'Show'): 'first_display_arg',
+    ('Elringus.Naninovel.Runtime', 'Naninovel.UI.ToastUI', 'Show'): 'first_display_arg',
 }
 
 CROSS_CALLER_OPS = (
@@ -314,7 +316,7 @@ def _types(image, pending):
             if serialized and _unsupported(ft):
                 pending.append({'reason': 'managed_field_layout_unsupported', 'type_token': 0x02000000 | rid, 'field_token': 0x04000000 | fid, 'scope': 'serialized_layout', 'affects_display': False})
         record = {'name': desc['name'], 'assembly': image.assembly, 'base': base, 'fields': fields,
-                  'enum': bool(base and base.get('name') == 'System.Enum' and base.get('assembly') in ('mscorlib', 'System.Runtime', 'System.Private.CoreLib')),
+                  'enum': bool(base and base.get('name') == 'System.Enum' and base.get('assembly') in ('mscorlib', 'System.Runtime', 'System.Private.CoreLib', 'netstandard')),
                   'serializable': bool(row[0] & 0x2000), 'token': 0x02000000 | rid}
         result[image.assembly + '::' + desc['name']] = record
     return result, field_records
@@ -512,7 +514,7 @@ def _flow(image, bodies, occurrences, fields, resources, resource_occurrences, p
             elif (arg := _arg_slot(op, operand)) is not None:
                 stack.append({_node('argument', method, arg)})
             elif op in (0x0f, 0xfe0a):
-                stack.append(fresh('argument_address'))
+                stack.append({_node('arg_addr', method, operand)})
             elif op in (0x10, 0xfe0b):
                 value = pop()
                 for src in value:
@@ -521,7 +523,7 @@ def _flow(image, bodies, occurrences, fields, resources, resource_occurrences, p
                 local = op - 6 if op <= 9 else operand
                 stack.append(set(locals_.get(local, fresh('local_uninitialized'))))
             elif op in (0x12, 0xfe0d):
-                stack.append(fresh('local_address'))
+                stack.append({_node('local_addr', method, operand)})
             elif 0x0a <= op <= 0x0d or op in (0x13, 0xfe0e):
                 local = op - 0x0a if op <= 0x0d else operand
                 locals_[local] = frozenset(pop())
@@ -544,6 +546,10 @@ def _flow(image, bodies, occurrences, fields, resources, resource_occurrences, p
                         sink_mode = None
                     if sink_mode == 'first_string':
                         if not signature['instance'] or not slots or slots[0] != 0 or signature['return']['kind'] != 'void':
+                            sink_mode = None
+                        slots = [0]
+                    if sink_mode == 'first_display_arg':
+                        if not signature['instance'] or not args or signature['return']['kind'] != 'void':
                             sink_mode = None
                         slots = [0]
                     possible_wrapper, wrapper = False, None
@@ -579,9 +585,14 @@ def _flow(image, bodies, occurrences, fields, resources, resource_occurrences, p
                     if target:
                         method_links[method].add(target)
                         values = ([receiver] if signature['instance'] else []) + args
+                        local_addr_prefix = f'local_addr:{method}:'
                         for n, value in enumerate(values):
                             for src in value:
-                                edge(src, _node('argument', target, n), 'call_argument', method, offset)
+                                if src.startswith(local_addr_prefix):
+                                    slot = int(src.rsplit(':', 1)[1])
+                                    locals_[slot] = locals_.get(slot, frozenset()) | frozenset({_node('out_param', target, n)})
+                                else:
+                                    edge(src, _node('argument', target, n), 'call_argument', method, offset)
                         returned = {_node('return', target)}
                         if target not in bodies:
                             unknown[_node('return', target)] = 'managed_body_missing'
@@ -611,6 +622,32 @@ def _flow(image, bodies, occurrences, fields, resources, resource_occurrences, p
                                 lookup_id_uses.update(args[0])
                                 for src in receiver | args[1]:
                                     edge(src, call, 'external_argument', method, offset)
+                            elif owner_name in (
+                                'System.Collections.Generic.Dictionary`2',
+                                'System.Collections.Generic.IDictionary`2',
+                                'System.Collections.Generic.IReadOnlyDictionary`2',
+                            ):
+                                if name in ('set_Item', 'Add', 'TryAdd') and len(args) >= 2:
+                                    for dst in receiver:
+                                        for src in args[1]:
+                                            edge(src, dst, 'collection_store', method, offset)
+                                elif name == 'TryGetValue' and len(args) >= 2:
+                                    local_addr_prefix = f'local_addr:{method}:'
+                                    arg_prefix = f'argument:{method}:'
+                                    for dst_node in args[1]:
+                                        if dst_node.startswith(local_addr_prefix):
+                                            slot = int(dst_node.rsplit(':', 1)[1])
+                                            locals_[slot] = locals_.get(slot, frozenset()) | frozenset(receiver)
+                                        elif dst_node.startswith(arg_prefix):
+                                            out_node = _node('out_param', method, dst_node.rsplit(':', 1)[1])
+                                            for src in receiver:
+                                                edge(src, out_node, 'out_argument_store', method, offset)
+                                elif name == 'get_Item' and len(args) >= 1:
+                                    for src in receiver:
+                                        edge(src, call, 'collection_load', method, offset)
+                                else:
+                                    for src in inputs:
+                                        edge(src, call, 'external_argument', method, offset)
                             elif (owner_name, name) == ('System.Text.RegularExpressions.Regex', 'Replace'):
                                 if signature['instance'] and len(args) >= 2:
                                     for src in args[0] | args[1]:
@@ -705,6 +742,43 @@ def _flow(image, bodies, occurrences, fields, resources, resource_occurrences, p
                 stack.append({node})
             elif op in (0x65, 0x66):
                 stack.append(pop())
+            elif op == 0xfe15:
+                pop()
+            elif op == 0x50:
+                resolved = set()
+                local_addr_prefix = f'local_addr:{method}:'
+                arg_addr_prefix = f'arg_addr:{method}:'
+                arg_prefix = f'argument:{method}:'
+                for node in pop():
+                    if node.startswith(local_addr_prefix):
+                        slot = int(node.rsplit(':', 1)[1])
+                        resolved.update(locals_.get(slot, ()))
+                    elif node.startswith(arg_addr_prefix):
+                        resolved.add(_node('argument', method, node.rsplit(':', 1)[1]))
+                    elif node.startswith(arg_prefix):
+                        slot = node.rsplit(':', 1)[1]
+                        resolved.add(node)
+                        resolved.add(_node('out_param', method, slot))
+                    else:
+                        resolved.add(node)
+                stack.append(resolved or fresh('indirect_load'))
+            elif op == 0x51:
+                value = pop()
+                local_addr_prefix = f'local_addr:{method}:'
+                arg_addr_prefix = f'arg_addr:{method}:'
+                arg_prefix = f'argument:{method}:'
+                for node in pop():
+                    if node.startswith(local_addr_prefix):
+                        slot = int(node.rsplit(':', 1)[1])
+                        locals_[slot] = locals_.get(slot, frozenset()) | frozenset(value)
+                    elif node.startswith(arg_prefix):
+                        out_node = _node('out_param', method, node.rsplit(':', 1)[1])
+                        for src in value:
+                            edge(src, out_node, 'out_argument_store', method, offset)
+                    elif node.startswith(arg_addr_prefix):
+                        arg_node = _node('argument', method, node.rsplit(':', 1)[1])
+                        for src in value:
+                            edge(src, arg_node, 'argument_store', method, offset)
             else:
                 # Preserve incoming origins conservatively, never silently shift
                 # a stack and claim a later sink has been completely analyzed.
