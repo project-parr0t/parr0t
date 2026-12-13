@@ -52,3 +52,10 @@ All outputs adhere strictly to the text-free privacy boundary: zero source
 text, translations, target IDs, per-string digests, or game file paths are
 written or emitted. See `skills/antigravity-progress-dashboard/SKILL.md` for
 the required Tailwind and semantic-token HTML layout contract.
+
+3. **Neon Quota & Context Hygiene (`render-native-task-view`, `validate-native-task-result`)**:
+   - **3-turn `antigravity/...` subagent execution**: When a wave binds `antigravity/neon-subagent` (or another `antigravity/...` model), `_write_wave_relay_dispatch` instructs the isolated worker to complete the batch in 3-4 turns instead of chunk-reading raw task JSONL files or writing ad-hoc Python validators:
+     1. Run `game-l10n render-native-task-view --workspace <ws> --manifest <manifest> --task <task>` once inside the isolated subagent (ONLY isolated semantic workers may invoke it to stdout; the Neon root orchestrator MUST NEVER invoke it or inspect its output without `--output` text-free receipts) to read the compacted, deduplicated batch payload (`shared_focused_contexts`, `shared_terminology_rules`, `shared_conflict_warnings`, `matched_global_guidance`, stripped binary storage metadata, and stripped stale `rewrite_issues`/`rewrite_findings` on independent `review` passes).
+     2. Judge or translate every bound row in one pass and write the JSONL result atomically.
+     3. Run `game-l10n validate-native-task-result --workspace <ws> --manifest <manifest> --task <task> --result <result>` once for deterministic schema, provenance, and `candidate-bound-v1` finding validation (strictly text-free status counts and `{line, code}` diagnostics).
+   - **Workload separation & session hygiene**: Offload heavy `derive-new` SDK/adapter engineering to OpenCodex `native-logic` (`Astra`), avoid spawning Planning-turn `Model: "inherit"` subagents for non-semantic scripts, keep Parr0t Core maintenance separate from long localization sessions, and compact (`/compact`) long root conversations early to prevent O(N^2) history replay growth.
