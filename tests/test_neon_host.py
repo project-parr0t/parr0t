@@ -899,6 +899,117 @@ class NeonHostTests(unittest.TestCase):
         self.assertNotIn("render-native-task-view", oc_tpl)
         self.assertNotIn("validate-native-task-result", oc_tpl)
 
+    def test_compact_task_payload_hoists_all_shared_guidance_and_concise_findings(self) -> None:
+        from game_l10n.neon_host import _compact_task_payload, _system_instructions
+
+        rows = [
+            {"target_id": "t-1", "segment": {"id": "t-1", "source": "HERO_ONE"}},
+            {"target_id": "t-2", "segment": {"id": "t-2", "source": "HERO_TWO"}},
+        ]
+        guidance_items = [
+            {
+                "matched_terminology_rules": ["SHARED_RULE", "UNIQ_RULE_1"],
+                "active_conflict_warnings": [{"source": "HUD", "variants": ["A", "B"]}],
+                "matched_slot_definitions": [{"slot": "{PLAYER}", "note": "player name"}],
+                "matched_glossary": [{"source": "HERO", "target": "TARGET_HERO"}],
+            },
+            {
+                "matched_terminology_rules": ["SHARED_RULE", "UNIQ_RULE_2"],
+                "active_conflict_warnings": [{"source": "HUD", "variants": ["A", "B"]}],
+                "matched_slot_definitions": [{"slot": "{PLAYER}", "note": "player name"}],
+                "matched_glossary": [{"source": "HERO", "target": "TARGET_HERO"}],
+            },
+        ]
+        with patch("game_l10n.terminology_guidance.match_guidance_for_segment", side_effect=guidance_items):
+            payload = json.loads(
+                _compact_task_payload(rows, "review", compiled_guidance={"indexed": True}, glossary=[])
+            )
+        self.assertEqual(payload["shared_terminology_rules"], {"tr_1": "SHARED_RULE"})
+        self.assertEqual(payload["shared_conflict_warnings"], {"cw_1": {"source": "HUD", "variants": ["A", "B"]}})
+        self.assertEqual(payload["shared_slot_definitions"], {"sd_1": {"slot": "{PLAYER}", "note": "player name"}})
+        self.assertEqual(payload["shared_glossary"], {"gl_1": {"source": "HERO", "target": "TARGET_HERO"}})
+        self.assertEqual(payload["items"][0]["matched_global_guidance"]["matched_terminology_rules"], ["tr_1", "UNIQ_RULE_1"])
+        self.assertEqual(payload["items"][1]["matched_global_guidance"]["matched_glossary"], ["gl_1"])
+
+        instructions = _system_instructions("review", {"language_binding": {"source_language": "ja", "target_language": "ko"}}, findings_required=True)
+        self.assertIn("shared_terminology_rules", instructions)
+        self.assertIn("shared_slot_definitions", instructions)
+        self.assertIn("<= 160 chars", instructions)
+
+    def test_strong_review_chunks_large_tasks_into_disjoint_subbatches(self) -> None:
+        from game_l10n.native_pass import prepare_native_tasks
+        from game_l10n.neon_host import OpenCodexNativeHost, _STRONG_REVIEW_MAX_BATCH_ROWS
+        from game_l10n.native_host import configure_native_host, NEON_OPENCODEX_PROTOCOL
+
+        cfg_path = self.workspace / "game-l10n.json"
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        cfg["routing"]["review_triagers"] = []
+        cfg_path.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+        configure_native_host(self.workspace, "neon", self.endpoint, protocol=NEON_OPENCODEX_PROTOCOL, max_workers=2)
+        total = _STRONG_REVIEW_MAX_BATCH_ROWS + 6
+        segments = [
+            Segment(
+                f"seg-{i}",
+                f"SYNTHETIC_SRC_{i}",
+                metadata={"_parr0t_candidate": {"text": f"SYNTHETIC_TGT_{i}", "generation": 1, "digest": stable_hash(f"SYNTHETIC_TGT_{i}"), "provider": "native-luna"}},
+            )
+            for i in range(total)
+        ]
+        src = self.workspace / "strong-chunk-src.jsonl"
+        src.write_text("".join(json.dumps(asdict(s)) + "\n" for s in segments), encoding="utf-8")
+        tasks_dir = self.workspace / ".game-l10n/native-passes/strong-chunk/tasks"
+        manifest_info = prepare_native_tasks(
+            self.workspace,
+            src,
+            segments,
+            tasks_dir,
+            pass_kind="review",
+            review_tier="strong",
+            content_source_task_kind="strong_review",
+            route_binding={"provider": "native-strong-review", "model": "opencodex/gpt-6.2-sol:high", "attempt": 1},
+        )
+        host = OpenCodexNativeHost(self.workspace, {"host": "neon", "endpoint": self.endpoint, "max_workers": 2})
+        batch_sizes: list[int] = []
+        seen_ids: list[str] = []
+
+        def fake_process(batch_rows, **kwargs):
+            self.assertFalse(kwargs.get("allow_split"))
+            batch_sizes.append(len(batch_rows))
+            out = {}
+            for row in batch_rows:
+                tid = row["target_id"]
+                seen_ids.append(tid)
+                out[tid] = {
+                    "target_id": tid,
+                    "status": "success" if len(batch_sizes) == 2 else "error",
+                    "text": json.dumps({"verdict": "ok", "issues": [], "findings": []}) if len(batch_sizes) == 2 else "",
+                    "provider": "native-strong-review",
+                    "issues": [],
+                }
+            return out, 10, 5.0
+
+        task_item = {
+            "task_key": "chunk-0001",
+            "manifest": str(Path(manifest_info["manifest"]).relative_to(self.workspace).as_posix()),
+            "task": str(Path(manifest_info["artifacts"][0]).relative_to(self.workspace).as_posix()),
+            "result": ".game-l10n/native-passes/strong-chunk/results/task-0001.jsonl",
+        }
+        with patch.object(host, "_process_semantic_batch", side_effect=fake_process):
+            row, tokens, _ = host._run_wave_task(task_item, "opencodex/gpt-6.2-sol:high", "gpt-6.2-sol", "high", "responses")
+        self.assertEqual(row["status"], "completed")
+        self.assertEqual(batch_sizes, [_STRONG_REVIEW_MAX_BATCH_ROWS, 6])
+        self.assertEqual(tokens, 20)
+        self.assertEqual(len(seen_ids), total)
+        self.assertEqual(len(set(seen_ids)), total)
+        result_lines = [
+            json.loads(line)
+            for line in (self.workspace / task_item["result"]).read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        self.assertEqual(len(result_lines), total)
+        self.assertEqual(sum(1 for r in result_lines if r["status"] == "error"), _STRONG_REVIEW_MAX_BATCH_ROWS)
+        self.assertEqual(sum(1 for r in result_lines if r["status"] == "success"), 6)
+
 
 if __name__ == "__main__":
     unittest.main()

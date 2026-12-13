@@ -182,7 +182,10 @@ def dialogue_review_reasons(
         context.get("confidence") == "uncertain"
         or context.get("register_shift") == "uncertain"
         or context.get("consistency_status") == "uncertain"
-        or bool(context.get("uncertainties"))
+        or (
+            bool(context.get("uncertainties"))
+            and context.get("confidence") not in {"high", "medium"}
+        )
     ):
         reasons.append("dialogue_context_uncertain")
     return reasons
