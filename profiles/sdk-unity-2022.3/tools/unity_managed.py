@@ -34,12 +34,15 @@ _KEY_FIELD_EXACT = frozenset({
     'document', 'key', 'id', 'guid', 'hash', 'path', 'scriptPath', 'lineHash',
     'sourceFontFileGUID', 'referencedFontAssetGUID', 'referencedTextAssetGUID',
     'variableKey', 'targetVariable', 'targetVariableKey', 'fieldId', 'locationId',
-    'categoryId',
+    'categoryId', 'tag', 'tags',
 })
 _KEY_FIELD_SUFFIXES = (
     'Key', 'Keys', 'Id', 'Ids', 'Variable', 'VariableKey', 'VariableKeys',
     'ManagedTextKey', 'Guid', 'GUID', 'Hash', 'SceneName', 'PrefabName',
-    'ShaderName', 'AssetPath', 'FilePath',
+    'ShaderName', 'AssetPath', 'FilePath', 'Tag', 'Tags',
+)
+_KEY_FIELD_CONTAINS = (
+    'ResultTag', 'StateTag', 'TransitionTag', 'VariableKey', 'ManagedTextKey',
 )
 _DISPLAY_FIELD_ALLOW = frozenset({'DisplayName', 'displayName', 'displayLabel', 'description', 'm_Text', 'm_text'})
 
@@ -47,7 +50,20 @@ _DISPLAY_FIELD_ALLOW = frozenset({'DisplayName', 'displayName', 'displayLabel', 
 def _is_key_field_name(name):
     if not isinstance(name, str) or name in _DISPLAY_FIELD_ALLOW:
         return False
-    return name in _KEY_FIELD_EXACT or name.endswith(_KEY_FIELD_SUFFIXES)
+    return (
+        name in _KEY_FIELD_EXACT
+        or name.endswith(_KEY_FIELD_SUFFIXES)
+        or any(tok in name for tok in _KEY_FIELD_CONTAINS)
+    )
+
+
+def _owner_name(owner):
+    if not isinstance(owner, dict):
+        return ''
+    if owner.get('kind') == 'generic':
+        inner = owner.get('generic')
+        return (inner.get('name') or '') if isinstance(inner, dict) else ''
+    return owner.get('name') or ''
 
 
 _IDENTIFIER_LOOKUP_TYPES = frozenset({
@@ -605,7 +621,7 @@ def _flow(image, bodies, occurrences, fields, resources, resource_occurrences, p
                             lookups[call] = (receiver, args[0], method, offset)
                             unknown[call] = 'managed_resource_lookup_unresolved'
                         elif not wrapper:
-                            owner_name = owner.get('name') or ''
+                            owner_name = _owner_name(owner)
                             if owner_name in _IDENTIFIER_LOOKUP_TYPES or (owner_name, name) in _IDENTIFIER_LOOKUP_CALLS:
                                 for slot in slots:
                                     lookup_id_uses.update(args[slot])

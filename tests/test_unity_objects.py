@@ -610,6 +610,9 @@ class ObjectPatchTests(unittest.TestCase):
                           if r['location']['field_path'] == ['caption']], ['REPLACED'])
         raw_legacy, legacy_types = managed_fixture()
         self.assertTrue(any(r['source'] == 'DUPLICATE' for r in scan(raw_legacy, managed_types=legacy_types)['occurrences']))
+        self.assertTrue(objects._is_serialized_key_field(['maxTransitionResultTag']))
+        self.assertTrue(objects._is_serialized_key_field(['maxTransitionResultTagWhenSleeping']))
+        self.assertFalse(objects._is_serialized_key_field(['categories', 0, 'defaultLabel']))
 
 
 if __name__ == '__main__':

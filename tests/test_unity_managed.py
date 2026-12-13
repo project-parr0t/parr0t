@@ -503,11 +503,14 @@ class ManagedTests(unittest.TestCase):
             0x0a000003: {'instance': False, 'vararg': False, 'return': loc_t, 'arguments': [str_t]},
             0x0a000004: {'instance': True, 'vararg': False, 'return': void, 'arguments': [loc_t, str_t, {'kind': 'primitive', 'name': 'int32'}]},
         }
+        dict_owner = {'kind': 'generic',
+                      'generic': {'kind': 'named', 'assembly': 'netstandard', 'name': 'System.Collections.Generic.Dictionary`2'},
+                      'arguments': [str_t, str_t]}
         members = {
             0x06000002: ({'assembly': 'Synthetic', 'name': 'Synthetic.ItemCategoryConfig'}, 'GetDisplayName'),
             0x06000003: ({'assembly': 'Synthetic', 'name': 'Synthetic.ItemUseMessageConfig'}, 'TryBuildMessage'),
-            0x0a000001: ({'assembly': 'netstandard', 'name': 'System.Collections.Generic.Dictionary`2'}, 'set_Item'),
-            0x0a000002: ({'assembly': 'netstandard', 'name': 'System.Collections.Generic.Dictionary`2'}, 'TryGetValue'),
+            0x0a000001: (dict_owner, 'set_Item'),
+            0x0a000002: (dict_owner, 'TryGetValue'),
             0x0a000003: ({'assembly': 'Elringus.Naninovel.Runtime', 'name': 'Naninovel.LocalizableText'}, 'op_Implicit'),
             0x0a000004: ({'assembly': 'Elringus.Naninovel.Runtime', 'name': 'Naninovel.UI.IToastUI'}, 'Show'),
         }
@@ -552,6 +555,9 @@ class ManagedTests(unittest.TestCase):
         self.assertEqual(fields[0x04000002].get('classification'), 'display')
         self.assertEqual(fields[0x04000003].get('classification'), 'display')
         self.assertEqual(occ[0]['classification'], 'uncertain')
+        self.assertTrue(m._is_key_field_name('maxTransitionResultTag'))
+        self.assertTrue(m._is_key_field_name('maxTransitionResultTagWhenSleeping'))
+        self.assertFalse(m._is_key_field_name('defaultLabel'))
 
 
 if __name__ == '__main__':
