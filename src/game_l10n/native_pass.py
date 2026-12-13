@@ -2496,6 +2496,7 @@ def _write_wave_relay_dispatch(
     path = _wave_relay_dispatch_path(work_dir, plan_fingerprint, wave)
     previous = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
     previous_launch = previous.get("launch_contract") if isinstance(previous, dict) else None
+    model = (manifest.get("route_binding") or {}).get("model")
     if previous is not None and not upgrade_unobserved:
         unsigned["relay_contract"]["worker_message_template"] = previous["relay_contract"]["worker_message_template"]
     elif previous is None:
@@ -2518,6 +2519,20 @@ def _write_wave_relay_dispatch(
                     "The user skipped missing analysis chunks; translate and review their targets "
                     "using original source and available bound evidence without inventing absent context."
                 )
+        if isinstance(model, str) and model.startswith("antigravity/"):
+            unsigned["relay_contract"]["worker_message_template"] += (
+                "\nAntigravity subagent low-turn execution contract: do NOT chunk-read raw {task}, {manifest}, "
+                "or context/context-pack.json with repeated read_file calls or exploratory Python loops. "
+                "Complete this batch in at most 3-4 turns: "
+                "(1) run `game-l10n render-native-task-view --workspace {workspace} --manifest {manifest} --task {task}` "
+                "once to load the compact deduplicated batch view (route_binding, policy_digest, "
+                "shared_focused_contexts, shared_terminology_rules, shared_conflict_warnings, "
+                "matched_global_guidance, and all bound rows); "
+                "(2) judge/translate all bound rows in one pass and write {result} in a single atomic write; "
+                "(3) run `game-l10n validate-native-task-result --workspace {workspace} --manifest {manifest} "
+                "--task {task} --result {result}` once, fix any reported line error if needed, "
+                "and return only {result} and aggregate counts."
+            )
     if legacy_results is None and isinstance(previous_launch, dict):
         legacy_results = previous_launch.get("legacy_results", [])
     launch = launch_contract(
@@ -2525,7 +2540,6 @@ def _write_wave_relay_dispatch(
         _configured_manifest_provider(work_dir, manifest),
         [binding["task"] for binding in bindings],
     )
-    model = (manifest.get("route_binding") or {}).get("model")
     if launch is not None and model is not None and launch.get("model") != model:
         raise ValueError("E_NATIVE_LAUNCH_INVALID: new dispatch must use a fresh current-model manifest")
     _preserve_legacy_launch_fields(launch, previous_launch)
