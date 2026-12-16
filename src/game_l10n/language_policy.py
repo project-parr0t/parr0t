@@ -47,7 +47,7 @@ def target_language_policy(work_dir: Path) -> dict[str, Any]:
         return _default_policy()
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ConfigurationError("E_LANGUAGE_POLICY_INVALID: policy is unreadable") from exc
     required = {"schema", "target_language", "revision", "authorization"}
     if (
@@ -147,7 +147,7 @@ def record_target_language_policy(
         raise ConfigurationError("E_LANGUAGE_POLICY_INVALID: workspace config is missing")
     try:
         config = json.loads(config_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ConfigurationError("E_LANGUAGE_POLICY_INVALID: workspace config is unreadable") from exc
     if not isinstance(config, dict) or not isinstance(config.get("project"), dict):
         raise ConfigurationError("E_LANGUAGE_POLICY_INVALID: project is missing")

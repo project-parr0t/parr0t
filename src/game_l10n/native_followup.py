@@ -9,6 +9,7 @@ from tempfile import TemporaryDirectory
 from typing import Any, Iterable
 
 from .content_source_policy import validate_content_source_policy
+from .control_plane import control_target_id
 from .models import Segment
 from .privacy import is_within
 from .store import stable_hash, stable_hash_sequence
@@ -582,6 +583,7 @@ def collect_native_translation_candidates(
                     segment, candidate, recovery_integrity.get("glossary", []),
                     extra_patterns=recovery_integrity.get("extra_patterns"),
                     max_length_ratio=recovery_integrity.get("max_length_ratio", 4.0),
+                    default_source_language=recovery_integrity.get("default_source_language"),
                 )
             }
             codes.update(target_language_review_reasons(candidate, target, segment.metadata))
@@ -1433,7 +1435,7 @@ def collect_native_followup_chain(
         blocked_followups=list(dict.fromkeys(blocked_followups)),
         blocked_cohorts=list(dict.fromkeys(blocked_cohorts)),
         source_fingerprint=inventory_fingerprint,
-        conflicting_targets=sorted(conflicting_targets),
+        conflicting_targets=sorted(control_target_id(target) for target in conflicting_targets),
     )
     if blocked_followups or blocked_cohorts:
         result["issue_codes"].append("E_NATIVE_FOLLOWUP_CHAIN_COHORT_REPAIR_REQUIRED")

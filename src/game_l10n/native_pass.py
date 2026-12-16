@@ -60,7 +60,7 @@ SUPPORTED_TASK_MANIFEST_VERSIONS = {
 TASK_PAYLOAD_SCHEMA = "parr0t.native-task-payload.v1"
 DEFAULT_MAX_RECORDS = 64
 DEFAULT_MIN_RECORDS = 8
-DEFAULT_MAX_MATERIAL_TOKENS = 8_000
+DEFAULT_MAX_MATERIAL_TOKENS = 24_000
 DEFAULT_REVIEW_MAX_RECORDS = 256
 DEFAULT_REVIEW_MIN_RECORDS = 64
 DEFAULT_REVIEW_MAX_MATERIAL_TOKENS = 65_536
@@ -997,11 +997,111 @@ def _task_target_ids(
     return ids
 
 
-def _estimated_material_tokens(segment: Segment) -> int:
-    """Estimate private input material for shard sizing, not provider billing."""
+_ESTIMATE_EXCLUDED_META = frozenset(
+    {
+        "display_scope_evidence",
+        "display_scope",
+        "display_binding_id",
+        "storage_role",
+        "json_pointer",
+        "inventory_comparison_key",
+        "source_root_index",
+        "location",
+        "file",
+        "order",
+    }
+)
+
+
+def _slim_review_feedback_for_payload(
+    review_state: Any, *, pass_kind: str | None = None
+) -> dict[str, Any]:
+    if not isinstance(review_state, dict):
+        return {}
+    state = review_state.get("metadata")
+    if not isinstance(state, dict):
+        state = {}
+    keys = (
+        ("target_language_risk",)
+        if pass_kind == "review"
+        else ("rewrite_issues", "rewrite_findings", "target_language_risk")
+    )
+    feedback = {name: state[name] for name in keys if state.get(name)}
+    attempts = review_state.get("attempts")
+    if (
+        pass_kind != "review"
+        and isinstance(attempts, list)
+        and attempts
+        and isinstance(attempts[-1], dict)
+        and attempts[-1].get("stage") == "review-rewrite"
+        and attempts[-1].get("status") == "error"
+        and attempts[-1].get("operational") is not True
+        and attempts[-1].get("issues")
+    ):
+        feedback["last_rewrite_issues"] = attempts[-1]["issues"]
+    return feedback
+
+
+def _slim_focused_context_for_estimate(focused_context: Any) -> Any:
+    if not isinstance(focused_context, dict):
+        return focused_context
+    slim_fc = dict(focused_context)
+    func_ctx = slim_fc.get("functional_context")
+    if isinstance(func_ctx, dict):
+        new_func = dict(func_ctx)
+        for list_key in ("relevant_screens", "relevant_features"):
+            items = new_func.get(list_key)
+            if isinstance(items, list):
+                new_func[list_key] = [
+                    {k: v for k, v in item.items() if k != "evidence_line_ids"}
+                    if isinstance(item, dict)
+                    else item
+                    for item in items
+                ]
+        slim_fc["functional_context"] = new_func
+    return slim_fc
+
+
+def _estimated_material_tokens(
+    segment: Segment, *, pass_kind: str | None = None
+) -> int:
+    """Estimate private semantic worker input material for shard sizing, not provider billing."""
+
+    material: dict[str, Any] = {
+        "id": segment.id,
+        "source": segment.source,
+    }
+    for key in ("speaker", "scene", "previous", "next"):
+        val = getattr(segment, key, None)
+        if val:
+            material[key] = val
+
+    meta: dict[str, Any] = {}
+    for key, val in (segment.metadata or {}).items():
+        if key in _ESTIMATE_EXCLUDED_META:
+            continue
+        if key == "protected_tokens" and isinstance(val, list) and not val:
+            continue
+        if key == CANDIDATE_METADATA_KEY:
+            if pass_kind != "translation" and isinstance(val, dict) and isinstance(val.get("text"), str):
+                meta[key] = {"text": val["text"]}
+            continue
+        if key == "_parr0t_review_state":
+            if pass_kind != "translation":
+                feedback = _slim_review_feedback_for_payload(val, pass_kind=pass_kind)
+                if feedback:
+                    meta[key] = {"metadata": feedback}
+            continue
+        if key == "parr0t_focused_context":
+            meta[key] = _slim_focused_context_for_estimate(val)
+            continue
+        meta[key] = val
+
+    if meta:
+        material["metadata"] = meta
 
     payload = json.dumps(
-        asdict(segment),
+        material,
         ensure_ascii=False,
         sort_keys=True,
         separators=(",", ":"),
@@ -1009,7 +1109,9 @@ def _estimated_material_tokens(segment: Segment) -> int:
     return max(1, (len(payload) + 2) // 3)
 
 
-def _compact_worker_material(rows: Iterable[dict[str, Any]]) -> dict[str, Any]:
+def _compact_worker_material(
+    rows: Iterable[dict[str, Any]], *, pass_kind: str | None = None
+) -> dict[str, Any]:
     """Intern repeated evidence without flattening different contexts into one."""
     pool: list[Any] = [None]
     references = {"null": 0}
@@ -1023,32 +1125,34 @@ def _compact_worker_material(rows: Iterable[dict[str, Any]]) -> dict[str, Any]:
             pool.append(value)
         return index
 
+    excluded = _ESTIMATE_EXCLUDED_META | {
+        "parr0t_focused_context",
+        CANDIDATE_METADATA_KEY,
+        "_parr0t_review_state",
+    }
     records = []
     for row in rows:
         part = row["segment"]
         metadata = part["metadata"]
-        focus = metadata.get("parr0t_focused_context") or {}
+        focus = _slim_focused_context_for_estimate(metadata.get("parr0t_focused_context") or {})
         evidence = {name: ({field: intern(value) for field, value in section.items()}
                            if isinstance(section, dict) else intern(section))
                     for name, section in focus.items()}
-        tone = metadata.get("dialogue_tone_priority")
-        roles = {name: intern(value) for name, value in metadata.items()
-                 if name not in {"parr0t_focused_context", "display_scope_evidence", "display_binding_id",
-                                 "inventory_comparison_key", "location", "file", "source_root_index"}
-                 and (not tone or name not in {CANDIDATE_METADATA_KEY, "_parr0t_review_state"})}
-        if tone:
+        roles = {
+            name: intern(value)
+            for name, value in metadata.items()
+            if name not in excluded
+            and not (name == "protected_tokens" and isinstance(value, list) and not value)
+        }
+        cand = metadata.get(CANDIDATE_METADATA_KEY)
+        if isinstance(cand, dict) and isinstance(cand.get("text"), str):
             # Historical attempts and receipt hashes constrain Core routing,
             # not the language judgment. Keep only the current wording and findings.
-            history = metadata.get("_parr0t_review_state", {})
-            state = history.get("metadata", {})
-            roles[CANDIDATE_METADATA_KEY] = intern({"text": metadata[CANDIDATE_METADATA_KEY]["text"]})
-            feedback = {name: state[name] for name in ("rewrite_issues", "rewrite_findings", "target_language_risk")
-                        if state.get(name)}
-            attempts = history.get("attempts", [])
-            if (attempts and attempts[-1].get("stage") == "review-rewrite"
-                    and attempts[-1].get("status") == "error"
-                    and attempts[-1].get("operational") is not True and attempts[-1].get("issues")):
-                feedback["last_rewrite_issues"] = attempts[-1]["issues"]
+            roles[CANDIDATE_METADATA_KEY] = intern({"text": cand["text"]})
+        if "_parr0t_review_state" in metadata:
+            feedback = _slim_review_feedback_for_payload(
+                metadata.get("_parr0t_review_state"), pass_kind=pass_kind
+            )
             if feedback:
                 roles["_parr0t_review_state"] = intern({"metadata": feedback})
         records.append([row["target_id"], part["source"],
@@ -1059,8 +1163,14 @@ def _compact_worker_material(rows: Iterable[dict[str, Any]]) -> dict[str, Any]:
             "values": pool, "records": records}
 
 
-def _encoded_worker_view(rows: Iterable[dict[str, Any]]) -> bytes:
-    return json.dumps(_compact_worker_material(rows), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+def _encoded_worker_view(
+    rows: Iterable[dict[str, Any]], *, pass_kind: str | None = None
+) -> bytes:
+    return json.dumps(
+        _compact_worker_material(rows, pass_kind=pass_kind),
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ).encode("utf-8")
 
 
 def _pack_native_batches(
@@ -1071,7 +1181,7 @@ def _pack_native_batches(
     current: list[tuple[int, Segment, int]] = []
     current_tokens = 0
     for ordinal, segment in enumerate(segments):
-        estimated_tokens = _estimated_material_tokens(segment)
+        estimated_tokens = _estimated_material_tokens(segment, pass_kind=pass_kind)
         if estimated_tokens > task_max_material_tokens:
             raise ValueError(
                 "E_NATIVE_INPUT_CAPACITY_EXCEEDED: compact the bound target context "
@@ -1110,7 +1220,7 @@ def _pack_native_batches(
     )
     if view_token_cap is not None and task_max_material_tokens > view_token_cap:
         batches = _fit_review_worker_batches(
-            batches, max_records=task_max_records, min_records=task_min_records,
+            batches, pass_kind=pass_kind, max_records=task_max_records, min_records=task_min_records,
             max_material_tokens=task_max_material_tokens, view_token_cap=view_token_cap,
         )
     return batches
@@ -1118,7 +1228,8 @@ def _pack_native_batches(
 
 def _fit_review_worker_batches(
     batches: list[list[tuple[int, Segment, int]]], *,
-    max_records: int, min_records: int, max_material_tokens: int, view_token_cap: int,
+    pass_kind: str = "review", max_records: int, min_records: int,
+    max_material_tokens: int, view_token_cap: int,
 ) -> list[list[tuple[int, Segment, int]]]:
     """Repack in source order using the same compact bytes workers receive."""
     entries = [entry for batch in batches for entry in batch]
@@ -1133,8 +1244,8 @@ def _fit_review_worker_batches(
         if raw_tokens <= view_token_cap:
             return True
         view = _encoded_worker_view(
-            {"target_id": segment.id, "segment": asdict(segment)}
-            for _, segment, _ in entries[start:end]
+            ({"target_id": segment.id, "segment": asdict(segment)} for _, segment, _ in entries[start:end]),
+            pass_kind=pass_kind,
         )
         return (len(view) + 2) // 3 <= view_token_cap
 
@@ -1777,6 +1888,8 @@ def prepare_native_tasks(
         ]
         _atomic_jsonl(path, rows)
         expected.add(name)
+        raw_size = path.stat().st_size
+        raw_file_tokens = max(1, (raw_size + 2) // 3)
         tasks.append(
             {
                 "file": name,
@@ -1788,14 +1901,15 @@ def prepare_native_tasks(
                     item[2] > task_max_material_tokens for item in batch
                 ),
                 "sha256": _file_sha256(path),
-                "size": path.stat().st_size,
+                "size": raw_size,
             }
         )
-        if (tasks[-1]["estimated_material_tokens"] > compact_threshold
-                or rows[0]["segment"]["metadata"].get("dialogue_tone_priority")):
-            view_bytes = _encoded_worker_view(rows)
+        if (raw_file_tokens > compact_threshold
+                or tasks[-1]["estimated_material_tokens"] > compact_threshold
+                or any(r["segment"]["metadata"].get("dialogue_tone_priority") for r in rows)):
+            view_bytes = _encoded_worker_view(rows, pass_kind=pass_kind)
             view_tokens = (len(view_bytes) + 2) // 3
-            if view_tokens < tasks[-1]["estimated_material_tokens"]:
+            if view_tokens < raw_file_tokens or view_tokens < tasks[-1]["estimated_material_tokens"]:
                 view_path = path.with_suffix(".worker-view.json")
                 temporary_view = view_path.with_suffix(".tmp")
                 temporary_view.write_bytes(view_bytes)
@@ -3936,7 +4050,7 @@ def _prepare_review_split_child(
 
     child_max_records = max(1, parent_task_records // 2)
     child_max_material = max(
-        max(_estimated_material_tokens(segment) for segment in failed),
+        max(_estimated_material_tokens(segment, pass_kind="review") for segment in failed),
         parent_task_material // 2,
     )
     execution_contract = current_manifest["execution_contract"]

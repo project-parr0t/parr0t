@@ -2144,5 +2144,58 @@ class OrchestratorTests(unittest.TestCase):
             self.assertEqual(result.reviewer, "new-triager")
             self.assertEqual((translator.call_count, old_triager.call_count, strong.call_count), (1, 1, 1))
 
+    def test_empty_target_strong_review_revision_and_operational_limit_exclusion(self) -> None:
+        from tests.test_validators import optional_slot_fixture
+
+        calls = {"review": 0}
+
+        def trans_handler(**_):
+            return {"status": "success", "text": "DRAFT"}
+
+        def rev_handler(*, schema_name, **_):
+            if schema_name == "game_translation_review_rewrite":
+                return {"status": "success", "text": ""}
+            calls["review"] += 1
+            if calls["review"] == 1:
+                return {"verdict": "rewrite", "issues": ["meaning"]}
+            return {"verdict": "ok", "issues": []}
+
+        registry = ProviderRegistry({
+            "tr": ScriptedProvider("tr", trans_handler),
+            "rv": ScriptedProvider("rv", rev_handler),
+        })
+        with tempfile.TemporaryDirectory() as directory:
+            orch = LocalizationOrchestrator(
+                registry=registry,
+                config=OrchestratorConfig(
+                    ["tr"],
+                    ["rv"],
+                    review_attempt_limits={"rv": 2},
+                    strong_review_sample_percent=100,
+                    use_style_memory=False,
+                ),
+                project=ProjectContext("TEST", "en", "ko"),
+                context_pack=ContextPack(story_summary="S"),
+                work_dir=Path(directory),
+            )
+            seg = optional_slot_fixture(target_id="opt-slot")
+            prior = TranslationResult(
+                seg.id,
+                seg.source,
+                "DRAFT",
+                "failed",
+                candidate_generation=1,
+                candidate_digest=stable_hash("DRAFT"),
+                attempts=[
+                    AttemptRecord("translate", "tr", "success", ordinal=1, model="scripted", candidate_generation=1, operational=False, provider_fingerprint="fp-tr"),
+                    AttemptRecord("review", "rv", "error", ordinal=1, model="scripted", candidate_generation=1, operational=True, provider_fingerprint="fp-rv-prior"),
+                ],
+            )
+            res = orch._run_strong_review(prior, seg, "DRAFT", [])
+        self.assertEqual(prior.status, "reviewed")
+        self.assertEqual(res, "")
+        self.assertEqual(prior.text, "")
+        self.assertEqual(prior.candidate_digest, stable_hash(""))
+
 if __name__ == "__main__":
     unittest.main()
