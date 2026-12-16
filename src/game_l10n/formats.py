@@ -162,7 +162,9 @@ def write_results(path: Path, results: Iterable[TranslationResult]) -> None:
         raise ValueError(f"Unsupported output format: {suffix}; use .jsonl, .json, or .csv")
 
 
-def read_existing_translations(path: Path) -> dict[str, dict[str, str]]:
+def read_existing_translations(
+    path: Path, *, empty_allowed_ids: set[str] | frozenset[str] = frozenset()
+) -> dict[str, dict[str, str]]:
     """Read a prior result artifact as candidates for an explicit full review pass."""
 
     suffix = path.suffix.lower()
@@ -196,7 +198,9 @@ def read_existing_translations(path: Path) -> dict[str, dict[str, str]]:
         if not isinstance(target_id, str) or not target_id:
             raise ValueError(f"Prior result row {index} requires a target ID")
         valid_text = isinstance(source, str) and isinstance(text, str) and (
-            bool(text.strip()) or (not source.strip() and text == source)
+            bool(text.strip())
+            or (not source.strip() and text == source)
+            or (text == "" and target_id in empty_allowed_ids)
         )
         if not valid_text:
             raise ValueError(f"Prior result {target_id!r} requires source and non-empty text")

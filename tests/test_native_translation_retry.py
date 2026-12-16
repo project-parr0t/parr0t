@@ -671,6 +671,26 @@ class NativeTranslationRetryTests(unittest.TestCase):
                     start_native_translation_retries(root, source, [segment], result, root / "retry", route_plan=FIXTURE_ROUTE_PLAN)
                 self.assertFalse((root / "retry" / STATE_NAME).exists())
 
+    def test_contract_repair_with_max_records_survives_historical_cohort_loading(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            segments = [Segment("done", "DONE"), Segment("miss", "MISS")]
+            source, first, state_dir = root / "source.jsonl", root / "first.jsonl", root / "retry"
+            _write_jsonl(source, [asdict(item) for item in segments])
+            _write_jsonl(first, [_result("done", "success", "TARGET"), _result("miss", "invalid")])
+            start_native_translation_retries(
+                root, source, segments, first, state_dir, route_plan=FIXTURE_ROUTE_PLAN,
+            )
+            repair_native_translation_retries(
+                root, state_dir, route_plan=FIXTURE_ROUTE_PLAN,
+                retry_failed_output=True, incomplete_output_max_records=4,
+            )
+            exported = export_native_translation_retry_cohort(root, state_dir, cohort="successful")
+            successes = load_native_translation_retry_cohort_successes(
+                root, exported["cohort_lineage"], segments=segments,
+            )
+            self.assertIn("done", successes)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -46,7 +46,7 @@ def _binding(work: Path, relay_path: Path) -> dict:
             or hashlib.sha256(_read(inventory)).hexdigest() != draft["input_image_inventory_sha256"]):
         raise ConfigurationError(ERROR)
     _, report, _, sources = _validate_inventory(work, inventory, [Path(root) for root in draft["source_roots"]])
-    if report["assets"] and all(asset["format"].casefold() == "png" for asset in report["assets"]):
+    if report["assets"] and all(asset["format"].casefold() in {"png", "image/png"} for asset in report["assets"]):
         draft_body = _read(artifact)
         proof = json.loads(_read(artifact.with_suffix(".draft-attestation.json")))
         rows = json.loads(draft_body)["assets"]

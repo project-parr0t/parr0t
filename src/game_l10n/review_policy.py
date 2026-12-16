@@ -244,6 +244,8 @@ def configure_review_policy(
                  or (config.get("provider_preset") == "custom" and runtime is not None))
         ):
             config = apply_native_role_models(config, {"review-fallback": model})
+            from .user_role_policy import validate_role_policy_assignment
+            validate_role_policy_assignment(work_dir, role_models={"review-fallback": model})
             routing = config["routing"]
             route = NATIVE_ROLE_ROUTES["review-fallback"]
             bind_requested = True
