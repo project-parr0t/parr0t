@@ -379,6 +379,7 @@ def generate_local_release_integrity(
     verified_subset: bool = False,
     glossary: Iterable[Any] = (), extra_patterns: list[str] | None = None,
     max_length_ratio: float = 4.0,
+    default_source_language: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Generate a self-contained local checkpoint from actual validated results."""
     from .coverage import _inventory_document, completion_attestation, inventory_fingerprint, require_inventory_attestation
@@ -460,11 +461,20 @@ def generate_local_release_integrity(
     validator_digest = hashlib.sha256(Path(validators.__file__).read_bytes()).hexdigest()
     evidence = {}
     entries = []
+    resolved_source_lang = (
+        default_source_language
+        if default_source_language is not None
+        else ("" if binding["source_language"] == "und" else binding["source_language"])
+    )
     for segment, row in zip(segments, rows):
-        issues = validators.validate_integrity(
-            segment, row.text, glossary_rows, extra_patterns=extra_patterns,
-            max_length_ratio=max_length_ratio,
-        )
+        if row.status == "source_preserved":
+            issues = []
+        else:
+            issues = validators.validate_integrity(
+                segment, row.text, glossary_rows, extra_patterns=extra_patterns,
+                max_length_ratio=max_length_ratio,
+                default_source_language=resolved_source_lang,
+            )
         if issues:
             raise ReleaseCheckpointError("local result failed deterministic integrity validation")
         source_digest = hashlib.sha256(segment.source.encode("utf-8")).hexdigest()

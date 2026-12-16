@@ -193,3 +193,48 @@ class UserRolePolicyTests(unittest.TestCase):
         self.assertEqual(broker_res["status"], "subagent_dispatch_required")
         self.assertEqual(broker_res["execution_mode"], "antigravity_subagent")
         self.assertEqual(broker_res["model"], "antigravity/neon-subagent")
+
+    def test_case_insensitive_prefix_denial_shared_preset_lock_and_route_retire(self) -> None:
+        from game_l10n.user_role_policy import is_model_denied
+
+        self.assertTrue(is_model_denied("OpenCodex/gpt-6-luna:high", ["gpt-6-luna"]))
+        self.assertTrue(is_model_denied("vllm/local-model", ["opencodex/vllm/"]))
+
+        save_user_role_policy(
+            self.workspace,
+            locked_roles={"translation": "antigravity/neon-subagent"},
+            denied_model_prefixes=["opencodex/vllm/"],
+        )
+        cfg = json.loads((self.workspace / "game-l10n.json").read_text(encoding="utf-8"))
+        cfg.setdefault("routing", {})["translators"] = ["native-luna"]
+        (self.workspace / "game-l10n.json").write_text(json.dumps(cfg), encoding="utf-8")
+        with self.assertRaisesRegex(ConfigurationError, "E_USER_ROLE_POLICY_LOCKED"):
+            configure_native_runtime(
+                self.workspace,
+                "neon",
+                {"native-luna": "opencodex/gpt-6-luna:high"},
+            )
+
+        # Retiring an obsolete denied route succeeds cleanly
+        save_user_role_policy(self.workspace, locked_roles={}, denied_model_prefixes=[], replace=True)
+        configure_native_runtime(
+            self.workspace,
+            "neon",
+            {},
+            role_models={"translation": "opencodex/gpt-6-luna:high", "translation-fallback": "opencodex/vllm/old"},
+            user_requested_models=True,
+        )
+        cfg2 = json.loads((self.workspace / "game-l10n.json").read_text(encoding="utf-8"))
+        cfg2["routing"]["translators"] = ["native-translation"]
+        cfg2.get("model_policy", {}).get("native_roles", {}).pop("translation-fallback", None)
+        (self.workspace / "game-l10n.json").write_text(json.dumps(cfg2), encoding="utf-8")
+        save_user_role_policy(self.workspace, locked_roles={}, denied_model_prefixes=["vllm/"], replace=True)
+        retired = configure_native_runtime(
+            self.workspace,
+            "neon",
+            {},
+            role_models={"translation": "opencodex/gpt-6-luna:high"},
+            retired_routes=["native-translation-fallback"],
+            user_requested_models=True,
+        )
+        self.assertNotIn("native-translation-fallback", retired["models"])

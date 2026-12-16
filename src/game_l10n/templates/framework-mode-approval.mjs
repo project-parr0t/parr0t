@@ -176,8 +176,8 @@ function privateFrameworkTarget(target, workspace, cwd) {
     const url = /^file:\/\//i.test(target) ? target : decoded;
     local = fileURLToPath(url.replace(/:(?:raw(?::.*)?|[-\d,+:]+(?::raw)?)$/i, ""));
   } else if (/^[a-z][a-z0-9+.-]*:\/\//i.test(decoded)) return false;
-  const relative = path.relative(workspace, resolvedTarget(local.replace(/:(?:raw(?::.*)?|[-\d,+:]+(?::raw)?)$/i, ""), cwd)).replace(/\\/g, "/");
-  return /^\.game-l10n\/(?:data-plane|native\/(?:tasks|results)|diagnostics\/logs)(?:\/|$)/.test(relative)
+  const relative = path.relative(workspace, resolvedTarget(local.replace(/:(?:raw(?::.*)?|[-\d,+:]+(?::raw)?)$/i, ""), cwd)).replace(/\\/g, "/").toLowerCase();
+  return /^(?:\.game-l10n\/(?:data-plane|context-progress|native\/(?:tasks|results|shards|review-splits)|diagnostics\/logs)|inputs|batches|translations|game-data|context)(?:\/|$)/.test(relative)
     && !/(?:^|\/)(?:relay|receipt|control-envelope(?:\.[^/]*)?)\.json$/.test(relative);
 }
 

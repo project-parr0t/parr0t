@@ -244,11 +244,11 @@ class ContextDedupTests(unittest.TestCase):
 
     def test_id_order_preserves_interleaved_sequence(self) -> None:
         pack = ContextPack(
-            context_mode="dialogue",
+            context_mode="narrative",
             story_summary="S",
             functional_summary="",
             knowledge_summary="",
-            global_style_rules=(),
+            global_style_rules=("Style",),
             terminology_rules=(),
             scene_summaries={},
             character_guides={
@@ -308,6 +308,177 @@ class ContextDedupTests(unittest.TestCase):
             self.assertEqual(attempts["n"], 3)
             self.assertEqual(target.read_bytes(), b'{"ok":true}\n')
             self.assertEqual(list(Path(tmp).glob("*.tmp")), [])
+
+    def test_cloned_scenes_ignore_positional_context_and_project_scene_summaries(self) -> None:
+        def clone_block(prefix: str, scene_id: str, map_file: str, base_order: int, cmd_offset: int) -> list[Segment]:
+            return [
+                Segment(
+                    f"{prefix}-1",
+                    "SYNTHETIC CLONED LINE A",
+                    speaker="SYN_HERO",
+                    scene=scene_id,
+                    metadata={
+                        "file": map_file,
+                        "order": base_order,
+                        "json_pointer": f"/events/1/pages/0/list/{cmd_offset}/parameters/0",
+                        "display_scope": {"schema": "parr0t.static-scope.v1", "node": scene_id, "status": "conservative_retained"},
+                        "display_scope_evidence": {"kind": "positive_display_binding", "evidence_fingerprint": prefix},
+                        "protected_tokens": [],
+                        "context": {"trigger": 0, "command_index": cmd_offset, "flow_position": cmd_offset},
+                    },
+                ),
+                Segment(
+                    f"{prefix}-2",
+                    "SYNTHETIC CLONED LINE B",
+                    speaker="SYN_ALLY",
+                    scene=scene_id,
+                    metadata={
+                        "file": map_file,
+                        "order": base_order + 1,
+                        "json_pointer": f"/events/1/pages/0/list/{cmd_offset + 2}/parameters/0",
+                        "display_scope": {"schema": "parr0t.static-scope.v1", "node": scene_id, "status": "statically_reachable"},
+                        "display_scope_evidence": {"kind": "positive_display_binding", "evidence_fingerprint": prefix + "2"},
+                        "protected_tokens": [],
+                        "context": {"trigger": 0, "command_index": cmd_offset + 2, "flow_position": cmd_offset + 2},
+                    },
+                ),
+            ]
+
+        segs = clone_block("c1", "scene:10:event:1:page:0", "Map010.json", 0, 5) + clone_block(
+            "d1", "scene:99:event:4:page:0", "Map099.json", 500, 12
+        )
+        plan = build_context_dedup_plan(segs, window=2)
+        self.assertEqual([s.id for s in plan["canonical_segments"]], ["c1-1", "c1-2"])
+        self.assertEqual(plan["canonical_to_duplicates"], {"c1-1": ["d1-1"], "c1-2": ["d1-2"]})
+
+        pack = ContextPack(
+            context_mode="narrative",
+            story_summary="Story",
+            functional_summary="",
+            knowledge_summary="",
+            global_style_rules=("Style",),
+            terminology_rules=(),
+            scene_summaries={
+                "scene:10:event:1:page:0": {
+                    "scene": "scene:10:event:1:page:0",
+                    "summary": "Cloned scene summary",
+                    "tone": "calm",
+                    "relationship_state": "ally",
+                }
+            },
+            character_guides={
+                "SYN_HERO": {"name": "SYN_HERO", "personality": "p", "voice": "v", "formality": "f", "address_rules": "a", "speech_rules": ["r"], "relationships": "rel", "evidence_line_ids": ["c1-1"]},
+                "SYN_ALLY": {"name": "SYN_ALLY", "personality": "p", "voice": "v", "formality": "f", "address_rules": "a", "speech_rules": ["r"], "relationships": "rel", "evidence_line_ids": ["c1-2"]},
+            },
+            dialogue_contexts={
+                cid: {
+                    "target_id": cid,
+                    "speaker": spk,
+                    "addressee_ids": [],
+                    "relationship_state": "ally",
+                    "scene_phase": "open",
+                    "speech_act": "say",
+                    "delivery": "calm",
+                    "emotion": "neutral",
+                    "situational_register": "casual",
+                    "address_form": "name",
+                    "register_shift": "baseline",
+                    "register_shift_reason": "",
+                    "consistency_group_id": f"{spk}:casual",
+                    "consistency_status": "stable",
+                    "uncertainties": [],
+                    "evidence_line_ids": [cid],
+                    "confidence": "high",
+                }
+                for cid, spk in (("c1-1", "SYN_HERO"), ("c1-2", "SYN_ALLY"))
+            },
+            relationship_timeline=(),
+            screen_flows={},
+            feature_guides={},
+            knowledge_nodes={},
+            reference_cues=(),
+        )
+        scene_by_id = {s.id: s.scene for s in segs}
+        id_order = {s.id: idx for idx, s in enumerate(segs)}
+        projected = project_context_pack_duplicates(
+            pack, plan["canonical_to_duplicates"], id_order=id_order, scene_by_id=scene_by_id
+        )
+        self.assertIn("scene:99:event:4:page:0", projected.scene_summaries)
+        self.assertEqual(
+            projected.scene_summaries["scene:99:event:4:page:0"]["scene"],
+            "scene:99:event:4:page:0",
+        )
+        att = context_attestation_for_mode(segs, projected, context_mode="narrative")
+        require_complete_context(att)
+
+    def test_plumbing_context_and_standalone_kinds_dedup_while_preserving_face_index(self) -> None:
+        d1 = Segment(
+            "d1",
+            "SYNTHETIC DLG",
+            speaker="",
+            scene="s:1",
+            metadata={
+                "kind": "dialogue",
+                "file": "M1.json",
+                "context": {
+                    "conditions": {"switch1Id": 10},
+                    "indent": 0,
+                    "trigger": 0,
+                    "switch_id": 1,
+                    "message": {"face_index": 2},
+                    "branches": {"0": "OPT_A"},
+                },
+            },
+        )
+        d2 = Segment(
+            "d2",
+            "SYNTHETIC DLG",
+            speaker="",
+            scene="s:2",
+            metadata={
+                "kind": "dialogue",
+                "file": "M2.json",
+                "context": {
+                    "conditions": {"switch1Id": 99},
+                    "indent": 2,
+                    "trigger": 1,
+                    "switch_id": 88,
+                    "message": {"face_index": 2},
+                    "branches": {"2": "OPT_A"},
+                },
+            },
+        )
+        d_diff_face = Segment(
+            "d3",
+            "SYNTHETIC DLG",
+            speaker="",
+            scene="s:3",
+            metadata={
+                "kind": "dialogue",
+                "file": "M3.json",
+                "context": {"message": {"face_index": 5}, "branches": {"0": "OPT_A"}},
+            },
+        )
+        # Standalone speakerless choice & database items dedup even with different adjacent neighbors
+        n1 = Segment("n1", "SYNTHETIC NEIGHBOR 1", speaker="A", scene="s:1", metadata={"kind": "dialogue", "file": "M1.json"})
+        c1 = Segment("c1", "SYNTHETIC MENU", speaker="", scene="s:1", metadata={"kind": "choice", "file": "M1.json", "context": {"conditions": {"switch1Id": 1}, "branches": {"0": "X"}}})
+        n2 = Segment("n2", "SYNTHETIC NEIGHBOR 2", speaker="B", scene="s:4", metadata={"kind": "dialogue", "file": "M4.json"})
+        c2 = Segment("c2", "SYNTHETIC MENU", speaker="", scene="s:4", metadata={"kind": "choice", "file": "M4.json", "context": {"conditions": {"switch1Id": 77}, "branches": {"3": "Y"}}})
+        db1 = Segment("db1", "SYNTHETIC POTION", speaker="", scene="Items.json", metadata={"kind": "database", "file": "Items.json", "context": {"record_id": 1, "field": "name"}})
+        db2 = Segment("db2", "SYNTHETIC POTION", speaker="", scene="Items.json", metadata={"kind": "database", "file": "Items.json", "context": {"record_id": 9, "field": "name"}})
+        db_desc = Segment("db3", "SYNTHETIC POTION", speaker="", scene="Items.json", metadata={"kind": "database", "file": "Items.json", "context": {"record_id": 10, "field": "description"}})
+
+        plan = build_context_dedup_plan([d1, d2, d_diff_face, n1, c1, n2, c2, db1, db2, db_desc], window=2)
+        self.assertEqual(plan["canonical_to_duplicates"], {"d1": ["d2"], "c1": ["c2"], "db1": ["db2"]})
+        self.assertEqual([s.id for s in plan["canonical_segments"]], ["d1", "d3", "n1", "c1", "n2", "db1", "db3"])
+
+        plan_zero = build_context_dedup_plan([c1, c2, db1, db2], window=0)
+        self.assertEqual(plan_zero["deduplicated_records"], 0)
+
+        no_scene = Segment("ns1", "SYNTHETIC CHOICE", speaker="", scene="", metadata={"kind": "choice", "file": "M1.json"})
+        has_scene = Segment("hs1", "SYNTHETIC CHOICE", speaker="", scene="Map099", metadata={"kind": "choice", "file": "M2.json"})
+        scene_plan = build_context_dedup_plan([no_scene, has_scene], window=2)
+        self.assertEqual(scene_plan["deduplicated_records"], 0)
 
 
 if __name__ == "__main__":
