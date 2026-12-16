@@ -62,6 +62,7 @@ from .data_plane_task import (
     DATA_PLANE_RECEIPT_SCHEMA,
     ENGINE_MEDIA_BINDINGS_PURPOSE,
     IMAGE_COHORT_REVIEW_PURPOSE,
+    IMAGE_COHORT_REVISION_PURPOSE,
     _load_bound_data_plane_relay,
     accept_incomplete_context,
     claim_context_chunk,
@@ -1511,7 +1512,11 @@ def cmd_review_existing(args: argparse.Namespace) -> int:
             force=args.force_context,
             context_mode=args.context_mode,
         )
-        candidates = read_existing_translations(existing_path)
+        from .validators import empty_target_allowed
+        candidates = read_existing_translations(
+            existing_path,
+            empty_allowed_ids={item.id for item in segments if empty_target_allowed(item)},
+        )
         progress.update(stage="review")
         results = _orchestrator(
             work_dir, context_pack, progress_callback=progress.apply_event
@@ -4495,9 +4500,12 @@ def _native_review_integrity_options(work_dir: Path, config: dict[str, Any]) -> 
         work_dir, config.get("files", {}).get("glossary", "context/glossary.json"),
         must_exist=True,
     )
+    source_language = str((config.get("project") or {}).get("source_language") or "")
     return {"glossary": _load_dataclass_list(glossary_path, GlossaryEntry),
             "extra_patterns": list(routing.get("extra_protected_patterns", [])),
-            "max_length_ratio": float(routing.get("max_length_ratio", 4.0))}
+            "max_length_ratio": float(routing.get("max_length_ratio", 4.0)),
+            **({"default_source_language": source_language}
+               if source_language and source_language != "und" else {})}
 
 
 def _configured_fallback_orchestrator(

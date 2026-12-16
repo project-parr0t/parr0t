@@ -237,6 +237,8 @@ def _tail_append(existing: str, delta: str, limit: int) -> str:
     if len(combined) <= limit:
         return combined
     keep = max(0, limit - 18)
+    if keep <= 0:
+        return ""
     return "[...truncated]\n" + combined[-keep:]
 
 
@@ -465,6 +467,7 @@ class PanelStreamEmitter:
         self.work_dir = work_dir.resolve()
         self._queue: queue.Queue[dict[str, Any] | None] = queue.Queue(maxsize=max(16, int(queue_size)))
         self._stop = threading.Event()
+        self._sink_lock = threading.Lock()
         self._sink: tuple[str, str] | None = None
         self._last_sink_check = 0.0
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
@@ -556,10 +559,11 @@ class PanelStreamEmitter:
 
     def _refresh_sink(self, *, force: bool = False) -> tuple[str, str] | None:
         now = time.monotonic()
-        if force or self._last_sink_check <= 0.0 or (now - self._last_sink_check) >= 3.0:
-            self._sink = read_panel_stream_sink(self.work_dir)
-            self._last_sink_check = now
-        return self._sink
+        with self._sink_lock:
+            if force or self._last_sink_check <= 0.0 or (now - self._last_sink_check) >= 3.0:
+                self._sink = read_panel_stream_sink(self.work_dir)
+                self._last_sink_check = now
+            return self._sink
 
     def _post_event(self, payload: dict[str, Any]) -> None:
         sink = self._refresh_sink()
@@ -584,11 +588,13 @@ class PanelStreamEmitter:
                 resp.read(1024)
         except urllib.error.HTTPError:
             # Sink token might have rotated after watcher restart; reload next time.
-            self._sink = None
-            self._last_sink_check = 0.0
+            with self._sink_lock:
+                self._sink = None
+                self._last_sink_check = 0.0
         except (OSError, urllib.error.URLError, http.client.HTTPException, ValueError):
-            self._sink = None
-            self._last_sink_check = 0.0
+            with self._sink_lock:
+                self._sink = None
+                self._last_sink_check = 0.0
 
     def _run(self) -> None:
         while not self._stop.is_set() or not self._queue.empty():
@@ -691,8 +697,21 @@ class AutoActivityRecorder:
             return
         kept = lines[-1500:]
         tmp = self.log_path.with_name(f"{self.log_path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
-        tmp.write_text("\n".join(kept) + "\n", encoding="utf-8")
-        os.replace(tmp, self.log_path)
+        try:
+            tmp.write_text("\n".join(kept) + "\n", encoding="utf-8")
+            for attempt in range(5):
+                try:
+                    os.replace(tmp, self.log_path)
+                    break
+                except PermissionError:
+                    if attempt == 4:
+                        raise
+                    time.sleep(0.02 * (attempt + 1))
+        finally:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def _sanitize_active_worker(raw: dict[str, Any]) -> dict[str, Any] | None:
@@ -701,12 +720,20 @@ def _sanitize_active_worker(raw: dict[str, Any]) -> dict[str, Any] | None:
     wid = raw.get("worker_id")
     if not isinstance(wid, str) or not _OPAQUE_ID_RE.fullmatch(wid):
         return None
+    raw_task = raw.get("task_key", "")
+    task_key = raw_task if isinstance(raw_task, str) and _OPAQUE_ID_RE.fullmatch(raw_task) else ""
+    raw_role = raw.get("role", "")
+    role = raw_role if isinstance(raw_role, str) and _CATEGORICAL_RE.fullmatch(raw_role) else "worker"
+    raw_model = raw.get("model", "")
+    model = raw_model if isinstance(raw_model, str) and _SAFE_MODEL_RE.fullmatch(raw_model) else ""
+    raw_status = raw.get("status", "running")
+    status = raw_status if isinstance(raw_status, str) and _CATEGORICAL_RE.fullmatch(raw_status) else "running"
     out: dict[str, Any] = {
         "worker_id": wid,
-        "task_key": str(raw.get("task_key", ""))[:96],
-        "role": str(raw.get("role", ""))[:64],
-        "model": str(raw.get("model", ""))[:160],
-        "status": str(raw.get("status", "running"))[:32],
+        "task_key": task_key,
+        "role": role,
+        "model": model,
+        "status": status,
         "completed_units": max(0, int(raw["completed_units"])) if isinstance(raw.get("completed_units"), int) and not isinstance(raw.get("completed_units"), bool) else 0,
         "failed_units": max(0, int(raw["failed_units"])) if isinstance(raw.get("failed_units"), int) and not isinstance(raw.get("failed_units"), bool) else 0,
     }
@@ -738,10 +765,11 @@ def write_active_workers_snapshot(
     now_iso = _utc_now()
     pid = os.getpid()
     safe_workers = [item for w in workers if (item := _sanitize_active_worker(w)) is not None]
+    safe_host = host_id if isinstance(host_id, str) and _CATEGORICAL_RE.fullmatch(host_id) else "unknown"
     primary = root / ACTIVE_WORKERS_RELATIVE
     primary_payload = {
         "schema": ACTIVE_WORKERS_SCHEMA,
-        "host": str(host_id),
+        "host": safe_host,
         "pid": pid,
         "updated_at_utc": now_iso,
         "host_max_workers": int(host_max_workers),
@@ -762,13 +790,25 @@ def write_active_workers_snapshot(
             )
         )
     for target_path, payload in targets:
+        tmp = target_path.with_name(f"{target_path.name}.{pid}.{secrets.token_hex(4)}.tmp")
         try:
             target_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = target_path.with_name(f"{target_path.name}.{pid}.{secrets.token_hex(4)}.tmp")
             tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-            os.replace(tmp, target_path)
+            for attempt in range(5):
+                try:
+                    os.replace(tmp, target_path)
+                    break
+                except PermissionError:
+                    if attempt == 4:
+                        raise
+                    time.sleep(0.02 * (attempt + 1))
         except OSError:
             pass
+        finally:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def read_panel_activity_lines(work_dir: Path) -> list[dict[str, Any]]:

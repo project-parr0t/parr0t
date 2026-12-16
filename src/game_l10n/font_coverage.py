@@ -128,7 +128,10 @@ def _font_probe_counts(path: Path, final_codepoints: set[int] | None = None) -> 
     wanted = set().union(*_RANGES.values())
     if final_codepoints is not None:
         wanted.update(final_codepoints)
-    covered = _supported(_cmap(path), wanted)
+    try:
+        covered = _supported(_cmap(path), wanted)
+    except (struct.error, zlib.error) as exc:
+        raise ValueError("invalid font table") from exc
     counts = {"glyphs": {role: {"supported": sum(cp in covered for cp in points), "total": len(points)}
                          for role, points in _RANGES.items()}}
     if final_codepoints is not None:

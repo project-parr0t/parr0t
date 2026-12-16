@@ -197,11 +197,29 @@ def configure_native_runtime(work_dir: Path, host: str, models: dict[str, str],
     if any(route in models and models[route] != model for route, model in requested_bindings.items()):
         raise ValueError("E_MODEL_POLICY_BINDING_CONFLICT: explicit role models take precedence")
     bindings.update(requested_bindings)
-    validate_role_policy_assignment(work_dir, route_models=bindings)
     for route in retired_routes:
         if route in configured_routes or route in requested_bindings or route in models:
             raise ValueError("E_MODEL_POLICY_ROUTE_STILL_CONFIGURED")
         bindings.pop(route, None)
+    effective_roles = dict(resolved_roles)
+    policy_routing = policy_config.get("routing") or {}
+    if isinstance(policy_routing, dict):
+        for role, key in (
+            ("translation", "translators"),
+            ("triage", "review_triagers"),
+            ("strong-review", "reviewers"),
+            ("rewrite", "rewriters"),
+            ("context", "context_analyzers"),
+        ):
+            routes_for_role = policy_routing.get(key)
+            if (
+                role not in effective_roles
+                and isinstance(routes_for_role, list)
+                and len(routes_for_role) == 1
+                and routes_for_role[0] in bindings
+            ):
+                effective_roles[role] = bindings[routes_for_role[0]]
+    validate_role_policy_assignment(work_dir, role_models=effective_roles, route_models=bindings)
     payload = {
         "schema": RUNTIME_SCHEMA, "host": host, "models": bindings,
         "control_generation": int(control_plane_state(work_dir).get("generation", 0)),

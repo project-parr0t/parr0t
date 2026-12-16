@@ -8,6 +8,7 @@ All semantic payloads stay strictly inside the private workspace data plane.
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Iterable
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, as_completed, wait
 from datetime import datetime, timezone
 import hashlib
@@ -25,7 +26,7 @@ import urllib.error
 import urllib.request
 
 from .content_source_policy import direct_model_provenance
-from .errors import ConfigurationError
+from .errors import ConfigurationError, ProviderError
 from .framework_approval import FRAMEWORK_APPROVAL_DIRECTORY, FRAMEWORK_APPROVAL_SCHEMA
 from .framework_session import framework_session_state
 from .models import Segment
@@ -347,7 +348,35 @@ def _batch_schema(pass_kind: str, *, findings_required: bool) -> dict[str, Any]:
     }
 
 
-def _system_instructions(pass_kind: str, manifest: dict[str, Any], *, findings_required: bool) -> str:
+def _is_confirmation_row(pass_kind: str, row: dict[str, Any]) -> bool:
+    """Return True when one review row evaluates a rewritten/post-rewrite confirmation candidate."""
+    if pass_kind != "review":
+        return False
+    seg = row.get("segment")
+    meta = (seg.get("metadata") if isinstance(seg, dict) else None) or {}
+    review_state = meta.get("_parr0t_review_state")
+    rs_meta = (review_state.get("metadata") if isinstance(review_state, dict) else None) or {}
+    if rs_meta.get("native_confirmation_pending") is True:
+        return True
+    cand = meta.get("_parr0t_candidate")
+    return isinstance(cand, dict) and int(cand.get("generation") or 1) >= 2
+
+
+def _is_confirmation_batch(pass_kind: str, rows: Iterable[dict[str, Any]]) -> bool:
+    """Return True only when every row in a review batch is a confirmation candidate."""
+    if pass_kind != "review":
+        return False
+    row_list = list(rows)
+    return bool(row_list) and all(_is_confirmation_row(pass_kind, row) for row in row_list)
+
+
+def _system_instructions(
+    pass_kind: str,
+    manifest: dict[str, Any],
+    *,
+    findings_required: bool,
+    confirmation_pass: bool = False,
+) -> str:
     language = manifest.get("language_binding") or {}
     source_lang = language.get("source_language", "und")
     target_lang = language.get("target_language", "ko")
@@ -364,6 +393,8 @@ def _system_instructions(pass_kind: str, manifest: dict[str, Any], *, findings_r
         "shared_terminology_rules, shared_slot_definitions, and shared_conflict_warnings maps when present. "
         "When an item includes focused_context_ref, resolve it in the top-level "
         "shared_focused_contexts map as its parr0t_focused_context. "
+        "When an item includes adjacent_prev=true, its previous line is the immediately "
+        "preceding item's source and that preceding item's next line is this item's source. "
         "Never invent a character identity, grammatical agent, or possessive relation for an undefined "
         "substitution slot (e.g., \\N[n], \\V[n], %1, {slot}) unless explicitly attested by source or "
         "bound guidance; never assume ungrounded terminology/transliteration rules or consult unreviewed "
@@ -374,9 +405,9 @@ def _system_instructions(pass_kind: str, manifest: dict[str, Any], *, findings_r
     )
     if pass_kind == "translation":
         extra = (
-            "\nTranslate each item's segment.source into natural, idiomatic target_language "
-            "using segment.speaker, segment.scene, segment.previous, segment.next, and "
-            "segment.metadata (including parr0t_focused_context when present) as read-only evidence. "
+            "\nTranslate each item's `source` into natural, idiomatic target_language "
+            "using `speaker`, `scene`, `previous`, `next`, and "
+            "`metadata` (including focused context via `focused_context_ref` or `parr0t_focused_context` when present) as read-only evidence. "
             "If policy truly prevents transforming one specific item, return status='refused' and "
             "text='' for that item only; otherwise return status='success' and the translated text."
         )
@@ -391,14 +422,14 @@ def _system_instructions(pass_kind: str, manifest: dict[str, Any], *, findings_r
     if pass_kind == "rewrite":
         return (
             base
-            + "\nRewrite each item's current candidate in segment.metadata._parr0t_candidate.text "
-            "to resolve segment.metadata._parr0t_review_state.metadata.rewrite_issues and any "
-            "candidate-bound rewrite_findings (and resolve last_rewrite_issues if present). "
+            + "\nRewrite each item's current `candidate_translation` "
+            "to resolve `review_feedback.rewrite_issues` and any "
+            "candidate-bound `review_feedback.rewrite_findings` (and resolve `last_rewrite_issues` if present). "
             "If rewrite_guidance_filter is present: when filter_verdict=='false_rewrite_keep_candidate', "
             "preserve candidate_translation unchanged and return status='success'; when "
             "filter_verdict=='partial_filter_valid_only', address ONLY keep_valid_findings and ignore "
             "drop_ungrounded_findings so canonical proper nouns and undefined substitution-slot roles stay intact. "
-            "For meaning/omission/addition issues, rederive from segment.source. Resolve any "
+            "For meaning/omission/addition issues, rederive from `source`. Resolve any "
             "target_script_absent, target_script_contamination, or target_script_japanese_mixed "
             "risk cleanly into the locked target language while keeping protected tokens intact. "
             "Return status='success' with the complete corrected translation in text (never a verdict "
@@ -406,14 +437,14 @@ def _system_instructions(pass_kind: str, manifest: dict[str, Any], *, findings_r
         )
     # review
     review_extra = (
-        "\nIndependently judge each item's current candidate in segment.metadata._parr0t_candidate.text "
-        "against segment.source and bound context. Do not translate or rewrite the candidate. "
+        "\nIndependently judge each item's current `candidate_translation` "
+        "against `source` and bound context. Do not translate or rewrite the candidate. "
         "Accept grounded equivalent phrasing; flag only concrete defects (semantic/role inversion, "
         "omission, explicit rule violation, broken token/formatting). Do not force verdict='rewrite' for "
         "optional stylistic/punctuation preferences, unresolved active_conflict_warnings variants, or "
         "speculative character/possessive claims on undefined substitution slots; when speaker and scene are "
         "empty, do not force honorific/register uniformity solely from an adjacent line if source shows "
-        "distinct or informal phrasing. Ground every finding instruction in segment.source or a delivered rule. "
+        "distinct or informal phrasing. Ground every finding instruction in `source` or a delivered rule. "
         "When dialogue_tone_priority "
         "is set, evaluate naturalness, speaker voice, register, and forms of address against source "
         "and context without assuming every line needs rewriting. Allowed issue codes (at most 4): "
@@ -422,6 +453,14 @@ def _system_instructions(pass_kind: str, manifest: dict[str, Any], *, findings_r
         "with 1..4 issue codes when correction is needed, or verdict='refused' with issues=[] only "
         "if policy truly prevents reviewing that single item."
     )
+    if confirmation_pass:
+        review_extra += (
+            "\nConfirmation pass discipline: these candidates were rewritten to address prior "
+            "findings. Return verdict='ok' unless an objective, concrete defect remains against "
+            "segment.source, protected tokens/formatting, target language, or bound rules. Do not "
+            "re-flag a valid rewrite for subjective wording alternatives, minor stylistic preferences, "
+            "or speculative nuance."
+        )
     if findings_required:
         review_extra += (
             "\nFor verdict='ok', findings must be []. For verdict='rewrite', supply exactly one "
@@ -526,6 +565,172 @@ def _hoist_shared_guidance(
     )
 
 
+_EQUIV_STRIPPED_META = frozenset(
+    {
+        "display_scope_evidence",
+        "display_scope",
+        "display_binding_id",
+        "storage_role",
+        "json_pointer",
+        "inventory_comparison_key",
+        "source_root_index",
+        "location",
+        "file",
+        "order",
+        "_parr0t_candidate",
+        "_parr0t_review_state",
+        "parr0t_focused_context",
+    }
+)
+_EQUIV_POS_CTX_KEYS = frozenset(
+    {
+        "command_index",
+        "flow_position",
+        "conditions",
+        "indent",
+        "trigger",
+        "switch_id",
+        "record_id",
+    }
+)
+_EQUIV_NON_SEQUENTIAL_KINDS = frozenset({"choice", "database", "system_ui"})
+_EQUIV_CHOICE_EVENT_CTX_KEYS = _EQUIV_POS_CTX_KEYS | frozenset(
+    {
+        "map_display_name",
+        "branches",
+        "message",
+    }
+)
+
+
+def _strip_equiv_fc(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {
+            k: _strip_equiv_fc(v)
+            for k, v in value.items()
+            if k not in {"target_id", "evidence_line_ids"}
+        }
+    if isinstance(value, list):
+        return [_strip_equiv_fc(item) for item in value]
+    return value
+
+
+def _focused_review_state(
+    review_state: Any, pass_kind: str
+) -> dict[str, Any]:
+    if not isinstance(review_state, dict):
+        return {}
+    rs_meta = review_state.get("metadata") or {}
+    rs_keys = (
+        ("target_language_risk",)
+        if pass_kind == "review"
+        else ("rewrite_issues", "rewrite_findings", "target_language_risk")
+    )
+    focused_rs = {k: rs_meta[k] for k in rs_keys if rs_meta.get(k)}
+    attempts = review_state.get("attempts") or []
+    if (
+        pass_kind == "rewrite"
+        and attempts
+        and attempts[-1].get("stage") == "review-rewrite"
+        and attempts[-1].get("status") == "error"
+        and attempts[-1].get("operational") is not True
+        and attempts[-1].get("issues")
+    ):
+        focused_rs["last_rewrite_issues"] = attempts[-1]["issues"]
+    return focused_rs
+
+
+def _structural_equiv_key(
+    row: dict[str, Any],
+    pass_kind: str,
+    *,
+    compiled_guidance: dict[str, Any] | None = None,
+    glossary: list[Any] | None = None,
+    rewrite_filters: dict[str, dict[str, Any]] | None = None,
+) -> str:
+    """Return deterministic SHA-256 equivalence key for identical semantic work items."""
+    from .models import Segment
+    from .terminology_guidance import match_guidance_for_segment, matching_rewrite_finding_filter
+
+    seg = row.get("segment") or {}
+    raw_meta = seg.get("metadata") or {}
+    speaker = str(seg.get("speaker") or "")
+    kind = str(raw_meta.get("kind") or raw_meta.get("text_type") or "")
+    speakerless_choice = (not speaker) and (kind == "choice")
+    non_sequential = (not speaker) and (kind in _EQUIV_NON_SEQUENTIAL_KINDS)
+
+    norm_meta: dict[str, Any] = {}
+    ctx_drop = _EQUIV_CHOICE_EVENT_CTX_KEYS if speakerless_choice else _EQUIV_POS_CTX_KEYS
+    for key, val in raw_meta.items():
+        if key in _EQUIV_STRIPPED_META:
+            continue
+        if key == "protected_tokens" and isinstance(val, list) and not val:
+            continue
+        if key == "context" and isinstance(val, dict):
+            cleaned_ctx: dict[str, Any] = {}
+            for ck, cv in val.items():
+                if ck in ctx_drop:
+                    continue
+                if ck == "branches" and isinstance(cv, dict):
+                    labels = sorted({str(v) for v in cv.values() if isinstance(v, str) and v.strip()})
+                    if labels:
+                        cleaned_ctx[ck] = labels
+                else:
+                    cleaned_ctx[ck] = cv
+            if cleaned_ctx:
+                norm_meta[key] = cleaned_ctx
+            continue
+        norm_meta[key] = val
+
+    slim_fc = (
+        _strip_equiv_fc(_slim_focused_context(raw_meta["parr0t_focused_context"]))
+        if "parr0t_focused_context" in raw_meta
+        else None
+    )
+    matched_guidance = (
+        match_guidance_for_segment(
+            Segment(**seg),
+            compiled_guidance=compiled_guidance,
+            glossary=glossary,
+        )
+        if compiled_guidance is not None or glossary
+        else {}
+    )
+    payload: dict[str, Any] = {
+        "pass_kind": pass_kind,
+        "source": seg.get("source", ""),
+        "speaker": speaker,
+        "metadata": norm_meta,
+    }
+    if not non_sequential:
+        payload["previous"] = seg.get("previous") or ""
+        payload["next"] = seg.get("next") or ""
+        if not slim_fc and seg.get("scene"):
+            payload["scene"] = seg["scene"]
+    if slim_fc:
+        payload["focused_context"] = slim_fc
+    if matched_guidance:
+        payload["matched_guidance"] = matched_guidance
+    if pass_kind in {"review", "rewrite"}:
+        cand = raw_meta.get("_parr0t_candidate")
+        if isinstance(cand, dict) and isinstance(cand.get("text"), str):
+            payload["candidate_translation"] = cand["text"]
+        if pass_kind == "review":
+            payload["confirmation_pass"] = _is_confirmation_row(pass_kind, row)
+        focused_rs = _focused_review_state(raw_meta.get("_parr0t_review_state"), pass_kind)
+        if focused_rs:
+            payload["review_feedback"] = focused_rs
+    if pass_kind == "rewrite" and rewrite_filters:
+        matched_filt = matching_rewrite_finding_filter(
+            rewrite_filters.get(row.get("target_id", "")),
+            raw_meta.get("_parr0t_candidate"),
+        )
+        if matched_filt is not None:
+            payload["rewrite_guidance_filter"] = matched_filt
+    canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 def _compact_task_payload(
     rows: list[dict[str, Any]],
     pass_kind: str,
@@ -536,7 +741,7 @@ def _compact_task_payload(
 ) -> str:
     """Serialize bound task rows cleanly without dropping or mutating bound context."""
     from .models import Segment
-    from .terminology_guidance import match_guidance_for_segment
+    from .terminology_guidance import match_guidance_for_segment, matching_rewrite_finding_filter
 
     items = []
     focused_contexts: list[tuple[int, str, Any]] = []
@@ -555,7 +760,10 @@ def _compact_task_payload(
         )
         for drop in (
             "display_scope_evidence",
+            "display_scope",
             "display_binding_id",
+            "storage_role",
+            "json_pointer",
             "inventory_comparison_key",
             "source_root_index",
             "location",
@@ -563,6 +771,8 @@ def _compact_task_payload(
             "order",
         ):
             meta.pop(drop, None)
+        if isinstance(meta.get("protected_tokens"), list) and not meta["protected_tokens"]:
+            meta.pop("protected_tokens", None)
         entry: dict[str, Any] = {
             "target_id": row["target_id"],
             "source": seg.get("source", ""),
@@ -575,48 +785,20 @@ def _compact_task_payload(
             cand = meta.get("_parr0t_candidate")
             if isinstance(cand, dict) and isinstance(cand.get("text"), str):
                 entry["candidate_translation"] = cand["text"]
-            review_state = meta.get("_parr0t_review_state")
-            if isinstance(review_state, dict):
-                rs_meta = review_state.get("metadata") or {}
-                rs_keys = (
-                    ("target_language_risk",)
-                    if pass_kind == "review"
-                    else ("rewrite_issues", "rewrite_findings", "target_language_risk")
-                )
-                focused_rs = {
-                    k: rs_meta[k]
-                    for k in rs_keys
-                    if rs_meta.get(k)
-                }
-                attempts = review_state.get("attempts") or []
-                if (
-                    pass_kind == "rewrite"
-                    and attempts
-                    and attempts[-1].get("stage") == "review-rewrite"
-                    and attempts[-1].get("status") == "error"
-                    and attempts[-1].get("operational") is not True
-                    and attempts[-1].get("issues")
-                ):
-                    focused_rs["last_rewrite_issues"] = attempts[-1]["issues"]
-                if focused_rs:
-                    entry["review_feedback"] = focused_rs
+            focused_rs = _focused_review_state(meta.get("_parr0t_review_state"), pass_kind)
+            if focused_rs:
+                entry["review_feedback"] = focused_rs
             meta.pop("_parr0t_candidate", None)
             meta.pop("_parr0t_review_state", None)
         if matched_guidance:
             entry["matched_global_guidance"] = matched_guidance
         if pass_kind == "rewrite" and rewrite_filters:
-            filt = rewrite_filters.get(row["target_id"])
-            if isinstance(filt, dict) and filt.get("filter_verdict") in {
-                "partial_filter_valid_only",
-                "false_rewrite_keep_candidate",
-            }:
-                entry["rewrite_guidance_filter"] = {
-                    "filter_verdict": filt["filter_verdict"],
-                    "keep_valid_findings": filt.get("keep_valid_findings") or [],
-                    "drop_ungrounded_findings": filt.get("drop_ungrounded_findings") or [],
-                    "drop_reasons": filt.get("drop_reasons") or [],
-                    "guidance_note_ko": filt.get("guidance_note_ko") or "",
-                }
+            matched_filt = matching_rewrite_finding_filter(
+                rewrite_filters.get(row["target_id"]),
+                (seg.get("metadata") or {}).get("_parr0t_candidate"),
+            )
+            if matched_filt is not None:
+                entry["rewrite_guidance_filter"] = matched_filt
         if "parr0t_focused_context" in meta:
             slim_fc = _slim_focused_context(meta["parr0t_focused_context"])
             meta["parr0t_focused_context"] = slim_fc
@@ -626,6 +808,22 @@ def _compact_task_payload(
         if meta:
             entry["metadata"] = meta
         items.append(entry)
+
+    for idx in range(1, len(items)):
+        prev_item = items[idx - 1]
+        curr_item = items[idx]
+        prev_src = prev_item.get("source")
+        curr_src = curr_item.get("source")
+        if (
+            isinstance(prev_src, str)
+            and isinstance(curr_src, str)
+            and curr_item.get("previous") == prev_src
+            and prev_item.get("next") == curr_src
+            and (len(prev_src.encode("utf-8")) + len(curr_src.encode("utf-8"))) > 24
+        ):
+            curr_item.pop("previous", None)
+            prev_item.pop("next", None)
+            curr_item["adjacent_prev"] = True
 
     shared_focused_contexts: dict[str, Any] = {}
     sig_to_ref: dict[str, str] = {}
@@ -678,6 +876,8 @@ class OpenCodexNativeHost:
         self._active_workers_path = self.work_dir / NEON_ACTIVE_WORKERS_RELATIVE
         self._stream_emitter = PanelStreamEmitter(self.work_dir)
         self._activity = AutoActivityRecorder(self.work_dir)
+        self._pass_equiv_lock = threading.Lock()
+        self._pass_equiv_cache: dict[tuple[str, str, str, bool, str], dict[str, Any]] = {}
         self._guidance_lock = threading.Lock()
         self._guidance_cache: tuple[
             tuple[float | None, float | None, float | None],
@@ -690,13 +890,14 @@ class OpenCodexNativeHost:
         from .terminology_guidance import (
             COMPILED_GUIDANCE_RELATIVE,
             REWRITE_FILTERS_RELATIVE,
+            _glossary_path,
             load_compiled_guidance,
             load_rewrite_finding_filters,
             load_workspace_glossary,
         )
 
         cpath = self.work_dir / COMPILED_GUIDANCE_RELATIVE
-        gpath = self.work_dir / "context" / "glossary.json"
+        gpath = _glossary_path(self.work_dir)
         fpath = self.work_dir / REWRITE_FILTERS_RELATIVE
         cmtime = cpath.stat().st_mtime if cpath.is_file() else None
         gmtime = gpath.stat().st_mtime if gpath.is_file() else None
@@ -1252,6 +1453,8 @@ class OpenCodexNativeHost:
                         raw_findings = item.get("findings")
                         if not isinstance(raw_findings, list):
                             continue
+                        cand_obj = ((source_row.get("segment") or {}).get("metadata") or {}).get("_parr0t_candidate")
+                        cand_text = cand_obj.get("text") if isinstance(cand_obj, dict) else None
                         by_issue: dict[str, dict[str, str]] = {}
                         for f in raw_findings:
                             if not isinstance(f, dict):
@@ -1266,6 +1469,7 @@ class OpenCodexNativeHost:
                                 and inst
                                 and len(span) <= 4000
                                 and len(inst) <= 4000
+                                and (not isinstance(cand_text, str) or span in cand_text)
                             ):
                                 by_issue[iss] = {
                                     "issue": iss,
@@ -1315,11 +1519,140 @@ class OpenCodexNativeHost:
         api_kind: str,
         allow_split: bool,
         stream_meta: dict[str, Any] | None = None,
+        pass_cache_scope: str = "",
+        use_equiv_dedup: bool = True,
+        dedup_stats: dict[str, int] | None = None,
     ) -> tuple[dict[str, dict[str, Any]], int, float]:
-        system = _system_instructions(pass_kind, manifest, findings_required=findings_required)
+        if not batch_rows:
+            return {}, 0, 0.0
+        compiled_guidance, glossary, rw_filters = self._workspace_guidance()
+        if use_equiv_dedup and len(batch_rows) >= 1:
+            def _clone_for_row(template: dict[str, Any], row: dict[str, Any]) -> dict[str, Any]:
+                cloned = {
+                    "target_id": row["target_id"],
+                    "status": template["status"],
+                    "text": template["text"],
+                    "provider": template["provider"],
+                    "issues": list(template.get("issues") or []),
+                }
+                policy = row.get("content_source_policy") or {}
+                if policy:
+                    cloned["content_provenance"] = direct_model_provenance(
+                        policy=policy, model=exact_model, route=provider,
+                    )
+                return cloned
+
+            out_by_id: dict[str, dict[str, Any]] = {}
+            to_send: list[dict[str, Any]] = []
+            followers_by_canon_id: dict[str, list[dict[str, Any]]] = {}
+            equiv_by_canon_id: dict[str, str] = {}
+            seen_in_batch: dict[str, str] = {}
+            for row in batch_rows:
+                ekey = _structural_equiv_key(
+                    row,
+                    pass_kind,
+                    compiled_guidance=compiled_guidance,
+                    glossary=glossary,
+                    rewrite_filters=rw_filters,
+                )
+                cache_key = (pass_cache_scope, pass_kind, exact_model, bool(findings_required), ekey)
+                if pass_cache_scope:
+                    with self._pass_equiv_lock:
+                        cached_tmpl = self._pass_equiv_cache.get(cache_key)
+                    if cached_tmpl is not None:
+                        out_by_id[row["target_id"]] = _clone_for_row(cached_tmpl, row)
+                        if dedup_stats is not None:
+                            dedup_stats["cached"] = dedup_stats.get("cached", 0) + 1
+                        continue
+                canon_id = seen_in_batch.get(ekey)
+                if canon_id is None:
+                    canon_id = row["target_id"]
+                    seen_in_batch[ekey] = canon_id
+                    to_send.append(row)
+                    followers_by_canon_id[canon_id] = []
+                    equiv_by_canon_id[canon_id] = ekey
+                else:
+                    followers_by_canon_id[canon_id].append(row)
+
+            total_tok = 0
+            total_ms = 0.0
+            fallback_followers: list[dict[str, Any]] = []
+            if to_send:
+                sent_map, st, sms = self._process_semantic_batch(
+                    to_send,
+                    manifest=manifest,
+                    pass_kind=pass_kind,
+                    findings_required=findings_required,
+                    provider=provider,
+                    exact_model=exact_model,
+                    wire_model=wire_model,
+                    effort=effort,
+                    api_kind=api_kind,
+                    allow_split=allow_split,
+                    stream_meta=stream_meta,
+                    pass_cache_scope=pass_cache_scope,
+                    use_equiv_dedup=False,
+                    dedup_stats=dedup_stats,
+                )
+                total_tok += st
+                total_ms += sms
+                for row in to_send:
+                    cid = row["target_id"]
+                    res = sent_map[cid]
+                    out_by_id[cid] = res
+                    followers = followers_by_canon_id[cid]
+                    if res.get("status") == "success":
+                        if pass_cache_scope:
+                            ck = (
+                                pass_cache_scope,
+                                pass_kind,
+                                exact_model,
+                                bool(findings_required),
+                                equiv_by_canon_id[cid],
+                            )
+                            with self._pass_equiv_lock:
+                                self._pass_equiv_cache[ck] = {
+                                    "status": res["status"],
+                                    "text": res["text"],
+                                    "provider": res["provider"],
+                                    "issues": list(res.get("issues") or []),
+                                }
+                        for flw in followers:
+                            out_by_id[flw["target_id"]] = _clone_for_row(res, flw)
+                            if dedup_stats is not None:
+                                dedup_stats["within_batch"] = dedup_stats.get("within_batch", 0) + 1
+                    else:
+                        fallback_followers.extend(followers)
+            if fallback_followers:
+                fb_map, ft, fms = self._process_semantic_batch(
+                    fallback_followers,
+                    manifest=manifest,
+                    pass_kind=pass_kind,
+                    findings_required=findings_required,
+                    provider=provider,
+                    exact_model=exact_model,
+                    wire_model=wire_model,
+                    effort=effort,
+                    api_kind=api_kind,
+                    allow_split=allow_split,
+                    stream_meta=stream_meta,
+                    pass_cache_scope=pass_cache_scope,
+                    use_equiv_dedup=False,
+                    dedup_stats=dedup_stats,
+                )
+                out_by_id.update(fb_map)
+                total_tok += ft
+                total_ms += fms
+            return out_by_id, total_tok, total_ms
+
+        system = _system_instructions(
+            pass_kind,
+            manifest,
+            findings_required=findings_required,
+            confirmation_pass=_is_confirmation_batch(pass_kind, batch_rows),
+        )
         schema = _batch_schema(pass_kind, findings_required=findings_required)
         schema_name = f"parr0t_native_{pass_kind}_batch"
-        compiled_guidance, glossary, rw_filters = self._workspace_guidance()
         user = _compact_task_payload(
             batch_rows,
             pass_kind,
@@ -1365,12 +1698,14 @@ class OpenCodexNativeHost:
                     findings_required=findings_required, provider=provider,
                     exact_model=exact_model, wire_model=wire_model,
                     effort=effort, api_kind=api_kind, allow_split=True, stream_meta=stream_meta,
+                    pass_cache_scope=pass_cache_scope, use_equiv_dedup=False, dedup_stats=dedup_stats,
                 )
                 right, rt, re_ms = self._process_semantic_batch(
                     batch_rows[mid:], manifest=manifest, pass_kind=pass_kind,
                     findings_required=findings_required, provider=provider,
                     exact_model=exact_model, wire_model=wire_model,
                     effort=effort, api_kind=api_kind, allow_split=True, stream_meta=stream_meta,
+                    pass_cache_scope=pass_cache_scope, use_equiv_dedup=False, dedup_stats=dedup_stats,
                 )
                 return {**left, **right}, lt + rt, le + re_ms
             return make_terminal_rows("error"), 0, 0.0
@@ -1383,12 +1718,14 @@ class OpenCodexNativeHost:
                     findings_required=findings_required, provider=provider,
                     exact_model=exact_model, wire_model=wire_model,
                     effort=effort, api_kind=api_kind, allow_split=True, stream_meta=stream_meta,
+                    pass_cache_scope=pass_cache_scope, use_equiv_dedup=False, dedup_stats=dedup_stats,
                 )
                 right, rt, re_ms = self._process_semantic_batch(
                     batch_rows[mid:], manifest=manifest, pass_kind=pass_kind,
                     findings_required=findings_required, provider=provider,
                     exact_model=exact_model, wire_model=wire_model,
                     effort=effort, api_kind=api_kind, allow_split=True, stream_meta=stream_meta,
+                    pass_cache_scope=pass_cache_scope, use_equiv_dedup=False, dedup_stats=dedup_stats,
                 )
                 return {**left, **right}, tokens + lt + rt, elapsed_ms + le + re_ms
             return make_terminal_rows("refused"), tokens, elapsed_ms
@@ -1409,6 +1746,7 @@ class OpenCodexNativeHost:
                     findings_required=findings_required, provider=provider,
                     exact_model=exact_model, wire_model=wire_model,
                     effort=effort, api_kind=api_kind, allow_split=True, stream_meta=stream_meta,
+                    pass_cache_scope=pass_cache_scope, use_equiv_dedup=False, dedup_stats=dedup_stats,
                 )
                 converted.update(sub)
                 tokens += st
@@ -1420,12 +1758,14 @@ class OpenCodexNativeHost:
                     findings_required=findings_required, provider=provider,
                     exact_model=exact_model, wire_model=wire_model,
                     effort=effort, api_kind=api_kind, allow_split=True, stream_meta=stream_meta,
+                    pass_cache_scope=pass_cache_scope, use_equiv_dedup=False, dedup_stats=dedup_stats,
                 )
                 right, rt, re_ms = self._process_semantic_batch(
                     batch_rows[mid:], manifest=manifest, pass_kind=pass_kind,
                     findings_required=findings_required, provider=provider,
                     exact_model=exact_model, wire_model=wire_model,
                     effort=effort, api_kind=api_kind, allow_split=True, stream_meta=stream_meta,
+                    pass_cache_scope=pass_cache_scope, use_equiv_dedup=False, dedup_stats=dedup_stats,
                 )
                 return {**left, **right}, tokens + lt + rt, elapsed_ms + le + re_ms
         for row in batch_rows:
@@ -1500,6 +1840,8 @@ class OpenCodexNativeHost:
         by_id: dict[str, dict[str, Any]] = {}
         tokens = 0
         elapsed_ms = 0.0
+        dedup_stats: dict[str, int] = {"cached": 0, "within_batch": 0}
+        pass_cache_scope = str(manifest_path)
         try:
             for chunk in chunks:
                 chunk_by_id, chunk_tokens, chunk_elapsed = self._process_semantic_batch(
@@ -1514,6 +1856,8 @@ class OpenCodexNativeHost:
                     api_kind=api_kind,
                     allow_split=allow_split,
                     stream_meta=stream_meta,
+                    pass_cache_scope=pass_cache_scope,
+                    dedup_stats=dedup_stats,
                 )
                 by_id.update(chunk_by_id)
                 tokens += chunk_tokens
@@ -1522,6 +1866,16 @@ class OpenCodexNativeHost:
                 self._update_active_worker(worker_id, completed_units=len(by_id), failed_units=failed_cnt)
         finally:
             self._unregister_active_worker(worker_id)
+        if dedup_stats["cached"] or dedup_stats["within_batch"]:
+            self._activity.record(
+                stage="native_manifest",
+                event="task_equiv_dedup",
+                status="info",
+                counts={
+                    "dedup_cached_rows": dedup_stats["cached"],
+                    "dedup_within_batch_rows": dedup_stats["within_batch"],
+                },
+            )
         ordered = [by_id[row["target_id"]] for row in source_rows]
         result_path.parent.mkdir(parents=True, exist_ok=True)
         temp = result_path.with_name(result_path.name + ".tmp")
@@ -1613,6 +1967,22 @@ class OpenCodexNativeHost:
                     or f"{_BASE_SYSTEM_PROMPT}\n\n{_MODE_SYSTEM_PROMPTS[mode]}"
                 )
                 rows = claim.get("rows") or []
+                if mode in {"narrative", "hybrid"}:
+                    req_scenes = sorted({str(r.get("scene", "")) for r in rows if r.get("scene")})
+                    req_speakers = sorted({str(r.get("speaker", "")) for r in rows if r.get("speaker")})
+                    key_hints: list[str] = []
+                    if req_scenes:
+                        key_hints.append(
+                            "scenes[*].scene must include verbatim: "
+                            + json.dumps(req_scenes, ensure_ascii=False)
+                        )
+                    if req_speakers:
+                        key_hints.append(
+                            "characters[*].name must include verbatim (even if numeric/symbolic): "
+                            + json.dumps(req_speakers, ensure_ascii=False)
+                        )
+                    if key_hints:
+                        system = f"{system}\n\nRequired verbatim keys for this chunk: {'; '.join(key_hints)}."
                 user_payload = {
                     "context_mode": mode,
                     **({"localization_inputs": claim["localization_inputs"]} if claim.get("localization_inputs") else {}),
@@ -1691,7 +2061,18 @@ class OpenCodexNativeHost:
                             continue
                     except Exception as exc:
                         err_msg = str(exc)
-                        if any(
+                        if (
+                            "semantic result failed deterministic validation" in err_msg
+                            and isinstance(getattr(exc, "__cause__", None), ProviderError)
+                        ):
+                            self._activity.record(
+                                stage="context_analyzer",
+                                event="context_coverage_incomplete",
+                                status="error",
+                                counts={"slot": slot},
+                            )
+                            call_error_code = "worker_error"
+                        elif any(
                             marker in err_msg
                             for marker in (
                                 "semantic result failed deterministic validation",
@@ -1851,6 +2232,7 @@ class OpenCodexNativeHost:
 
         active_futures: dict[Future[tuple[dict[str, Any], int, float]], tuple[int, str]] = {}
         active_slots: set[int] = set()
+        failed_slots: set[int] = set()
         workers_by_key: dict[str, dict[str, Any]] = {}
         total_tokens = 0
         total_ms = 0.0
@@ -1900,10 +2282,12 @@ class OpenCodexNativeHost:
                     )
                 if not exhausted.is_set():
                     for slot_num in range(1, effective_cap_box[0] + 1):
-                        if slot_num not in active_slots:
+                        if slot_num not in active_slots and slot_num not in failed_slots:
                             _submit_slot(pool, slot_num)
                 if not active_futures:
                     if exhausted.is_set():
+                        break
+                    if all(s in failed_slots for s in range(1, effective_cap_box[0] + 1)):
                         break
                     time.sleep(0.2)
                     continue
@@ -1918,6 +2302,8 @@ class OpenCodexNativeHost:
                     row, tokens, elapsed_ms = fut.result()
                     total_tokens += tokens
                     total_ms += elapsed_ms
+                    if row.get("status") == "failed":
+                        failed_slots.add(slot_num)
                     if tkey in original_keys:
                         workers_by_key[tkey] = row
 
@@ -1946,11 +2332,13 @@ class OpenCodexNativeHost:
         total_tokens = 0
         total_ms = 0.0
 
+        last_limit: int | None = self._effective_host_max_workers
         with ThreadPoolExecutor(max_workers=USER_MODEL_LIMIT_MAX) as pool:
             while pending or active:
                 limit = self._effective_model_limit(model, default=self.max_workers)
-                with self._active_lock:
-                    if limit != self._effective_host_max_workers:
+                if limit != last_limit:
+                    last_limit = limit
+                    with self._active_lock:
                         self._effective_host_max_workers = max(self.max_workers, limit)
                         self._flush_active_workers_locked()
                         self._activity.record(
@@ -2025,7 +2413,7 @@ class OpenCodexNativeHost:
                 tasks, model, wire_model, effort, api_kind
             )
         else:
-            width = max(1, min(len(tasks), max(self.max_workers, self._effective_model_limit(model, default=self.max_workers))))
+            width = max(1, min(len(tasks), self._effective_model_limit(model, default=self.max_workers)))
             if width == 1:
                 for item in tasks:
                     row, tokens, elapsed_ms = execute_one(item)
