@@ -268,9 +268,19 @@ def build_payload(request_path: Path, output_root: Path) -> dict[str, Any]:
         if not _inside(path, work) or not path.is_file():
             raise ValueError("SDK_PACK_INPUT_BINDING_INVALID")
         return path
+    reviewed_file = input_path("reviewed_path")
+    parr0t_workspace = (work / "game-l10n.json").is_file() or (work / ".game-l10n").is_dir()
+    if parr0t_workspace:
+        from game_l10n.tooling import _require_pack_input_binding, record_verified_pack_artifact
+        _require_pack_input_binding(work, reviewed_file)
     segments = read_segments(input_path("segments_path"))
     rows = [{"id": row.id, "source": row.source, "order": index, "metadata": row.metadata} for index, row in enumerate(segments)]
-    translations, statuses = _validated_translations(rows, _load_reviewed(input_path("reviewed_path")))
+    translations, statuses = _validated_translations(
+        rows,
+        _load_reviewed(reviewed_file),
+        workspace=work if parr0t_workspace else None,
+        reviewed_path=reviewed_file,
+    )
     manifest = json.loads(input_path("source_manifest_path").read_text(encoding="utf-8"))
     expected = {relative_file(row["file"]): row["sha256"] for row in manifest["files"]}
     groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -287,11 +297,23 @@ def build_payload(request_path: Path, output_root: Path) -> dict[str, Any]:
                 # Unity's startup identity. There is no independent display slot.
                 raise ValueError('SDK_STARTUP_IDENTITY_WRITE_FORBIDDEN')
             groups[file].append({"kind": metadata["unity_kind"], "file": file, "location": metadata["location"], "source": segment["source"], "target": translations[segment["id"]]})
+    def workspace_font_path(raw_path: Any) -> Path:
+        if not isinstance(raw_path, str) or not raw_path:
+            raise ValueError("SDK_FONT_PATH_OUTSIDE_WORKSPACE")
+        raw = Path(raw_path)
+        candidate = raw if raw.is_absolute() else (work / raw)
+        resolved = candidate.resolve()
+        if candidate.is_symlink() or not _inside(resolved, work) or not resolved.is_file():
+            raise ValueError("SDK_FONT_PATH_OUTSIDE_WORKSPACE")
+        return resolved
+
     tmp_fallbacks_by_file: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for item in request.get("tmp_dynamic_fallbacks", ()):
+        workspace_font_path(item.get("font_path"))
         tmp_fallbacks_by_file[relative_file(item["file"])].append(item)
     legacy_fonts_by_file: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for item in request.get("legacy_font_replacements", ()):
+        workspace_font_path(item.get("font_path"))
         legacy_fonts_by_file[relative_file(item["file"])].append(item)
     target_files = sorted(set(groups) | set(tmp_fallbacks_by_file) | set(legacy_fonts_by_file))
     output_root.mkdir(parents=True)
@@ -335,7 +357,7 @@ def build_payload(request_path: Path, output_root: Path) -> dict[str, Any]:
             from unity_tmp import _font, apply_dynamic_tmp_fallback, check_font_weight_compatibility, replace_embedded_font_data
             from unity_tmp_wire import Container
             for spec in tmp_fallbacks_by_file.get(file, ()):
-                fpath = Path(spec["font_path"]).resolve()
+                fpath = workspace_font_path(spec.get("font_path"))
                 fbytes = fpath.read_bytes()
                 if hashlib.sha256(fbytes).hexdigest() != spec["expected_sha256"]:
                     raise ValueError("SDK_FONT_DIGEST_MISMATCH")
@@ -378,7 +400,7 @@ def build_payload(request_path: Path, output_root: Path) -> dict[str, Any]:
                     "verified": True,
                 })
             for spec in legacy_fonts_by_file.get(file, ()):
-                fpath = Path(spec["font_path"]).resolve()
+                fpath = workspace_font_path(spec.get("font_path"))
                 fbytes = fpath.read_bytes()
                 if hashlib.sha256(fbytes).hexdigest() != spec["expected_sha256"]:
                     raise ValueError("SDK_FONT_DIGEST_MISMATCH")
@@ -433,6 +455,13 @@ def build_payload(request_path: Path, output_root: Path) -> dict[str, Any]:
         "runtime_verified": False,
     }
     (output_root / "pack-report.json").write_text(encoded(report) + "\n", encoding="utf-8")
+    if parr0t_workspace:
+        record_verified_pack_artifact(
+            input_path=reviewed_file,
+            output_path=output_root,
+            work_dir=work,
+            verifier_fingerprint=scanner_fingerprint("pack", {"files": files, "font_actions": font_actions}),
+        )
     return {
         "status": "payload_ready",
         "files": len(files),

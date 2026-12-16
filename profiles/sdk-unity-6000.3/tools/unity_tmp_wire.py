@@ -30,8 +30,7 @@ def _native_tree(class_id, version):
     # Use the installed UnityPy TPK schema for native stripped objects.
     try:
         installed = importlib.metadata.version('UnityPy')
-        parts = tuple(int(''.join(c for c in p if c.isdigit()) or 0) for p in installed.split('.')[:3])
-        if parts < (1, 23, 0):
+        if installed.strip() != '1.25.4':
             raise FormatError('UNITYPY_VERSION_NOT_BOUND')
         from UnityPy.helpers.Tpk import get_typetree_node
     except (ImportError, importlib.metadata.PackageNotFoundError) as exc:

@@ -41,8 +41,8 @@
     },
     {
       "path": "unity_inventory.py",
-      "bytes": 21034,
-      "sha256": "afb0e8bddaa9742b360ed34b8bf70eb2eae74b302ee736ddee86e75a48815442"
+      "bytes": 24962,
+      "sha256": "245a6308715feb6c235e0e6a9055e381babaeea804b58e86016fa84e8206ddf3"
     },
     {
       "path": "unity_inventory_cache.py",
@@ -56,8 +56,8 @@
     },
     {
       "path": "unity_managed.py",
-      "bytes": 59495,
-      "sha256": "6dbb7c73c6d091b48242c850aa93228d15a2226bb23ac0da0fbb7988dcd0fdfc"
+      "bytes": 64784,
+      "sha256": "953bc2cfbd7642b8ad3eda81b82cf6070fdbdb3b3cd0b2bc182b85af7a7e415e"
     },
     {
       "path": "unity_managed_fixture.py",
@@ -91,8 +91,8 @@
     },
     {
       "path": "unity_objects.py",
-      "bytes": 59768,
-      "sha256": "b4a04cdbc70d99fffdcbe8bf7b53d8f52496cb60fa93041480c4f2b350005869"
+      "bytes": 60152,
+      "sha256": "1c93eb5c76d7b16f7a5910b4f7bf1f3cac788805908c7c8c3ccd3a035b0ad3c9"
     },
     {
       "path": "unity_objects_fixture.py",
@@ -106,8 +106,8 @@
     },
     {
       "path": "unity_raw.py",
-      "bytes": 35709,
-      "sha256": "48990975b4ec9565613b905f5462880c4d28476277e447339a01e8d0045889b2"
+      "bytes": 36685,
+      "sha256": "ea70cf2735eb2a1874bb7bb8958f600b85f35aad00105ee99c6019cf239c960a"
     },
     {
       "path": "unity_serialized.py",
@@ -116,18 +116,18 @@
     },
     {
       "path": "unity_textasset.py",
-      "bytes": 23422,
-      "sha256": "da3d4a94884fe4e243e497b657dafff01023c7edd193e0ab9f1388a8d128019d"
+      "bytes": 26071,
+      "sha256": "a695539a7cb94356c6dde708187d24cff3b95ec7467538e3bbcc04331f3252a4"
     },
     {
       "path": "unity_tmp.py",
-      "bytes": 43601,
-      "sha256": "b77a7a0fbc62045e819ade8598af2a051e4da0c5cabb86d29f60c72f36bcda07"
+      "bytes": 52229,
+      "sha256": "74af4ff6171952a43bb6ea253eeb3709e1c9a8bdb3d7c3b0035382042e37da04"
     },
     {
       "path": "unity_tmp_wire.py",
-      "bytes": 18721,
-      "sha256": "ba1a857da65cc24415c038f9907a144c798856555f3dda892d14a3fc84727f59"
+      "bytes": 18628,
+      "sha256": "6f54ef901041c95b735334488a2357a74a59d420492ebd7e6fa74b5834266534"
     },
     {
       "path": "unpack.py",

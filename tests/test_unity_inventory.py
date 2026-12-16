@@ -207,7 +207,7 @@ class NativeTextTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             work, game = root / 'work', root / 'synthetic'
-            work.mkdir()
+            work.mkdir(parents=True)
             info = game / 'Synthetic_Data/app.info'
             info.parent.mkdir(parents=True)
             body = b'Synthetic Company\nSynthetic Product\n'
@@ -233,6 +233,177 @@ class NativeTextTests(unittest.TestCase):
                     unity_inventory.build_payload(work / 'request.json', output)
             self.assertFalse(output.exists())
             self.assertEqual(info.read_bytes(), body)
+
+    def _parr0t_workspace_pack_fixture(self, root: Path, *, reviewed_status: str = 'reviewed', user_accepted: bool = False):
+        from game_l10n.coverage import completion_attestation, save_inventory_attestation
+        from game_l10n.failure_queue import update_failure_queue
+        from game_l10n.formats import write_results
+        from game_l10n.language_policy import language_binding
+        from game_l10n.models import AttemptRecord, Segment, TranslationResult
+        from game_l10n.store import stable_hash
+
+        work, game = root / 'work', root / 'synthetic'
+        work.mkdir(parents=True)
+        game.mkdir()
+        original = build_resource_fixture()
+        dll_path = game / 'Synthetic_Data/Plugins/x86_64/SyntheticPlayer.dll'
+        dll_path.parent.mkdir(parents=True)
+        dll_path.write_bytes(original)
+        rel = dll_path.relative_to(game).as_posix()
+        rows = scan_native(dll_path, rel)['occurrences']
+        loc = rows[0]['location']
+        seg = Segment(id='seg-1', source=rows[0]['source'], metadata={'file': rel, 'unity_kind': 'native_resource', 'location': loc})
+        segments_path = work / 'segments.json'
+        segments_path.write_text(json.dumps([{'id': seg.id, 'source': seg.source, 'metadata': seg.metadata}]), encoding='utf-8')
+
+        inv_dir = work / 'inputs'
+        inv_dir.mkdir()
+        primary_inv = inv_dir / 'primary.json'
+        independent_inv = inv_dir / 'independent.json'
+        inv_payload = {
+            'schema': 'parr0t.source-inventory.v1',
+            'coverage': {'declared_complete': True, 'exclusions': []},
+            'segments': [{'id': seg.id, 'source': seg.source, 'metadata': seg.metadata}],
+        }
+        primary_inv.write_text(json.dumps({**inv_payload, 'method': 'primary', 'implementation_fingerprint': 'primary-impl'}), encoding='utf-8')
+        independent_inv.write_text(json.dumps({**inv_payload, 'method': 'independent', 'implementation_fingerprint': 'independent-impl'}), encoding='utf-8')
+
+        config = {'project': {'source_language': 'ja', 'target_language': 'ko'}}
+        (work / 'game-l10n.json').write_text(json.dumps(config), encoding='utf-8')
+        inv_state = save_inventory_attestation(work, primary_inv, independent_inv)
+
+        reviewed_path = work / 'reviewed.json'
+        target_text = '\ud569\uc131 \ub300\uc0c1'
+        res = TranslationResult(
+            segment_id=seg.id,
+            source=seg.source,
+            text=target_text,
+            status=reviewed_status,
+            candidate_generation=1,
+            candidate_digest=stable_hash(target_text),
+            acceptance_authority='user_policy' if user_accepted else ('reviewer' if reviewed_status == 'reviewed' else None),
+            attempts=[AttemptRecord(stage='review', provider='synthetic', model='synthetic', status='approved', candidate_generation=1)] if reviewed_status == 'reviewed' else [],
+            metadata={'delivery_inclusion_authority': 'user'} if user_accepted else {},
+        )
+        write_results(reviewed_path, [res])
+        if reviewed_status == 'accepted_unreviewed':
+            update_failure_queue(work, [seg], [res], inventory_fingerprint=inv_state['primary_fingerprint'])
+        completion = completion_attestation(
+            [seg], [res], inventory_segments=[seg], inventory=inv_state, runtime={},
+            review_required=True, target_language='ko', language_binding=language_binding(work, config),
+            user_accepted_delivery=user_accepted,
+        )
+        reviewed_bytes = reviewed_path.read_bytes()
+        completion['result_artifact'] = {
+            'path': str(reviewed_path.resolve()),
+            'sha256': file_digest(reviewed_path),
+            'size': len(reviewed_bytes),
+        }
+        (work / '.game-l10n/completion-attestation.json').write_text(json.dumps(completion), encoding='utf-8')
+        (work / 'sources.json').write_text(json.dumps({'files': [{'file': rel, 'sha256': file_digest(dll_path)}]}), encoding='utf-8')
+        request_path = work / 'request.json'
+        request_path.write_text(json.dumps({
+            'game_root': str(game),
+            'segments_path': 'segments.json',
+            'reviewed_path': 'reviewed.json',
+            'source_manifest_path': 'sources.json',
+        }), encoding='utf-8')
+        return work, game, request_path, reviewed_path, inv_state
+
+    def test_pack_binds_core_completion_and_records_verified_pack_artifact(self):
+        import unity_inventory
+        from game_l10n.errors import ToolExecutionError
+        from game_l10n.tooling import cached_tool_state
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            work, _game, request_path, reviewed_path, _inv = self._parr0t_workspace_pack_fixture(root)
+            output = work / 'built'
+            with patch.dict('os.environ', GAME_L10N_STAGE='pack'), patch.object(unity_inventory, 'require_prepared', return_value=(work, {})):
+                result = unity_inventory.build_payload(request_path, output)
+            self.assertEqual(result['status'], 'payload_ready')
+            self.assertEqual(cached_tool_state(work, 'pack')['status'], 'valid')
+
+            # Tampering completion attestation blocks pack via _require_pack_input_binding.
+            (work / '.game-l10n/completion-attestation.json').unlink()
+            output2 = work / 'built2'
+            with patch.dict('os.environ', GAME_L10N_STAGE='pack'), patch.object(unity_inventory, 'require_prepared', return_value=(work, {})):
+                with self.assertRaises(ToolExecutionError):
+                    unity_inventory.build_payload(request_path, output2)
+            self.assertFalse(output2.exists())
+
+    def test_pack_rejects_font_path_escaping_workspace(self):
+        import unity_inventory
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            work, game = root / 'work', root / 'synthetic'
+            work.mkdir(parents=True)
+            game.mkdir()
+            outside_font = root / 'synthetic_outside.ttf'
+            outside_font.write_bytes(b'SYNTHETIC_FONT')
+            target_file = game / 'Synthetic_Data/resources.assets'
+            target_file.parent.mkdir(parents=True)
+            target_file.write_bytes(b'SYNTHETIC_ASSETS')
+            rel = target_file.relative_to(game).as_posix()
+            (work / 'segments.json').write_text(json.dumps([]), encoding='utf-8')
+            (work / 'reviewed.json').write_text(json.dumps([]), encoding='utf-8')
+            (work / 'sources.json').write_text(json.dumps({'files': [{'file': rel, 'sha256': file_digest(target_file)}]}), encoding='utf-8')
+            for key, spec in [
+                ('tmp_dynamic_fallbacks', {'file': rel, 'font_path': '../synthetic_outside.ttf', 'expected_sha256': file_digest(outside_font),
+                                           'target_font_key': [None, 1], 'template_keys': [[None, 1]], 'names': ['Synth'], 'label': 'LBL'}),
+                ('legacy_font_replacements', {'file': rel, 'font_path': str(outside_font), 'expected_sha256': file_digest(outside_font),
+                                              'font_key': [None, 1], 'names': ['Synth']}),
+            ]:
+                with self.subTest(key=key):
+                    (work / 'request.json').write_text(json.dumps({
+                        'game_root': str(game), 'segments_path': 'segments.json',
+                        'reviewed_path': 'reviewed.json', 'source_manifest_path': 'sources.json',
+                        key: [spec],
+                    }), encoding='utf-8')
+                    output = work / ('out_' + key)
+                    with patch.dict('os.environ', GAME_L10N_STAGE='pack'), patch.object(unity_inventory, 'require_prepared', return_value=(work, {})):
+                        with self.assertRaisesRegex(ValueError, 'SDK_FONT_PATH_OUTSIDE_WORKSPACE'):
+                            unity_inventory.build_payload(work / 'request.json', output)
+                    self.assertFalse(output.exists())
+
+    def test_pack_requires_core_authorization_for_accepted_unreviewed(self):
+        import unity_inventory
+        import unity_textasset
+        from game_l10n.tooling import cached_tool_state
+
+        # Direct call without workspace rejects accepted_unreviewed.
+        with self.assertRaisesRegex(ValueError, 'ACCEPTED_UNREVIEWED_AUTHORIZATION_REQUIRED'):
+            unity_textasset._validated_translations(
+                [{'id': 's1', 'order': 0, 'source': 'SOURCE'}],
+                [{'segment_id': 's1', 'source': 'SOURCE', 'text': 'TARGET', 'status': 'accepted_unreviewed'}],
+            )
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            # Unauthorized (user_accepted=False) must reject.
+            work_bad, _g, req_bad, _rev_bad, _inv_bad = self._parr0t_workspace_pack_fixture(
+                root / 'bad', reviewed_status='accepted_unreviewed', user_accepted=False,
+            )
+            with patch.dict('os.environ', GAME_L10N_STAGE='pack'), patch.object(unity_inventory, 'require_prepared', return_value=(work_bad, {})):
+                with self.assertRaisesRegex(ValueError, 'ACCEPTED_UNREVIEWED_DELIVERY_NOT_AUTHORIZED'):
+                    unity_inventory.build_payload(req_bad, work_bad / 'built')
+
+            # Authorized with failure-queue.json + require_incomplete_artifact + user_accepted_delivery succeeds.
+            work_ok, _g2, req_ok, _rev_ok, _inv_ok = self._parr0t_workspace_pack_fixture(
+                root / 'ok', reviewed_status='accepted_unreviewed', user_accepted=True,
+            )
+            out_ok = work_ok / 'built'
+            with patch.dict('os.environ', GAME_L10N_STAGE='pack'), patch.object(unity_inventory, 'require_prepared', return_value=(work_ok, {})):
+                result = unity_inventory.build_payload(req_ok, out_ok)
+            self.assertEqual(result['status'], 'payload_ready')
+            self.assertEqual(cached_tool_state(work_ok, 'pack')['status'], 'valid')
+
+            # Missing failure-queue.json rejects even when completion exists.
+            (work_ok / '.game-l10n/failure-queue.json').unlink()
+            with patch.dict('os.environ', GAME_L10N_STAGE='pack'), patch.object(unity_inventory, 'require_prepared', return_value=(work_ok, {})):
+                with self.assertRaisesRegex(ValueError, 'No resumable failure queue exists'):
+                    unity_inventory.build_payload(req_ok, work_ok / 'built_no_fq')
 
 
 if __name__ == "__main__":

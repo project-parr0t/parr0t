@@ -35,11 +35,7 @@ def _unitypy_version():
         version = importlib.metadata.version('UnityPy')
     except importlib.metadata.PackageNotFoundError as exc:
         raise FormatError('UNITYPY_DEPENDENCY_UNAVAILABLE') from exc
-    parts = []
-    for piece in version.split('.')[:3]:
-        digits = ''.join(ch for ch in piece if ch.isdigit())
-        parts.append(int(digits) if digits else 0)
-    if tuple(parts) < (1, 23, 0):
+    if version.strip() != '1.25.4':
         raise FormatError('UNITYPY_VERSION_NOT_BOUND')
     return version
 
@@ -631,8 +627,10 @@ def _table_strings(text):
         except (ValueError, RecursionError):
             pass
     # INI requires an explicit section. Duplicate keys retain physical entry index.
-    result, section, offset, index = [], None, 0, 0
-    for line in text.splitlines(keepends=True):
+    base = 1 if text.startswith('\ufeff') else 0
+    ini_text = text[base:]
+    result, section, offset, index = [], None, base, 0
+    for line in ini_text.splitlines(keepends=True):
         body = line.rstrip('\r\n')
         stripped = body.strip()
         if stripped.startswith('[') and stripped.endswith(']'):
@@ -1084,6 +1082,10 @@ def _replace_tables(source, rows):
             target = json.dumps(target, ensure_ascii=False)
         elif '\n' in target or '\r' in target:
             raise FormatError('TEXTASSET_INI_MULTILINE_UNSUPPORTED')
+        elif (entry['parser'] == 'managed_text' and target
+              and entry['char_start'] == entry['char_end']
+              and entry['char_start'] > 0 and source[entry['char_start'] - 1] == ':'):
+            target = ' ' + target
         changes.append((entry['char_start'], entry['char_end'], target))
     for start, end, target in sorted(changes, reverse=True):
         source = source[:start] + target + source[end:]
