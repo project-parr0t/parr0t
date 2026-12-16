@@ -20,7 +20,7 @@ DEFAULT_PROTECTED_PATTERNS = (
     # No space flag: "50% off" is prose, not "% o". Add "% d" per project if an engine uses it.
     r"%(?:\d+\$)?[-+#0']*\d*(?:\.\d+)?[diouxXeEfFgGcrsa%]",
     # Commit quoted attributes so an unterminated tag cannot explore exponentially many parses.
-    r'''<\/?[A-Za-z](?>=\s*(?:"[^"]*"|'[^']*')|[^>])*?>''',
+    r'''<\/?[A-Za-z](?>=\s*(?:"[^"]*"|'[^']*')|[^<>])*?>''',
     # One alternation so "\nWord" yields only "\n" and no escape is counted twice.
     r"\\(?:[A-Za-z]+\[[^\]]*\]|[nrt]|[A-Za-z]+)",
     r"\$[A-Za-z_][A-Za-z0-9_]*",
@@ -390,12 +390,16 @@ def validate_integrity(
     *,
     extra_patterns: list[str] | None = None,
     max_length_ratio: float = 4.0,
+    default_source_language: str = "",
 ) -> list[ValidationIssue]:
     issues: list[ValidationIssue] = []
     try:
         localization_authority_contract(segment.metadata)
         applicable_glossary = applicable_glossary_entries(
-            glossary, segment.source, segment=segment
+            glossary,
+            segment.source,
+            segment=segment,
+            default_source_language=default_source_language,
         )
     except ValueError as exc:
         issues.append(
@@ -413,7 +417,7 @@ def validate_integrity(
         exact_nonprinting_source
         or (candidate == "" and empty_target_allowed(segment))
     ):
-        return [ValidationIssue("empty", "Translation is empty")]
+        return [*issues, ValidationIssue("empty", "Translation is empty")]
 
     source_tokens = protected_tokens(segment.source, extra_patterns)
     candidate_tokens = protected_tokens(candidate, extra_patterns)

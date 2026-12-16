@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import secrets
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -11,6 +13,7 @@ from .errors import RuntimeApprovalError
 from .filesystem_package import validate_filesystem_package
 from .privacy import is_within
 from .steam import SteamPackageError, validate_steam_package
+from .store import exclusive_file_lock
 from .workspace import load_config
 
 
@@ -179,37 +182,60 @@ def require_runtime_approval(
     approval = approval_path.resolve()
     if not approval.is_file() or not is_within(approval, approval_root):
         raise RuntimeApprovalError("E_RUNTIME_APPROVAL_INVALID_PATH")
-    payload = json.loads(approval.read_text(encoding="utf-8-sig"))
-    if payload.get("schema") != SCHEMA or not isinstance(payload.get("one_shot"), bool):
-        raise RuntimeApprovalError("E_RUNTIME_APPROVAL_SCHEMA")
-    if payload.get("authorization_source") != "explicit_user_instruction":
-        raise RuntimeApprovalError("E_RUNTIME_APPROVAL_SOURCE")
-    if payload.get("consumed_at_utc") is not None:
-        raise RuntimeApprovalError("E_RUNTIME_APPROVAL_CONSUMED")
-    if payload.get("action") != action:
-        raise RuntimeApprovalError("E_RUNTIME_APPROVAL_ACTION_MISMATCH")
-    if _parse_timestamp(payload.get("expires_at_utc"), field="expiry") <= _utc_now():
-        raise RuntimeApprovalError("E_RUNTIME_APPROVAL_EXPIRED")
-    target = _normalize_target(work_dir, target_path)
-    executable = _normalize_executable(action, target, executable_path)
-    if Path(str(payload.get("target", ""))).resolve() != target:
-        raise RuntimeApprovalError("E_RUNTIME_APPROVAL_TARGET_MISMATCH")
-    expected_executable = str(executable) if executable else None
-    if payload.get("executable") != expected_executable:
-        raise RuntimeApprovalError("E_RUNTIME_APPROVAL_EXECUTABLE_MISMATCH")
-    artifact = artifact_path.resolve()
-    if not is_within(artifact, work_dir):
-        raise RuntimeApprovalError("E_RUNTIME_ARTIFACT_OUTSIDE_WORKSPACE")
-    current_artifact = _artifact_descriptor(artifact)
-    recorded_artifact = payload.get("artifact")
-    if not isinstance(recorded_artifact, dict):
-        raise RuntimeApprovalError("E_RUNTIME_APPROVAL_ARTIFACT_INVALID")
-    for field in ("path", "kind", "sha256", "fingerprint", "installer_sha256"):
-        if recorded_artifact.get(field) != current_artifact.get(field):
-            raise RuntimeApprovalError("E_RUNTIME_APPROVAL_ARTIFACT_MISMATCH")
-    if consume and payload["one_shot"]:
-        payload["consumed_at_utc"] = _timestamp(_utc_now())
-        temporary = approval.with_suffix(".tmp")
-        temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        temporary.replace(approval)
-    return payload
+    def _validate_and_maybe_consume() -> dict[str, Any]:
+        payload = json.loads(approval.read_text(encoding="utf-8-sig"))
+        if payload.get("schema") != SCHEMA or not isinstance(payload.get("one_shot"), bool):
+            raise RuntimeApprovalError("E_RUNTIME_APPROVAL_SCHEMA")
+        if payload.get("authorization_source") != "explicit_user_instruction":
+            raise RuntimeApprovalError("E_RUNTIME_APPROVAL_SOURCE")
+        if payload.get("consumed_at_utc") is not None:
+            raise RuntimeApprovalError("E_RUNTIME_APPROVAL_CONSUMED")
+        if payload.get("action") != action:
+            raise RuntimeApprovalError("E_RUNTIME_APPROVAL_ACTION_MISMATCH")
+        if _parse_timestamp(payload.get("expires_at_utc"), field="expiry") <= _utc_now():
+            raise RuntimeApprovalError("E_RUNTIME_APPROVAL_EXPIRED")
+        target = _normalize_target(work_dir, target_path)
+        executable = _normalize_executable(action, target, executable_path)
+        if Path(str(payload.get("target", ""))).resolve() != target:
+            raise RuntimeApprovalError("E_RUNTIME_APPROVAL_TARGET_MISMATCH")
+        expected_executable = str(executable) if executable else None
+        if payload.get("executable") != expected_executable:
+            raise RuntimeApprovalError("E_RUNTIME_APPROVAL_EXECUTABLE_MISMATCH")
+        artifact = artifact_path.resolve()
+        if not is_within(artifact, work_dir):
+            raise RuntimeApprovalError("E_RUNTIME_ARTIFACT_OUTSIDE_WORKSPACE")
+        current_artifact = _artifact_descriptor(artifact)
+        recorded_artifact = payload.get("artifact")
+        if not isinstance(recorded_artifact, dict):
+            raise RuntimeApprovalError("E_RUNTIME_APPROVAL_ARTIFACT_INVALID")
+        for field in ("path", "kind", "sha256", "fingerprint", "installer_sha256"):
+            if recorded_artifact.get(field) != current_artifact.get(field):
+                raise RuntimeApprovalError("E_RUNTIME_APPROVAL_ARTIFACT_MISMATCH")
+        if consume and payload["one_shot"]:
+            payload["consumed_at_utc"] = _timestamp(_utc_now())
+            temporary = approval.with_name(
+                f".{approval.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+            )
+            temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            try:
+                for attempt in range(8):
+                    try:
+                        temporary.replace(approval)
+                        break
+                    except PermissionError:
+                        if attempt == 7:
+                            raise
+                        time.sleep(0.02 * (attempt + 1))
+            finally:
+                if temporary.exists():
+                    try:
+                        temporary.unlink()
+                    except OSError:
+                        pass
+        return payload
+
+    if consume:
+        lock_path = approval.with_name(f"{approval.name}.lock")
+        with exclusive_file_lock(lock_path, issue_code="E_RUNTIME_APPROVAL_BUSY"):
+            return _validate_and_maybe_consume()
+    return _validate_and_maybe_consume()

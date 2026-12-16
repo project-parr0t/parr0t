@@ -131,3 +131,16 @@ class SDKPromotionPreflightTests(unittest.TestCase):
             verify_sdk_promotion_commit(self.root, self.branch, "main", working_tree=True)
         with self.assertRaisesRegex(ConfigurationError, "full commit hash"):
             self.preflight(expected_main="main")
+
+    def test_commit_mode_checks_entire_branch_diff_and_windows_case_collisions(self) -> None:
+        (self.root / "core.txt").write_text("sneaky earlier edit\n", encoding="utf-8")
+        self.git("add", "core.txt")
+        self.git("commit", "-m", "Sneaky core commit")
+        (self.root / "adapter.py").write_text("# clean follow-up commit\n", encoding="utf-8")
+        self.git("add", "adapter.py")
+        self.git("commit", "-m", "SDK commit")
+        with self.assertRaisesRegex(ConfigurationError, "CORE_PATH"):
+            verify_sdk_promotion_commit(self.root, self.branch, expected_main=self.base)
+
+        with self.assertRaisesRegex(ConfigurationError, "CORE_PATH"):
+            self.preflight(planned_paths=["CORE.TXT"])

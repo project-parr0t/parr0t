@@ -238,7 +238,8 @@ def _run_native_broker(work_dir: Path, relay_path: Path, *, poll_seconds: float 
                     wave=int(relay.get("wave", 1)),
                     findings_required=findings_req,
                 )
-                sidecar_path = relay_path.with_name(f"{relay_path.stem}-worker-contract.json")
+                sidecar_dir = work_dir / ".game-l10n" / "native" / "tasks"
+                sidecar_path = sidecar_dir / f"{relay_path.stem}-worker-contract.json"
                 _write(sidecar_path, sidecar)
                 payload_out["worker_contract_path"] = sidecar_path.relative_to(work_dir).as_posix()
                 payload_out["context_readiness"] = readiness
@@ -278,10 +279,7 @@ def _run_native_broker(work_dir: Path, relay_path: Path, *, poll_seconds: float 
             _validate_manifest_task_file(manifest_path, manifest, bound)
         # Existing immutable manifests can have a wider wave than this host.
         # Admit bounded groups without rewriting tasks or aggregating early.
-        width = max(
-            probe["max_workers"],
-            effective_model_limit(work_dir, contract["model"], default=probe["max_workers"]),
-        )
+        width = effective_model_limit(work_dir, contract["model"], default=probe["max_workers"])
         groups = [contract["tasks"][offset:offset + width] for offset in range(0, len(contract["tasks"]), width)]
     else:
         from .data_plane_task import _load_bound_data_plane_relay
@@ -336,9 +334,8 @@ def _run_native_broker(work_dir: Path, relay_path: Path, *, poll_seconds: float 
                               "slot": int(task[7:]) if task.startswith("worker-") else None,
                               "finalizer": task == "finalizer"})
             state_path = state_dir / f"group-{index}.json"
-            max_group_width = max(
-                probe["max_workers"],
-                effective_model_limit(work_dir, contract["model"], default=probe["max_workers"]),
+            max_group_width = effective_model_limit(
+                work_dir, contract["model"], default=probe["max_workers"]
             )
             if not state_path.is_file() and len(group) > max_group_width:
                 return {"status": "pending", "issue_codes": ["E_NATIVE_HOST_CAPACITY_UNAVAILABLE"]}

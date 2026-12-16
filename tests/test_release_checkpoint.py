@@ -348,6 +348,19 @@ class ReleaseCheckpointTests(unittest.TestCase):
             checkpoint, _ = generate_local_release_integrity(root, inventory, [row], **arguments)
             self.assertEqual(checkpoint["entries"][0]["status"], "source_preserved")
 
+    def test_source_preserved_rows_skip_glossary_mismatch_rejection(self) -> None:
+        from game_l10n.models import GlossaryEntry
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            inventory, row, arguments = self._generation_fixture(root)
+            row.status = "source_preserved"
+            row.text = row.source
+            arguments["allow_incomplete_artifact"] = True
+            arguments["glossary"] = [GlossaryEntry(source="{name}", target="{changed}")]
+            checkpoint, _ = generate_local_release_integrity(root, inventory, [row], **arguments)
+            self.assertEqual(checkpoint["entries"][0]["status"], "source_preserved")
+
 
 if __name__ == "__main__":
     unittest.main()

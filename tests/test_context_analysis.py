@@ -803,6 +803,9 @@ class ContextAnalysisTests(unittest.TestCase):
             "file": "scenes/intro.txt",
             "ui_slot_role": "label",
             "storage_role": "display_only",
+            "display_scope": "statically_reachable",
+            "json_pointer": "/0/list/0/parameters/0",
+            "order": 1,
             "display_scope_evidence": {"kind": "positive_display_binding", "blob": "Z" * 8000},
             "display_binding_id": "b" * 64,
             "inventory_comparison_key": "k" * 64,
@@ -826,9 +829,12 @@ class ContextAnalysisTests(unittest.TestCase):
         self.assertEqual(compacted["render_application"], {"sink_kind": "ui_label"})
         for dropped in (
             "display_scope_evidence",
+            "display_scope",
             "display_binding_id",
             "inventory_comparison_key",
             "source_root_index",
+            "json_pointer",
+            "order",
             "display_projection_of",
             "parr0t_focused_context",
             "parr0t_context_fragment_id",
@@ -850,6 +856,16 @@ class ContextAnalysisTests(unittest.TestCase):
         self.assertNotIn("inventory_comparison_key", wire_meta)
         self.assertEqual(wire_meta["file"], "scenes/intro.txt")
         self.assertEqual(wire_meta["render_application"], {"sink_kind": "ui_label"})
+
+    def test_context_prompt_distinguishes_baseline_from_pragmatic_uncertainty(self) -> None:
+        from game_l10n.context_analysis import _BASE_SYSTEM_PROMPT, SYSTEM_PROMPT
+
+        for prompt in (_BASE_SYSTEM_PROMPT, SYSTEM_PROMPT):
+            self.assertIn("confidence=medium", prompt)
+            self.assertIn("register_shift=baseline", prompt)
+            self.assertIn("consistency_status=stable", prompt)
+            self.assertIn("genuine pragmatic ambiguity", prompt)
+
 
 if __name__ == "__main__":
     unittest.main()
