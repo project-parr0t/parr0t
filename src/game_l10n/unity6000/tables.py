@@ -41,7 +41,7 @@ def rewrite(script, changes):
         locations.add((row, column))
         if cell(script, row, column) != change["source"]:
             fail("TABLE_SOURCE_MISMATCH")
-        validate_text(change["source"], change["target"])
+        validate_text(change["source"], change["target"], segment=change if "id" in change else None)
         if any(c in change["target"] for c in "\r\n"):
             fail("TABLE_MULTILINE_UNSUPPORTED")
         parsed[row][0][column] = change["target"]

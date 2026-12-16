@@ -42,8 +42,49 @@ def read_results(path):
     return rows
 
 
+def _require_incomplete_or_unreviewed_gate(workspace, result_path, statuses):
+    if workspace is None:
+        fail("INCOMPLETE_ARTIFACT_AUTHORIZATION_REQUIRED")
+    work_dir = Path(workspace).resolve()
+    queue_path = work_dir / ".game-l10n" / "failure-queue.json"
+    inventory_path = work_dir / ".game-l10n" / "inventory-attestation.json"
+    if not inventory_path.is_file():
+        fail("INCOMPLETE_ARTIFACT_AUTHORIZATION_REQUIRED")
+    inventory_attestation = read_json(inventory_path)
+    if not isinstance(inventory_attestation, dict) or not inventory_attestation.get("primary_fingerprint"):
+        fail("INCOMPLETE_ARTIFACT_AUTHORIZATION_REQUIRED")
+    if queue_path.is_file():
+        queue = read_json(queue_path)
+        if (
+            not isinstance(queue, dict)
+            or queue.get("schema") != "parr0t.failure-queue.v2"
+            or queue.get("paused") is True
+            or queue.get("status") == "paused"
+            or type(queue.get("pending_count")) is not int
+            or queue["pending_count"] != 0
+            or not isinstance(queue.get("entries"), list)
+            or queue["entries"]
+            or type(queue.get("terminal_count", 0)) is not int
+            or not isinstance(queue.get("terminal_entries", []), list)
+            or len(queue.get("terminal_entries", [])) != queue.get("terminal_count", 0)
+            or (
+                queue.get("terminal_count", 0) > 0
+                and queue.get("inventory_fingerprint") != inventory_attestation.get("primary_fingerprint")
+            )
+        ):
+            fail("FAILURE_QUEUE_PENDING")
+    elif "accepted_unreviewed" in statuses:
+        fail("FAILURE_QUEUE_REQUIRED")
+    from ..errors import GameL10nError
+    from ..tooling import require_incomplete_artifact
+    try:
+        require_incomplete_artifact(work_dir, inventory_attestation, result_path=result_path)
+    except GameL10nError:
+        fail("INCOMPLETE_ARTIFACT_AUTHORIZATION_REQUIRED")
+
+
 @categorical
-def payload(root, inventory, selection, result_path, schemas, overlays=()):
+def payload(root, inventory, selection, result_path, schemas, overlays=(), *, workspace=None):
     validate_inventory(inventory, root, schemas)
     selected = selected_records(inventory, selection)
     records = {r["id"]: r for r in selected}
@@ -52,18 +93,23 @@ def payload(root, inventory, selection, result_path, schemas, overlays=()):
     if any(not isinstance(i, str) for i in ids) or len(set(ids)) != len(ids) or set(ids) != set(records):
         fail("RESULT_TARGET_SET_MISMATCH")
     grouped = defaultdict(list)
+    statuses = set()
     for result, identifier in zip(results, ids):
         record = records[identifier]
         if result.get("source") != record["source"]:
             fail("RESULT_SOURCE_MISMATCH")
-        if result.get("status") not in {"reviewed", "translated", "source_preserved", "accepted_unreviewed"}:
+        status = result.get("status")
+        if status not in {"reviewed", "translated", "source_preserved", "accepted_unreviewed"}:
             fail("RESULT_STATUS_INVALID")
+        statuses.add(status)
         target = result.get("text")
-        validate_text(record["source"], target)
-        if result["status"] == "source_preserved" and target != record["source"]:
+        validate_text(record["source"], target, segment=record)
+        if status == "source_preserved" and target != record["source"]:
             fail("PRESERVED_RESULT_CHANGED")
         if target != record["source"]:
             grouped[record["file"]].append({**record, "target": target})
+    if statuses & {"translated", "accepted_unreviewed"}:
+        _require_incomplete_or_unreviewed_gate(workspace, result_path, statuses)
     overlay_map = {}
     for overlay in overlays:
         if not isinstance(overlay, dict) or overlay.get("file") not in inventory["files"] or overlay["file"] in overlay_map:
@@ -92,7 +138,7 @@ def payload(root, inventory, selection, result_path, schemas, overlays=()):
 
 def prepare(root, inventory, selection, results, schemas, overlays, output, *, workspace):
     output = output_path(workspace, output, [root], Path(__file__).resolve().parents[3])
-    outputs = payload(root, inventory, selection, results, schemas, overlays)
+    outputs = payload(root, inventory, selection, results, schemas, overlays, workspace=workspace)
     if output.exists():
         fail("OUTPUT_COLLISION")
     output.mkdir(parents=True)
@@ -110,11 +156,11 @@ def prepare(root, inventory, selection, results, schemas, overlays, output, *, w
 
 
 @categorical
-def verify_prepared(root, prepared, results, schemas):
+def verify_prepared(root, prepared, results, schemas, *, workspace=None):
     receipt = read_json(prepared / "prepared.json")
     if not isinstance(receipt, dict) or receipt.get("schema") != "parr0t.unity6000.prepared.v1" or receipt.get("result_sha256") != sha(results.read_bytes()) or receipt.get("schema_cache") != schemas.fingerprint:
         fail("PREPARED_BINDING_STALE")
-    outputs = payload(root, receipt["inventory"], receipt["selection"], results, schemas, receipt["overlays"])
+    outputs = payload(root, receipt["inventory"], receipt["selection"], results, schemas, receipt["overlays"], workspace=workspace)
     expected = []
     for index, (relative, (before, after)) in enumerate(outputs.items()):
         member = f"payload/{index}.bin"

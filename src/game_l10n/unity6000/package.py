@@ -50,6 +50,25 @@ def pack(outputs, output, *, result_sha256, inventory_fingerprint, workspace, so
     return manifest
 
 
+def _read_member(archive, name, remaining):
+    limit = MAX_MEMBER
+    chunks = []
+    size = 0
+    with archive.open(name, "r") as stream:
+        while True:
+            step = min(1024 * 1024, limit - size + 1)
+            chunk = stream.read(step)
+            if not chunk:
+                break
+            size += len(chunk)
+            if size > limit:
+                fail("ARCHIVE_MEMBERS_INVALID")
+            if size > remaining:
+                fail("ARCHIVE_SIZE_UNSUPPORTED")
+            chunks.append(chunk)
+    return b"".join(chunks), remaining - size
+
+
 def verify(archive_path, root, *, result_sha256=None, inventory_fingerprint=None):
     try:
         with zipfile.ZipFile(archive_path) as archive:
@@ -59,7 +78,9 @@ def verify(archive_path, root, *, result_sha256=None, inventory_fingerprint=None
                 fail("ARCHIVE_MEMBERS_INVALID")
             if sum(i.file_size for i in infos) > 4 * MAX_MEMBER:
                 fail("ARCHIVE_SIZE_UNSUPPORTED")
-            manifest = json.loads(archive.read("manifest.json"))
+            remaining = 4 * MAX_MEMBER
+            manifest_bytes, remaining = _read_member(archive, "manifest.json", remaining)
+            manifest = json.loads(manifest_bytes)
             if manifest.get("schema") != PACK_SCHEMA or manifest.get("engine") != "unity" or manifest.get("series") != "6000.0" or manifest.get("backend") != "mono" or manifest.get("runtime_executed") is not False:
                 fail("PACK_IDENTITY_INVALID")
             if result_sha256 is not None and manifest.get("result_sha256") != result_sha256:
@@ -81,7 +102,8 @@ def verify(archive_path, root, *, result_sha256=None, inventory_fingerprint=None
                     fail("DELTA_BOUNDS_INVALID")
                 old_name, new_name = f"delta/{index}.before", f"delta/{index}.after"
                 expected.update((old_name, new_name))
-                old, new = archive.read(old_name), archive.read(new_name)
+                old, remaining = _read_member(archive, old_name, remaining)
+                new, remaining = _read_member(archive, new_name, remaining)
                 before = source_file(root, entry["path"]).read_bytes()
                 if len(before) != entry["before_size"] or sha(before) != entry["before_sha256"] or before[prefix:len(before) - suffix if suffix else len(before)] != old:
                     fail("DELTA_SOURCE_STALE")

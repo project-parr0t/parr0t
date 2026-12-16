@@ -9,6 +9,30 @@ from .contracts import PROTECTED, categorical, digest, fail, leaves, relative_pa
 
 INVENTORY_SCHEMA = "parr0t.unity6000.inventory.v1"
 VERSION = re.compile(rb"(?:6000|20\d\d)\.\d+\.\d+[abfp]\d+")
+VERSION_TEXT = re.compile(r"(?:6000|20\d\d)\.\d+\.\d+[abfp]\d+")
+LEVEL_FILE = re.compile(r"level\d+")
+STREAM_SUFFIXES = {".ress", ".resource"}
+BUNDLE_MAGIC = (b"UnityFS\0", b"UnityWeb\0", b"UnityRaw\0")
+
+
+def _header_version(path):
+    with path.open("rb") as handle:
+        head = handle.read(4096)
+    if head.startswith(BUNDLE_MAGIC):
+        from UnityPy.streams import EndianBinaryReader
+        reader = EndianBinaryReader(head, endian=">")
+        reader.read_string_to_null()
+        reader.read_u_int()
+        reader.read_string_to_null()
+        return reader.read_string_to_null()
+    import UnityPy
+    from UnityPy.files import SerializedFile
+    env = UnityPy.Environment()
+    env.load_file(path.read_bytes(), name=path.name)
+    container = env.files.get(path.name)
+    if not isinstance(container, SerializedFile):
+        fail("ENGINE_VERSION_UNSUPPORTED")
+    return str(container.unity_version)
 
 
 def installation(root):
@@ -25,8 +49,16 @@ def installation(root):
     for name in ("globalgamemanagers", "data.unity3d"):
         path = data / name
         if path.is_file():
-            with path.open("rb") as handle:
-                versions.update(m.decode("ascii") for m in VERSION.findall(handle.read(8 * 1024 * 1024)))
+            try:
+                version = _header_version(path)
+            except Exception as exc:
+                from .contracts import AdapterError
+                if isinstance(exc, AdapterError):
+                    raise
+                fail("ENGINE_VERSION_UNSUPPORTED")
+            if not VERSION_TEXT.fullmatch(version):
+                fail("ENGINE_VERSION_UNSUPPORTED")
+            versions.add(version)
     if not versions or any(not v.startswith("6000.0.") for v in versions):
         fail("ENGINE_VERSION_UNSUPPORTED")
     return {"engine": "unity", "series": "6000.0", "backend": "mono", "observed_versions": sorted(versions), "data_root": data.relative_to(root).as_posix()}
@@ -34,16 +66,20 @@ def installation(root):
 
 def asset_paths(root, identity):
     data = root / identity["data_root"]
-    return sorted(p for p in data.rglob("*") if p.is_file() and "Managed" not in p.relative_to(data).parts and (p.suffix.casefold() in {".assets", ".bundle", ".unity3d"} or p.name.startswith("level") or p.name in {"globalgamemanagers", "unity_builtin_extra", "unity default resources"}))
+    return sorted(p for p in data.rglob("*") if p.is_file() and "Managed" not in p.relative_to(data).parts and p.suffix.casefold() not in STREAM_SUFFIXES and (p.suffix.casefold() in {".assets", ".bundle", ".unity3d"} or LEVEL_FILE.fullmatch(p.name) is not None or p.name in {"globalgamemanagers", "unity_builtin_extra", "unity default resources"}))
 
 
 def script_class(obj):
     if obj.type.name != "MonoBehaviour":
         return obj.type.name
     try:
-        return obj.parse_monobehaviour_head().m_Script.deref_parse_as_object().m_ClassName
+        ref = obj.parse_monobehaviour_head().m_Script
+        if not ref.m_PathID:
+            return obj.type.name
+        script = ref.deref_parse_as_object()
+        return getattr(script, "m_ClassName", "") or obj.type.name
     except Exception:
-        fail("SCRIPT_IDENTITY_UNAVAILABLE")
+        return obj.type.name
 
 
 def census(objects):
@@ -112,7 +148,18 @@ def discover(root, schemas, managed_files=(), table_files=()):
             version = str(obj.assets_file.unity_version)
             if not version.startswith("6000.0."):
                 fail("SERIALIZED_VERSION_UNSUPPORTED")
-            tree, _ = assets.tree_of(obj, schemas)
+            tree = None
+            if obj.type.name == "MonoBehaviour" and getattr(obj.serialized_type, "node", None) is None:
+                try:
+                    head = obj.parse_monobehaviour_head()
+                    if not head.m_Script.m_PathID:
+                        from UnityPy.enums import ClassIDType
+                        from UnityPy.helpers.TypeTreeHelper import get_typetree_node
+                        tree = obj.read_typetree(nodes=get_typetree_node(ClassIDType.MonoBehaviour, obj.version), check_read=False)
+                except Exception:
+                    tree = None
+            if tree is None:
+                tree, _ = assets.tree_of(obj, schemas)
             cls = script_class(obj)
             structural.append({"serialized_file": obj.assets_file.name, "path_id": obj.path_id, "class": cls, "tree": tree})
             if obj.type.name not in {"MonoBehaviour", "TextAsset", "TextMesh"}:

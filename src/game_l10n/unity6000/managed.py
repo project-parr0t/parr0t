@@ -23,10 +23,23 @@ def compressed_uint(value):
 
 
 def user_string(value):
-    encoded = value.encode("utf-16-le")
+    encoded = value.encode("utf-16-le", errors="surrogatepass")
     # ECMA-335 II.24.2.4: special flag examines UTF-16 bytes, not codepoints.
     special = any(encoded[i + 1] or encoded[i] in {*range(1, 9), *range(14, 32), 39, 45, 127} for i in range(0, len(encoded), 2))
     return compressed_uint(len(encoded) + 1) + encoded + bytes([bool(special)])
+
+
+def _pe_checksum(data):
+    checksum = 0
+    remainder = len(data) % 4
+    padded = data + (b"\0" * (4 - remainder) if remainder else b"")
+    for offset in range(0, len(padded), 4):
+        checksum += struct.unpack_from("<I", padded, offset)[0]
+        if checksum >= 0x100000000:
+            checksum = (checksum & 0xFFFFFFFF) + (checksum >> 32)
+    checksum = (checksum & 0xFFFF) + (checksum >> 16)
+    checksum = (checksum + (checksum >> 16)) & 0xFFFF
+    return checksum + len(data)
 
 
 def _load(data):
@@ -77,8 +90,8 @@ def discover(data):
                 token = instruction.operand.value
                 if token >> 24 != 0x70:
                     fail("USER_STRING_TOKEN_INVALID")
-                value = pe.net.user_strings.get(token & 0xFFFFFF)
-                if value is None:
+                value = pe.net.user_strings.get(token & 0xFFFFFF, encoding="utf-16-le", errors="surrogatepass")
+                if value is None or value.value is None:
                     fail("USER_STRING_TOKEN_INVALID")
                 records.append({"kind": "managed_literal", "method_token": 0x06000000 | rid, "il_offset": instruction.offset, "source": str(value)})
     return records
@@ -101,10 +114,10 @@ def patch(data, changes):
         if instruction is None or instruction.opcode.name != "ldstr" or data[offset + instruction.offset] != 0x72:
             fail("MANAGED_LOCATION_MISMATCH")
         token = instruction.operand.value
-        value = pe.net.user_strings.get(token & 0xFFFFFF)
-        if token >> 24 != 0x70 or value is None or str(value) != change["source"]:
+        value = pe.net.user_strings.get(token & 0xFFFFFF, encoding="utf-16-le", errors="surrogatepass")
+        if token >> 24 != 0x70 or value is None or value.value is None or str(value) != change["source"]:
             fail("MANAGED_SOURCE_MISMATCH")
-        validate_text(change["source"], change["target"])
+        validate_text(change["source"], change["target"], segment=change if "id" in change else None)
         if change["target"] not in added:
             if len(heap) > 0xFFFFFF:
                 fail("USER_STRING_TOKEN_OVERFLOW")
@@ -151,7 +164,9 @@ def patch(data, changes):
     new_rva = last.VirtualAddress + raw_position - last.PointerToRawData
     struct.pack_into("<II", result, pe.net.struct.get_file_offset() + 8, new_rva, len(new_metadata))
     struct.pack_into("<I", result, pe.OPTIONAL_HEADER.get_field_absolute_offset("SizeOfImage"), align(last.VirtualAddress + virtual_size, pe.OPTIONAL_HEADER.SectionAlignment))
-    struct.pack_into("<I", result, pe.OPTIONAL_HEADER.get_field_absolute_offset("CheckSum"), 0)
+    checksum_offset = pe.OPTIONAL_HEADER.get_field_absolute_offset("CheckSum")
+    struct.pack_into("<I", result, checksum_offset, 0)
+    struct.pack_into("<I", result, checksum_offset, _pe_checksum(bytes(result)))
     patched = bytes(result)
     checked = {(r["method_token"], r["il_offset"]): r["source"] for r in discover(patched)}
     for change in changes:

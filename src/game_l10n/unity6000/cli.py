@@ -5,6 +5,7 @@ from pathlib import Path
 
 from ..control_plane import require_control_plane_entry, require_control_plane_ready
 from ..errors import GameL10nError
+from ..extractor_preparation import require_extractor_preparation
 from ..privacy import require_external_workdir
 from ..tooling import record_verified_pack_artifact
 from ..workspace import load_config, require_sdk_activation
@@ -20,6 +21,7 @@ def context(args):
     require_external_workdir(work, REPOSITORY)
     config = load_config(work)
     activation = require_sdk_activation(work, config, runtime_root=REPOSITORY)
+    require_extractor_preparation(work, config, activation)
     target = activation.get("target", {})
     if target.get("engine") != "unity" or target.get("version") != "6000.0" or target.get("branch") != "sdk-unity-6000.0":
         fail("SDK_IDENTITY_MISMATCH")
@@ -67,7 +69,7 @@ def command(args):
             state = {"status": "prepared", "files": len(receipt["files"]), "artifact": str(output)}
         elif operation == "pack":
             results = input_path(work, args.results)
-            receipt, outputs = workflow.verify_prepared(root, input_path(work, args.prepared), results, schemas)
+            receipt, outputs = workflow.verify_prepared(root, input_path(work, args.prepared), results, schemas, workspace=work)
             output = output_path(work, args.output, roots, REPOSITORY)
             package.pack(outputs, output, result_sha256=sha(results.read_bytes()), inventory_fingerprint=receipt["inventory"]["fingerprint"], workspace=work, source_root=root)
             verified = package.verify(output, root, result_sha256=sha(results.read_bytes()), inventory_fingerprint=receipt["inventory"]["fingerprint"])
@@ -82,7 +84,7 @@ def command(args):
         return 0
     except GameL10nError as exc:
         code = str(exc).split(":", 1)[0]
-        if code not in {"E_CONTROL_PLANE_ROTATION_REQUIRED", "E_CONTROL_PLANE_ENTRY_REQUIRED", "E_CONTROL_PLANE_STATE", "E_CONTROL_PLANE_ENTRY_STATE"}:
+        if code not in {"E_CONTROL_PLANE_ROTATION_REQUIRED", "E_CONTROL_PLANE_ENTRY_REQUIRED", "E_CONTROL_PLANE_STATE", "E_CONTROL_PLANE_ENTRY_STATE", "E_EXTRACTOR_PREPARATION_PENDING"}:
             code = "U6000_CONFIGURATION_INVALID"
         print(json.dumps({"status": "blocked", "issue_code": code}))
         return 2

@@ -86,18 +86,55 @@ def output_path(workspace, value, sources=(), repository=None):
 
 
 PROTECTED = {"m_Name", "m_AssemblyName", "m_ClassName", "m_Namespace", "m_SourceFontFileGUID", "m_EditorClassIdentifier", "m_MethodName", "m_TargetAssemblyTypeName", "m_TypeName", "m_ObjectArgumentAssemblyTypeName", "m_ShaderKeywords", "m_ValidKeywords", "m_InvalidKeywords"}
-ORDERED_TOKENS = re.compile(r"<[^>\n]*>|\\[A-Za-z]+(?:\[[^\]]*\])?|\r\n|\r|\n|[\x00-\x08\x0b\x0c\x0e-\x1f]")
+CONTROL_TOKENS = re.compile(r"\r\n|\r|\n|[\x00-\x08\x0b\x0c\x0e-\x1f]")
 
 
-def validate_text(source, target):
+def _markup_structure(text, paired):
+    from ..validators import _MARKUP_TAG
+    stack = [[]]
+    for match in _MARKUP_TAG.finditer(text):
+        closing, name, self_closing = match[1], match[2].casefold(), match[3]
+        if self_closing or name not in paired:
+            continue
+        if not closing:
+            node = (match.group(0), [])
+            stack[-1].append(node)
+            stack.append(node[1])
+        elif len(stack) > 1:
+            children = stack.pop()
+            parent = stack[-1]
+            tag, _ = parent.pop()
+            parent.append((tag, tuple(sorted(children))))
+    while len(stack) > 1:
+        children = stack.pop()
+        parent = stack[-1]
+        tag, _ = parent.pop()
+        parent.append((tag, tuple(sorted(children))))
+    return tuple(sorted(stack[0]))
+
+
+def validate_text(source, target, segment=None):
     if not isinstance(source, str) or not isinstance(target, str):
         fail("TEXT_TYPE_INVALID")
-    from ..validators import protected_tokens
-    if source.strip() and not target.strip():
+    from ..models import Segment
+    from ..validators import _markup_nesting_ok, _paired_tag_names, empty_target_allowed, protected_tokens
+    segment_obj = None
+    if isinstance(segment, Segment):
+        segment_obj = segment
+    elif isinstance(segment, dict) and isinstance(segment.get("id"), str):
+        metadata = segment.get("metadata") if isinstance(segment.get("metadata"), dict) else {}
+        segment_obj = Segment(segment["id"], source, metadata=metadata)
+    exact_nonprinting = not source.strip() and target == source
+    allowed_empty = target == "" and segment_obj is not None and empty_target_allowed(segment_obj)
+    if not target.strip() and not (exact_nonprinting or allowed_empty):
         fail("EMPTY_REPLACEMENT")
     extra = [r"\{[^{}\r\n]*\}", r"\{\{|\}\}"]
-    if protected_tokens(source, extra) != protected_tokens(target, extra) or ORDERED_TOKENS.findall(source) != ORDERED_TOKENS.findall(target):
+    if protected_tokens(source, extra) != protected_tokens(target, extra) or Counter(CONTROL_TOKENS.findall(source)) != Counter(CONTROL_TOKENS.findall(target)):
         fail("PROTECTED_TOKEN_CHANGED")
+    paired = _paired_tag_names(source)
+    if paired and _markup_nesting_ok(source, paired):
+        if not _markup_nesting_ok(target, paired) or _markup_structure(source, paired) != _markup_structure(target, paired):
+            fail("PROTECTED_TOKEN_CHANGED")
 
 
 def leaves(value, path=()):

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 from collections import defaultdict
+from pathlib import PurePosixPath
 
 from .contracts import PROTECTED, categorical, digest, fail, get_leaf, read_json, relative_path, set_leaf, sha, source_file, validate_text
 from . import tables
@@ -64,19 +65,29 @@ def load(data, name, root=None):
     try:
         env = UnityPy.Environment()
         env.load_file(data, name=name)
+        cached_candidates = None
         def resolve_dependency(value, is_dependency=True):
-            relative_path(value)
-            existing = env.get_cab(value.casefold())
+            nonlocal cached_candidates
+            cleaned = value[9:] if isinstance(value, str) and value.startswith("archive:/") else value
+            relative_path(cleaned)
+            leaf = PurePosixPath(cleaned).name
+            existing = env.get_cab(cleaned.casefold()) or env.get_cab(leaf.casefold())
             if existing:
                 return existing
             if root is None:
                 fail("DEPENDENCY_ROOT_REQUIRED")
-            from .discovery import asset_paths, installation
-            matches = [p for p in asset_paths(root, installation(root)) if p.name.casefold() == value.casefold()]
+            if cached_candidates is None:
+                from .discovery import asset_paths, installation
+                identity = installation(root)
+                cached_candidates = (root / identity["data_root"], asset_paths(root, identity))
+            data_dir, candidates = cached_candidates
+            matches = [p for p in candidates if p.relative_to(data_dir).as_posix().casefold() == cleaned.casefold()]
+            if not matches:
+                matches = [p for p in candidates if p.name.casefold() == leaf.casefold()]
             if len(matches) != 1:
                 fail("DEPENDENCY_FILE_AMBIGUOUS")
             relative = matches[0].relative_to(root).as_posix()
-            return env.load_file(source_file(root, relative).read_bytes(), name=value, is_dependency=True)
+            return env.load_file(source_file(root, relative).read_bytes(), name=cleaned, is_dependency=True)
         # Disable UnityPy's cwd/filesystem fallback. Only bound source asset candidates resolve.
         env.find_file = resolve_dependency
         if not env.objects:
@@ -123,7 +134,7 @@ def apply_tree(tree, changes, kind):
             fail("PROTECTED_FIELD")
         if get_leaf(tree, field) != change["source"]:
             fail("SOURCE_FIELD_MISMATCH")
-        validate_text(change["source"], change["target"])
+        validate_text(change["source"], change["target"], segment=change if "id" in change else None)
         set_leaf(tree, field, change["target"])
     if cells:
         if ("m_Script",) in seen:
