@@ -1607,14 +1607,14 @@ def build_subagent_worker_contract(
     findings_required: bool,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Build the private worker-contract sidecar JSON for ``antigravity/neon-subagent`` parity."""
-    from .neon_host import _system_instructions
+    from .neon_host import _is_confirmation_batch, _system_instructions
 
     pass_kind = str(manifest.get("pass_kind") or "translation")
-    system_instructions = _system_instructions(pass_kind, manifest, findings_required=findings_required)
     compiled = load_compiled_guidance(work_dir)
     glossary = load_workspace_glossary(work_dir)
     rw_filters = load_rewrite_finding_filters(work_dir) if pass_kind == "rewrite" else {}
 
+    wave_rows: list[dict[str, Any]] = []
     segments: list[Segment] = []
     per_task_guidance: dict[str, dict[str, dict[str, Any]]] = {}
     for task in manifest.get("tasks") or ():
@@ -1628,6 +1628,7 @@ def build_subagent_worker_contract(
             if not line.strip():
                 continue
             row = json.loads(line)
+            wave_rows.append(row)
             seg_dict = row.get("segment")
             if not isinstance(seg_dict, dict):
                 continue
@@ -1655,6 +1656,12 @@ def build_subagent_worker_contract(
         if task_map:
             per_task_guidance[task["file"]] = task_map
 
+    system_instructions = _system_instructions(
+        pass_kind,
+        manifest,
+        findings_required=findings_required,
+        confirmation_pass=_is_confirmation_batch(pass_kind, wave_rows),
+    )
     readiness = audit_review_context_readiness(work_dir, segments)
     sidecar = {
         "schema": SUBAGENT_WORKER_CONTRACT_SCHEMA,

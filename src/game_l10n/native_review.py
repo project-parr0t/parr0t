@@ -1847,8 +1847,9 @@ def _propagate_approved_by_source(
         if src_sha is None:
             src_sha = sha256(segment.source.encode("utf-8")).hexdigest()
             source_sha_cache[segment.source] = src_sha
-        if (meta.get("display_binding_id") != target
-                or meta.get("storage_role") != "display_value"
+        if (not isinstance(meta.get("display_binding_id"), str)
+                or not meta.get("display_binding_id")
+                or meta.get("storage_role") not in {"display_value", "display_text"}
                 or evidence.get("kind") != "positive_display_binding"
                 or evidence.get("source_sha256") != src_sha):
             continue

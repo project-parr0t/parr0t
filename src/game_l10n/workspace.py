@@ -160,7 +160,7 @@ CONFIG_TEMPLATE: dict[str, Any] = {
         "native_shard_policy_version": 5,
         "native_shard_records": 64,
         "native_shard_min_records": 8,
-        "native_shard_material_tokens": 8000,
+        "native_shard_material_tokens": 24_000,
         "native_review_shard_records": 256,
         "native_review_shard_min_records": 64,
         "native_review_shard_material_tokens": 65_536,
