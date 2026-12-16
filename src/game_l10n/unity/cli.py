@@ -5,8 +5,10 @@ import json
 from pathlib import Path
 from typing import Any
 
+from ..extractor_preparation import require_extractor_preparation
 from ..privacy import is_within, require_external_workdir
-from ..workspace import load_config
+from ..tooling import _require_pack_input_binding, record_verified_pack_artifact
+from ..workspace import load_config, require_sdk_activation
 from .build import DEFAULT_REFERENCES, build_managed_mod
 from .bundle import build_patch_bundle, verify_patch_bundle
 from .discovery import discover_unity_installation
@@ -19,12 +21,52 @@ from .il2cpp import (
 from .payload import compile_runtime_payload
 
 
+def _sdk_root() -> Path:
+    return Path(__file__).resolve().parents[3]
+
+
 def _workspace(args: argparse.Namespace) -> tuple[Path, dict[str, Any]]:
     work_dir = Path(args.workspace).resolve()
     config = load_config(work_dir)
-    sdk_root = Path(config["sdk_root"]).resolve()
+    sdk_root = Path(config.get("sdk_root") or _sdk_root()).resolve()
     require_external_workdir(work_dir, sdk_root)
     return work_dir, config
+
+
+def _require_workspace_context(
+    args: argparse.Namespace, *, require_preparation: bool = True,
+) -> tuple[Path, dict[str, Any], dict[str, Any]]:
+    work_dir, config = _workspace(args)
+    activation = require_sdk_activation(work_dir, config)
+    if require_preparation:
+        require_extractor_preparation(work_dir, config, activation)
+    return work_dir, config, activation
+
+
+def _resolve_pack_input(work_dir: Path, reviewed: str | None, fallback: Path) -> Path:
+    if reviewed:
+        return _work_path(work_dir, reviewed, must_exist=True)
+    completion_path = work_dir / ".game-l10n" / "completion-attestation.json"
+    try:
+        completion = json.loads(completion_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return fallback
+    artifact = completion.get("result_artifact") if isinstance(completion, dict) else None
+    path_value = artifact.get("path") if isinstance(artifact, dict) else None
+    if not isinstance(path_value, str) or not path_value:
+        return fallback
+    return Path(path_value)
+
+
+def _find_il2cpp_game_assembly(game_root: Path, data_root: Path) -> Path:
+    candidates = (
+        game_root / "GameAssembly.dll",
+        game_root / "GameAssembly.so",
+        game_root / "libil2cpp.so",
+        game_root / "GameAssembly.dylib",
+        data_root / "Native" / "libil2cpp.so",
+    )
+    return next((path for path in candidates if path.is_file()), game_root / "GameAssembly.dll")
 
 
 def _work_path(work_dir: Path, value: str, *, must_exist: bool = False) -> Path:
@@ -66,7 +108,7 @@ def _managed_root(work_dir: Path, config: dict[str, Any], value: str) -> Path:
 
 
 def cmd_discover(args: argparse.Namespace) -> int:
-    work_dir, config = _workspace(args)
+    work_dir, config, _ = _require_workspace_context(args, require_preparation=False)
     installation = discover_unity_installation(_source_root(work_dir, config, args.game_root))
     output = _work_path(work_dir, args.output)
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -90,7 +132,7 @@ def cmd_discover(args: argparse.Namespace) -> int:
 
 
 def cmd_compile_payload(args: argparse.Namespace) -> int:
-    work_dir, _ = _workspace(args)
+    work_dir, _, _ = _require_workspace_context(args)
     result = compile_runtime_payload(
         _work_path(work_dir, args.segments, must_exist=True),
         _work_path(work_dir, args.reviewed, must_exist=True),
@@ -104,7 +146,7 @@ def cmd_compile_payload(args: argparse.Namespace) -> int:
 
 
 def cmd_build_managed(args: argparse.Namespace) -> int:
-    work_dir, config = _workspace(args)
+    work_dir, config, _ = _require_workspace_context(args)
     sources = [_work_path(work_dir, value, must_exist=True) for value in args.source]
     references = list(dict.fromkeys([*DEFAULT_REFERENCES, *args.reference]))
     result = build_managed_mod(
@@ -120,7 +162,7 @@ def cmd_build_managed(args: argparse.Namespace) -> int:
 
 
 def cmd_build_il2cpp(args: argparse.Namespace) -> int:
-    work_dir, _ = _workspace(args)
+    work_dir, _, _ = _require_workspace_context(args)
     sources = [_work_path(work_dir, value, must_exist=True) for value in args.source]
     references = list(dict.fromkeys([*DEFAULT_BRIDGE_REFERENCES, *args.reference]))
     framework_references = list(
@@ -143,7 +185,7 @@ def cmd_build_il2cpp(args: argparse.Namespace) -> int:
 
 
 def cmd_generate_interop(args: argparse.Namespace) -> int:
-    work_dir, config = _workspace(args)
+    work_dir, config, _ = _require_workspace_context(args)
     installation = discover_unity_installation(_source_root(work_dir, config, args.game_root))
     if not installation.supports_il2cpp_interop:
         raise ValueError("The configured player is not a supported Unity 2021.3 IL2CPP layout")
@@ -151,7 +193,7 @@ def cmd_generate_interop(args: argparse.Namespace) -> int:
         raise ValueError("The configured player has no readable IL2CPP metadata header")
     result = generate_il2cpp_interop(
         loader_root=_work_path(work_dir, args.loader_root, must_exist=True),
-        game_assembly=installation.game_root / "GameAssembly.dll",
+        game_assembly=_find_il2cpp_game_assembly(installation.game_root, installation.data_root),
         metadata=installation.metadata_path,
         unity_base_libs=_work_path(work_dir, args.unity_base_libs, must_exist=True),
         unity_version=installation.unity_version,
@@ -168,18 +210,29 @@ def cmd_generate_interop(args: argparse.Namespace) -> int:
 
 
 def cmd_pack(args: argparse.Namespace) -> int:
-    work_dir, _ = _workspace(args)
+    work_dir, _, _ = _require_workspace_context(args)
+    spec_path = _work_path(work_dir, args.spec, must_exist=True)
+    output_path = _work_path(work_dir, args.output)
+    input_path = _resolve_pack_input(work_dir, getattr(args, "reviewed", None), spec_path)
+    _require_pack_input_binding(work_dir, input_path)
     result = build_patch_bundle(
-        _work_path(work_dir, args.spec, must_exist=True),
+        spec_path,
         work_dir,
-        _work_path(work_dir, args.output),
+        output_path,
     )
-    print(json.dumps(result))
+    verified = verify_patch_bundle(output_path, Path(result["manifest"]))
+    pack_state = record_verified_pack_artifact(
+        input_path=input_path,
+        output_path=output_path,
+        work_dir=work_dir,
+        verifier_fingerprint=f"unity-2021.3-bundle:{verified['sha256']}",
+    )
+    print(json.dumps({**result, "verified": verified, "pack_state": pack_state}))
     return 0
 
 
 def cmd_verify(args: argparse.Namespace) -> int:
-    work_dir, _ = _workspace(args)
+    work_dir, _, _ = _require_workspace_context(args)
     archive = _work_path(work_dir, args.archive, must_exist=True)
     manifest_value = args.manifest or (str(archive.relative_to(work_dir)) + ".manifest.json")
     result = verify_patch_bundle(
@@ -261,6 +314,7 @@ def register_unity_parser(subparsers: argparse._SubParsersAction) -> None:
     pack.add_argument("--workspace", required=True)
     pack.add_argument("--spec", required=True)
     pack.add_argument("--output", required=True)
+    pack.add_argument("--reviewed")
     pack.set_defaults(func=cmd_pack)
 
     verify = commands.add_parser("verify", help="Verify patch contents and digests without installing it")

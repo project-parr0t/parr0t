@@ -4,6 +4,7 @@ import hashlib
 import json
 import re
 import zipfile
+import zlib
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -177,6 +178,8 @@ def verify_patch_bundle(archive_path: Path, manifest_path: Path) -> dict[str, An
             not isinstance(item, dict)
             or not isinstance(item.get("path"), str)
             or not isinstance(item.get("bytes"), int)
+            or isinstance(item.get("bytes"), bool)
+            or item["bytes"] < 0
             or not isinstance(item.get("sha256"), str)
         ):
             raise ValueError("Patch verification manifest contains an invalid file record")
@@ -200,13 +203,27 @@ def verify_patch_bundle(archive_path: Path, manifest_path: Path) -> dict[str, An
             file_type = (member.external_attr >> 16) & 0o170000
             if file_type == 0o120000:
                 raise ValueError("Patch archive must not contain symbolic links")
-            total_uncompressed += member.file_size
-            if total_uncompressed > MAX_UNCOMPRESSED_BYTES:
+            if member.file_size < 0 or member.compress_size < 0:
+                raise ValueError(f"Patch archive entry has an invalid size: {member.filename}")
+            if total_uncompressed + member.file_size > MAX_UNCOMPRESSED_BYTES:
                 raise ValueError("Patch archive exceeds the uncompressed size limit")
             if member.compress_size and member.file_size / member.compress_size > MAX_COMPRESSION_RATIO:
                 raise ValueError(f"Patch archive entry has an unsafe compression ratio: {member.filename}")
-            data = archive.read(member)
             record = expected[member.filename]
+            remaining_budget = MAX_UNCOMPRESSED_BYTES - total_uncompressed
+            if record["bytes"] > remaining_budget:
+                raise ValueError("Patch archive exceeds the uncompressed size limit")
+            max_bytes = min(remaining_budget, record["bytes"])
+            try:
+                with archive.open(member) as fh:
+                    data = fh.read(max_bytes + 1)
+            except (zipfile.BadZipFile, zlib.error, EOFError) as exc:
+                raise ValueError(f"Patch archive entry is corrupt or truncated: {member.filename}") from exc
+            total_uncompressed += len(data)
+            if total_uncompressed > MAX_UNCOMPRESSED_BYTES:
+                raise ValueError("Patch archive exceeds the uncompressed size limit")
+            if member.compress_size and len(data) / member.compress_size > MAX_COMPRESSION_RATIO:
+                raise ValueError(f"Patch archive entry has an unsafe compression ratio: {member.filename}")
             if len(data) != record.get("bytes") or _sha256_bytes(data) != record.get("sha256"):
                 raise ValueError(f"Patch file digest mismatch: {member.filename}")
     return {

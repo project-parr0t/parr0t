@@ -10,6 +10,7 @@ from game_l10n.coverage import completion_attestation, save_inventory_attestatio
 from game_l10n.formats import read_segments, write_results
 from game_l10n.language_policy import language_binding
 from game_l10n.models import TranslationResult
+from game_l10n.store import stable_hash
 from game_l10n.unity.payload import compile_runtime_payload
 
 
@@ -114,7 +115,7 @@ class UnityPayloadTests(unittest.TestCase):
         return segments_path, result_path, completion
 
     def test_explicit_incomplete_compiles_bound_artifact_without_relabeling_results(self) -> None:
-        for suffix in (".json", ".jsonl", ".csv"):
+        for suffix in (".json", ".jsonl"):
             with self.subTest(suffix=suffix), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 segments, results, completion = self._incomplete_fixture(root, suffix)
@@ -342,6 +343,129 @@ class UnityPayloadTests(unittest.TestCase):
                     work_dir=root,
                     locale="ko",
                 )
+
+    def test_rejects_lossy_csv_results(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            segments = write_verified_inventory(
+                root,
+                [{"id": "fixture-1", "source": "SOURCE_TEXT", "metadata": {"unity_kind": "literal"}}],
+            )
+            reviewed = root / "fixture-reviewed.csv"
+            reviewed.write_text("id,source,text,status\nfixture-1,SOURCE_TEXT,TARGET_TEXT,reviewed\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "CSV"):
+                compile_runtime_payload(
+                    segments,
+                    reviewed,
+                    root / "fixture-runtime.json",
+                    work_dir=root,
+                    locale="ko",
+                )
+
+    def test_rejects_non_string_table_and_asset_metadata(self) -> None:
+        cases = (
+            {"unity_kind": "string_table", "collection": None, "entry_id": "1001"},
+            {"unity_kind": "string_table", "collection": "fixture_collection", "entry_id": None},
+            {"unity_kind": "string_table", "collection": 123, "entry_id": "1001"},
+            {"unity_kind": "text_asset", "asset_key": None},
+            {"unity_kind": "text_asset", "asset_key": 456},
+        )
+        for metadata in cases:
+            with self.subTest(metadata=metadata), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                segments = write_verified_inventory(
+                    root,
+                    [{"id": "fixture-1", "source": "SOURCE_TEXT", "metadata": metadata}],
+                )
+                reviewed = root / "fixture-reviewed.json"
+                reviewed.write_text(
+                    json.dumps(
+                        {"results": [{"id": "fixture-1", "source": "SOURCE_TEXT", "text": "TARGET_TEXT", "status": "reviewed"}]}
+                    ),
+                    encoding="utf-8",
+                )
+                with self.assertRaises(ValueError):
+                    compile_runtime_payload(
+                        segments,
+                        reviewed,
+                        root / "fixture-runtime.json",
+                        work_dir=root,
+                        locale="ko",
+                    )
+
+    def test_empty_target_requires_valid_empty_target_allowed_contract(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            segments = write_verified_inventory(
+                root,
+                [{"id": "fixture-1", "source": "SOURCE_TEXT", "metadata": {"unity_kind": "literal"}}],
+            )
+            reviewed = root / "fixture-reviewed.json"
+            reviewed.write_text(
+                json.dumps(
+                    {"results": [{"id": "fixture-1", "source": "SOURCE_TEXT", "text": "", "status": "reviewed"}]}
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "empty_target_allowed"):
+                compile_runtime_payload(
+                    segments,
+                    reviewed,
+                    root / "fixture-runtime.json",
+                    work_dir=root,
+                    locale="ko",
+                )
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source_text = "SOURCE_SUFFIX"
+            composition = {
+                "target_id": "fixture-slot",
+                "source_sha256": hashlib.sha256(source_text.encode("utf-8")).hexdigest(),
+                "ui_slot_role": "template_fragment",
+                "ui_composed_with_ids": ["fixture-parent"],
+                "ui_render_pattern": "{prefix}{value}",
+                "ui_fixed_target_prefix": "PREFIX",
+                "ui_fixed_target_suffix": "",
+            }
+            segments = write_verified_inventory(
+                root,
+                [
+                    {
+                        "id": "fixture-slot",
+                        "source": source_text,
+                        "metadata": {
+                            "unity_kind": "literal",
+                            "ui_slot_role": "template_fragment",
+                            "ui_composed_with_ids": ["fixture-parent"],
+                            "ui_render_pattern": "{prefix}{value}",
+                            "ui_fixed_target_prefix": "PREFIX",
+                            "ui_fixed_target_suffix": "",
+                            "ui_empty_target": {
+                                "schema": "parr0t.ui-empty-target/v1",
+                                "reason_code": "optional_grammatical_slot",
+                                "source_sha256": composition["source_sha256"],
+                                "composition_sha256": stable_hash(composition),
+                                "evidence_sha256": "0" * 64,
+                            },
+                        },
+                    }
+                ],
+            )
+            reviewed = root / "fixture-reviewed.json"
+            reviewed.write_text(
+                json.dumps(
+                    {"results": [{"id": "fixture-slot", "source": source_text, "text": "", "status": "reviewed"}]}
+                ),
+                encoding="utf-8",
+            )
+            output = root / "fixture-runtime.json"
+            summary = compile_runtime_payload(
+                segments, reviewed, output, work_dir=root, locale="ko"
+            )
+            payload = json.loads(output.read_text(encoding="utf-8"))
+            self.assertEqual(summary["literal_strings"], 1)
+            self.assertEqual(payload["literal_strings"][source_text], "")
 
 
 if __name__ == "__main__":

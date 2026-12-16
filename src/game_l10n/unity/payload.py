@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import csv
 import json
 import re
 from pathlib import Path
@@ -10,6 +9,7 @@ from ..coverage import require_inventory_attestation
 from ..errors import ToolExecutionError
 from ..formats import read_segments
 from ..tooling import require_incomplete_artifact
+from ..validators import empty_target_allowed
 
 
 LOCALE_RE = re.compile(r"^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$")
@@ -52,10 +52,9 @@ def _read_results(path: Path) -> list[dict[str, Any]]:
             if line.strip()
         ]
     elif suffix == ".csv":
-        with path.open("r", encoding="utf-8-sig", newline="") as handle:
-            rows = list(csv.DictReader(handle))
+        raise ValueError("Authoritative results require lossless JSON or JSONL, not CSV exports")
     else:
-        raise ValueError("Reviewed results must use .json, .jsonl, or .csv")
+        raise ValueError("Reviewed results must use .json or .jsonl")
     if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
         raise ValueError("Reviewed result payload must contain a list of objects")
     return rows
@@ -123,13 +122,21 @@ def compile_runtime_payload(
         target = row.get("text")
         if not isinstance(target, str):
             raise ValueError(f"Result {segment.id} has no string text")
+        exact_nonprinting_source = (
+            not segment.source.strip() and target == segment.source
+        )
+        if not target.strip() and not (
+            exact_nonprinting_source
+            or (target == "" and empty_target_allowed(segment))
+        ):
+            raise ValueError(f"Result {segment.id} has empty text without empty_target_allowed")
         if status == "source_preserved":
             source_preserved += 1
             if target != segment.source:
                 raise ValueError(f"Source-preserved result changed source text: {segment.id}")
 
         metadata = segment.metadata
-        kind = str(metadata.get("unity_kind", ""))
+        kind = metadata.get("unity_kind")
         ui_path = metadata.get("ui_path")
         if ui_path is not None:
             if not isinstance(ui_path, str) or not ui_path:
@@ -137,15 +144,22 @@ def compile_runtime_payload(
             ui_paths.add(ui_path)
 
         if kind == "string_table":
-            collection = str(metadata.get("collection", ""))
-            entry_id = str(metadata.get("entry_id", ""))
-            if not collection or not entry_id:
+            collection = metadata.get("collection")
+            entry_id = metadata.get("entry_id")
+            if (
+                not isinstance(collection, str)
+                or not collection
+                or not isinstance(entry_id, str)
+                or not entry_id
+            ):
                 raise ValueError(f"String-table metadata is incomplete for result id: {segment.id}")
             table = string_tables.setdefault(collection, {})
             value = {"text": target, "is_smart": bool(metadata.get("is_smart", False))}
             _put_unique(table, entry_id, value, location=f"string_table/{collection}/{entry_id}")
         elif kind == "text_asset":
-            asset_key = str(metadata.get("asset_key", ""))
+            asset_key = metadata.get("asset_key")
+            if not isinstance(asset_key, str) or not asset_key:
+                raise ValueError(f"TextAsset metadata is incomplete for result id: {segment.id}")
             _put_unique(text_assets, asset_key, target, location=f"text_asset/{asset_key}")
         elif kind == "literal":
             source_key = metadata.get("source_key", segment.source)
