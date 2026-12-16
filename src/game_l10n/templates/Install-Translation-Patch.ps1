@@ -1,4 +1,4 @@
-param(
+﻿param(
     [ValidateSet("Menu", "Install", "Restore", "Verify")]
     [string]$Mode = "Menu",
     [string]$GameRoot,
@@ -295,14 +295,15 @@ function Resolve-VerifiedGameRoot([string]$Value, $Manifest) {
 function Resolve-GameRoot($Manifest) {
     $requested = Resolve-GameRootInput $GameRoot
     if (Test-GameRoot $requested $Manifest) { return (Resolve-Path -LiteralPath $requested).Path }
-    if (-not [string]::IsNullOrWhiteSpace($GameRoot) -and $null -ne $Manifest.target) {
+    if (-not [string]::IsNullOrWhiteSpace($GameRoot)) {
         return Resolve-VerifiedGameRoot $GameRoot $Manifest
     }
-    if ([string]::IsNullOrWhiteSpace($GameRoot) -and $null -ne $Manifest.target) {
+    if ($null -ne $Manifest.target) {
         if (Test-GameRoot $InvocationRoot $Manifest) { return (Resolve-Path -LiteralPath $InvocationRoot).Path }
     }
     $found = Find-GameRoot $Manifest
     if ($found) { return (Resolve-Path -LiteralPath $found).Path }
+    if (-not $script:InteractiveRun) { throw "E_GAME_ROOT_REQUIRED" }
     if ($null -ne $Manifest.steam) {
         Write-PatchStatus "안내" "Steam에서 게임 설치 폴더를 자동으로 찾지 못했습니다." Yellow
     } else {
@@ -648,7 +649,12 @@ function Install-Patch([string]$Root, $Manifest) {
         Move-Item -LiteralPath $temporaryReceipt -Destination $receiptPath -Force
         Write-PatchState $Root $Manifest
     } catch {
-        foreach ($target in $written) { if (Test-Path -LiteralPath $target -PathType Leaf) { Remove-Item -LiteralPath $target -Force } }
+        $restoreFailed = $false
+        foreach ($target in $written) {
+            try {
+                if (Test-Path -LiteralPath $target -PathType Leaf) { Remove-Item -LiteralPath $target -Force }
+            } catch { $restoreFailed = $true }
+        }
         foreach ($original in @($originals)) {
             try {
                 $backup = Get-SafeTarget $Root $original.backup_path
@@ -658,12 +664,14 @@ function Install-Patch([string]$Root, $Manifest) {
                     Copy-Item -LiteralPath $backup -Destination $target -Force
                     Remove-Item -LiteralPath $backup -Force
                 }
-            } catch { }
+            } catch { $restoreFailed = $true }
         }
-        $receiptPath = Get-ReceiptPath $Root $Manifest
-        if (Test-Path -LiteralPath $receiptPath -PathType Leaf) { Remove-Item -LiteralPath $receiptPath -Force }
-        $statusPath = Get-StatusPath $Root $Manifest
-        if (Test-Path -LiteralPath $statusPath -PathType Leaf) { Remove-Item -LiteralPath $statusPath -Force }
+        if (-not $restoreFailed) {
+            $receiptPath = Get-ReceiptPath $Root $Manifest
+            if (Test-Path -LiteralPath $receiptPath -PathType Leaf) { Remove-Item -LiteralPath $receiptPath -Force }
+            $statusPath = Get-StatusPath $Root $Manifest
+            if (Test-Path -LiteralPath $statusPath -PathType Leaf) { Remove-Item -LiteralPath $statusPath -Force }
+        }
         throw
     }
     Write-PatchStatus "완료" $(if ($oldReceipt) {

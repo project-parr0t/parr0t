@@ -126,6 +126,11 @@ class FailureQueueTests(unittest.TestCase):
             self.assertEqual(retained["status"], "paused")
             self.assertEqual(retained["runnable_count"], 0)
 
+            resolved = TranslationResult("pending", "PENDING", "OK", "translated")
+            empty_state = update_failure_queue(root, [segment], [resolved], inventory_fingerprint="inventory")
+            self.assertEqual(empty_state["status"], "empty")
+            self.assertFalse(empty_state["paused"])
+
 
 if __name__ == "__main__":
     unittest.main()
