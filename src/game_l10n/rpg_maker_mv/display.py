@@ -11,9 +11,68 @@ from typing import Any, Iterable, Mapping
 LEXICAL = re.compile(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|\x27(?:\\.|[^\x27\\])*\x27|`(?:\\.|[^`\\])*`', re.S)
 DISPLAY_CALL = re.compile(r'(?:\.drawText(?:Ex)?|\.addCommand|\.setText|\$gameMessage\.add|\.setName|\.setNickname|\.setProfile)\s*\(\s*')
 MAP_INFO = re.compile(r'\$dataMapInfos\s*\[\s*(\d+)\s*\]\s*\.\s*name')
-CHOICE_COND_TOKEN_RE = re.compile(r'(?:if|en)\([^)\r\n]+\)')
-_LEADING_CHOICE_COND_RE = re.compile(r'^(?:\s*(?:if|en)\([^)\r\n]+\)\s*)+')
-_TRAILING_CHOICE_COND_RE = re.compile(r'(?:\s*(?:if|en)\([^)\r\n]+\)\s*)+$')
+
+
+def _scan_balanced_choice_cond(value: str, start: int) -> int | None:
+    """Return end index after a balanced ``if(...)``/``en(...)`` call at ``start``, or None."""
+    if not (value.startswith("if(", start) or value.startswith("en(", start)):
+        return None
+    if start > 0 and (value[start - 1].isalnum() or value[start - 1] == "_"):
+        return None
+    cursor = start + 3
+    depth = 1
+    quote: str | None = None
+    escaped = False
+    has_body = False
+    while cursor < len(value):
+        ch = value[cursor]
+        if ch in "\r\n":
+            return None
+        if quote is not None:
+            has_body = True
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == quote:
+                quote = None
+        else:
+            if ch in ("'", '"'):
+                quote = ch
+                has_body = True
+            elif ch == "(":
+                depth += 1
+                has_body = True
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    return cursor + 1 if has_body else None
+                has_body = True
+            else:
+                has_body = True
+        cursor += 1
+    return None
+
+
+def choice_cond_token_spans(value: str) -> list[tuple[int, int]]:
+    """Find balanced ``if(...)``/``en(...)`` MPP_ChoiceEX condition spans in ``value``."""
+    if not isinstance(value, str) or not value:
+        return []
+    spans: list[tuple[int, int]] = []
+    cursor = 0
+    while cursor < len(value):
+        end = _scan_balanced_choice_cond(value, cursor)
+        if end is not None:
+            spans.append((cursor, end))
+            cursor = end
+        else:
+            cursor += 1
+    return spans
+
+
+def find_choice_cond_tokens(value: str) -> list[str]:
+    """Return balanced ``if(...)``/``en(...)`` MPP_ChoiceEX condition expressions."""
+    return [value[start:end] for start, end in choice_cond_token_spans(value)]
 
 
 def has_choice_condition_plugin(sources: Mapping[str, str] | None) -> bool:
@@ -33,18 +92,26 @@ def split_choice_condition_span(value: str) -> tuple[tuple[int, int] | None, lis
     """Separate outer MPP_ChoiceEX ``if(...)``/``en(...)`` tags into an exact editable span."""
     if not isinstance(value, str) or not value:
         return None, []
+    spans = choice_cond_token_spans(value)
     start = 0
+    for token_start, token_end in spans:
+        if value[start:token_start].strip():
+            break
+        cursor = token_end
+        while cursor < len(value) and value[cursor].isspace():
+            cursor += 1
+        start = cursor
     end = len(value)
-    lead = _LEADING_CHOICE_COND_RE.match(value)
-    if lead:
-        start = lead.end()
-    trail = _TRAILING_CHOICE_COND_RE.search(value, start)
-    if trail:
-        end = trail.start()
+    for token_start, token_end in reversed(spans):
+        if token_start < start or value[token_end:end].strip():
+            break
+        end = token_start
+        while end > start and value[end - 1].isspace():
+            end -= 1
     visible = value[start:end]
     if (start > 0 or end < len(value)) and start < end and is_display_text(visible):
-        return (start, end), CHOICE_COND_TOKEN_RE.findall(visible)
-    return None, CHOICE_COND_TOKEN_RE.findall(value)
+        return (start, end), find_choice_cond_tokens(visible)
+    return None, find_choice_cond_tokens(value)
 
 
 def pointer(path: Iterable[Any]) -> str:

@@ -670,6 +670,200 @@ class RpgMakerMvAdapterTests(unittest.TestCase):
             self.assertNotIn("SOURCE_MAP_THREE_UNUSED", sources)
             self.assertEqual(report["unused_template_diagnostics"]["zero_battle_game"], 1)
 
+    def test_choice_newline_and_carriage_return_are_preserved_or_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            game = _fixture_game(root)
+            scripts = game / "www" / "js"
+            (scripts / "plugins.js").write_text(
+                'var $plugins = [{"name":"MPP_ChoiceEX","status":true}];',
+                encoding="utf-8",
+            )
+            plugin = scripts / "plugins" / "MPP_ChoiceEX.js"
+            plugin.parent.mkdir(exist_ok=True)
+            plugin.write_text("// choice helper", encoding="utf-8")
+
+            map_path = game / "www" / "data" / "Map001.json"
+            document = json.loads(map_path.read_text(encoding="utf-8"))
+            commands = document["events"][1]["pages"][0]["list"]
+            c102 = next(c for c in commands if c["code"] == 102)
+            c402 = [c for c in commands if c["code"] == 402]
+            c102["parameters"][0] = ["if(s[1]) SOURCE_CHOICE_A", "SOURCE_CHOICE_B"]
+            c402[0]["parameters"][1] = "if(s[1]) SOURCE_CHOICE_A"
+            c402[1]["parameters"][1] = "SOURCE_CHOICE_B"
+            _write_json(map_path, document)
+
+            extracted = root / "choice-nl-extracted"
+            extract_game(game, extracted)
+            by_src = {row["source"]: row for row in _rows(extracted / "segments.jsonl")}
+            results = root / "choice-nl-results.json"
+            _write_json(
+                results,
+                {
+                    "results": [
+                        _result(str(by_src["SOURCE_CHOICE_A"]["id"]), "LINE1\nLINE2"),
+                        _result(str(by_src["SOURCE_CHOICE_B"]["id"]), "BAD\rCR"),
+                    ]
+                },
+            )
+            patch = root / "choice-nl-patch"
+            report = apply_translations(extracted / "apply-manifest.json", results, game, patch)
+            self.assertEqual(report["status_counts"]["source_preserved_invalid"], 2)
+            self.assertEqual(report["validation_issue_codes"]["line-count-mismatch"], 1)
+            self.assertEqual(report["validation_issue_codes"]["carriage-return-mismatch"], 1)
+            rebuilt = json.loads((patch / "www" / "data" / "Map001.json").read_text(encoding="utf-8"))
+            rc102 = next(c for c in rebuilt["events"][1]["pages"][0]["list"] if c["code"] == 102)
+            self.assertEqual(rc102["parameters"][0], ["if(s[1]) SOURCE_CHOICE_A", "SOURCE_CHOICE_B"])
+            self.assertEqual(verify_patch(extracted / "apply-manifest.json", game, patch)["status"], "verified")
+
+            with self.assertRaisesRegex(RpgMakerMvError, "INVALID_TRANSLATION"):
+                apply_translations(
+                    extracted / "apply-manifest.json",
+                    results,
+                    game,
+                    root / "choice-nl-strict",
+                    preserve_invalid=False,
+                )
+
+    def test_mpp_choiceex_nested_parentheses_conditions_stay_outside_span(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            game = _fixture_game(root)
+            scripts = game / "www" / "js"
+            (scripts / "plugins.js").write_text(
+                'var $plugins = [{"name":"MPP_ChoiceEX","status":true}];',
+                encoding="utf-8",
+            )
+            plugin = scripts / "plugins" / "MPP_ChoiceEX.js"
+            plugin.parent.mkdir(exist_ok=True)
+            plugin.write_text("// choice helper", encoding="utf-8")
+
+            choice_a = "if($gameSwitches.value(1)) SOURCE_CHOICE_A"
+            choice_b = "SOURCE_CHOICE_B en($gameVariables.value(2) > 0)"
+            map_path = game / "www" / "data" / "Map001.json"
+            document = json.loads(map_path.read_text(encoding="utf-8"))
+            commands = document["events"][1]["pages"][0]["list"]
+            c102 = next(c for c in commands if c["code"] == 102)
+            c402 = [c for c in commands if c["code"] == 402]
+            c102["parameters"][0] = [choice_a, choice_b]
+            c402[0]["parameters"][1] = choice_a
+            c402[1]["parameters"][1] = choice_b
+            _write_json(map_path, document)
+
+            extracted = root / "nested-choice-extracted"
+            report = extract_game(game, extracted)
+            self.assertEqual(report["inventory_status"], "static_verified")
+            by_src = {row["source"]: row for row in _rows(extracted / "segments.jsonl")}
+            self.assertIn("SOURCE_CHOICE_A", by_src)
+            self.assertIn("SOURCE_CHOICE_B", by_src)
+            self.assertEqual(by_src["SOURCE_CHOICE_A"]["metadata"]["source_span"], [27, 42])
+            self.assertEqual(by_src["SOURCE_CHOICE_B"]["metadata"]["source_span"], [0, 15])
+
+            results = root / "nested-choice-results.json"
+            _write_json(
+                results,
+                {
+                    "results": [
+                        _result(str(by_src["SOURCE_CHOICE_A"]["id"]), "TARGET_CHOICE_A"),
+                        _result(str(by_src["SOURCE_CHOICE_B"]["id"]), "TARGET_CHOICE_B"),
+                    ]
+                },
+            )
+            patch = root / "nested-choice-patch"
+            apply_translations(extracted / "apply-manifest.json", results, game, patch)
+            rebuilt = json.loads((patch / "www" / "data" / "Map001.json").read_text(encoding="utf-8"))
+            rcmds = rebuilt["events"][1]["pages"][0]["list"]
+            rc102 = next(c for c in rcmds if c["code"] == 102)
+            rc402 = [c for c in rcmds if c["code"] == 402]
+            self.assertEqual(
+                rc102["parameters"][0],
+                [
+                    "if($gameSwitches.value(1)) TARGET_CHOICE_A",
+                    "TARGET_CHOICE_B en($gameVariables.value(2) > 0)",
+                ],
+            )
+            self.assertEqual(rc402[0]["parameters"][1], "if($gameSwitches.value(1)) TARGET_CHOICE_A")
+            self.assertEqual(rc402[1]["parameters"][1], "TARGET_CHOICE_B en($gameVariables.value(2) > 0)")
+            self.assertEqual(verify_patch(extracted / "apply-manifest.json", game, patch)["status"], "verified")
+
+            # Inline nested condition inside choice text must also be validated as a full balanced token.
+            from game_l10n.rpg_maker_mv.adapter import _candidate_issues
+            inline_src = "Choice if($gameSwitches.value(3)) Option"
+            self.assertEqual(
+                _candidate_issues(inline_src, "Target if($gameSwitches.value(3)) Label", line_count=1, check_choice_conds=True),
+                [],
+            )
+            self.assertIn(
+                "protected-order-mismatch",
+                _candidate_issues(inline_src, "Target if($gameSwitches.value(9)) Label", line_count=1, check_choice_conds=True),
+            )
+
+    def test_plugin_game_variables_set_value_prevents_safe_map_return_pruning(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            game = _fixture_static_scope_game(root)
+            map_path = game / "www" / "data" / "Map001.json"
+            document = json.loads(map_path.read_text(encoding="utf-8"))
+            document["events"][1]["pages"][0]["list"].extend(
+                [
+                    {"code": 122, "indent": 0, "parameters": [5, 5, 0, 3, 7, 0, 0]},
+                    {"code": 201, "indent": 0, "parameters": [1, 5, 1, 1, 2, 0]},
+                ]
+            )
+            _write_json(map_path, document)
+
+            scripts = game / "www" / "js"
+            (scripts / "plugins.js").write_text(
+                'var $plugins = [{"name":"MapVarWriter","status":true}];',
+                encoding="utf-8",
+            )
+            plugin = scripts / "plugins" / "MapVarWriter.js"
+            plugin.parent.mkdir(exist_ok=True)
+            plugin.write_text(
+                "window.drawText('SOURCE_PLUGIN_UI', 0);\n$gameVariables.setValue(5, 3);\n",
+                encoding="utf-8",
+            )
+
+            extracted = root / "plugin-var-write-extracted"
+            extract_game(game, extracted)
+            sources = {str(row["source"]): row for row in _rows(extracted / "segments.jsonl")}
+            self.assertIn("SOURCE_MAP_THREE_UNUSED", sources)
+            self.assertEqual(
+                sources["SOURCE_MAP_THREE_UNUSED"]["metadata"]["display_scope"]["status"],
+                "conservative_retained",
+            )
+
+    def test_duplicate_active_plugins_and_trailing_bracket_comments_parse_and_deduplicate(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            game = _fixture_game(root)
+            scripts = game / "www" / "js"
+            (scripts / "plugins.js").write_text(
+                '// Leading comment\n'
+                'var $plugins = [\n'
+                '  {"name":"SyntheticDisplay","status":true,"parameters":{}},\n'
+                '  {"name":"SyntheticDisplay","status":true,"parameters":{}}\n'
+                '];\n'
+                '// Trailing comment with ]; inside\n',
+                encoding="utf-8",
+            )
+            plugin = scripts / "plugins" / "SyntheticDisplay.js"
+            plugin.parent.mkdir(exist_ok=True)
+            plugin.write_text("win.drawText('SOURCE_PLUGIN_UI', 0);\n", encoding="utf-8")
+
+            extracted = root / "dup-plugin-extracted"
+            extract_game(game, extracted)
+            manifest = json.loads((extracted / "apply-manifest.json").read_text(encoding="utf-8"))
+            plugin_files = [f for f in manifest["files"] if f["file"] == "js/plugins/SyntheticDisplay.js"]
+            self.assertEqual(len(plugin_files), 1)
+
+            entry = next(row for row in manifest["segments"] if row["source"] == "SOURCE_PLUGIN_UI")
+            results = root / "dup-plugin-results.json"
+            _write_json(results, {"results": [_result(entry["id"], "TARGET_PLUGIN_UI")]})
+            patch = root / "dup-plugin-patch"
+            apply_translations(extracted / "apply-manifest.json", results, game, patch)
+            self.assertEqual(verify_patch(extracted / "apply-manifest.json", game, patch)["status"], "verified")
+
 
 if __name__ == "__main__":
     unittest.main()

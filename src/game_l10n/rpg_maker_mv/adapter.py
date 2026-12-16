@@ -17,9 +17,9 @@ from ..errors import GameL10nError
 from ..models import Segment
 from ..validators import DEFAULT_PROTECTED_PATTERNS, validate_integrity
 from .display import (
-    CHOICE_COND_TOKEN_RE, MAP_INFO, IndependentInventory, binding_metadata, display_accounting,
-    has_choice_condition_plugin, independent_segments, script_displays, source_census,
-    split_choice_condition_span, structural_facts, target_id,
+    MAP_INFO, IndependentInventory, binding_metadata, display_accounting,
+    find_choice_cond_tokens, has_choice_condition_plugin, independent_segments,
+    script_displays, source_census, split_choice_condition_span, structural_facts, target_id,
 )
 
 
@@ -232,8 +232,14 @@ def _analyze_plugin_scope_effects(
     return roots, root_dynamic, plugin_cmd_dynamic
 
 
-def _current_map_id_only_vars(documents: Mapping[str, Any]) -> frozenset[int]:
+def _current_map_id_only_vars(
+    documents: Mapping[str, Any],
+    external_sources: Mapping[str, str] | None = None,
+) -> frozenset[int]:
     """Identify variables written ONLY with the current Map ID (`code 122` GameData->MapID)."""
+    for filename, source in sorted((external_sources or {}).items()):
+        if filename.endswith(".js") and re.search(r"\$gameVariables\s*\.\s*setValue\b", _masked_js_code(source)):
+            return frozenset()
     map_id_writes: set[int] = set()
     other_writes: set[int] = set()
     for _, commands in _all_document_command_lists(documents):
@@ -258,7 +264,7 @@ def _current_map_id_only_vars(documents: Mapping[str, Any]) -> frozenset[int]:
                 else:
                     other_writes.update(range(start_v, end_v + 1))
             elif code in {355, 655} and isinstance(params, list) and params and isinstance(params[0], str):
-                if "$gameVariables.setValue" in _masked_js_code(params[0]):
+                if re.search(r"\$gameVariables\s*\.\s*setValue\b", _masked_js_code(params[0])):
                     return frozenset()
     return frozenset(map_id_writes - other_writes)
 
@@ -355,7 +361,7 @@ def _scope_graph(
         if external_sources is not None or active_plugin_configs is not None
         else (set(), set(), {"map", "common", "troop"})
     )
-    safe_map_return_vars = _current_map_id_only_vars(documents)
+    safe_map_return_vars = _current_map_id_only_vars(documents, external_sources)
     cmd_taint = frozenset(plugin_cmd_dyn)
 
     for map_id, document in maps.items():
@@ -952,7 +958,7 @@ class _Extractor:
             "json_pointer": key[1],
             "order": len(self.segments),
             "protected_tokens": (
-                list(dict.fromkeys([*PROTECTED_TOKEN_RE.findall(value), *(CHOICE_COND_TOKEN_RE.findall(value) if kind == "choice" and self.choice_cond_enabled else [])]))
+                list(dict.fromkeys([*PROTECTED_TOKEN_RE.findall(value), *(find_choice_cond_tokens(value) if kind == "choice" and self.choice_cond_enabled else [])]))
             ),
             "preserve_control_code_order": True,
             "context": dict(context or {}),
@@ -1372,17 +1378,30 @@ def extract_game(
     registry = runtime_root / 'js' / 'plugins.js'
     active_plugin_configs: list[dict[str, Any]] = []
     if registry.is_file():
-        match = re.search(r'var\s+\$plugins\s*=\s*(\[.*\])\s*;', registry.read_text(encoding='utf-8-sig'), re.S)
-        if not match:
+        registry_text = registry.read_text(encoding='utf-8-sig')
+        assign = re.search(r'\bvar\s+\$plugins\s*=\s*', _masked_js_code(registry_text))
+        if not assign:
             raise RpgMakerMvError('INVALID_PLUGIN_REGISTRY')
-        for plugin in json.loads(match[1]):
+        try:
+            parsed_plugins, _ = json.JSONDecoder().raw_decode(registry_text, assign.end())
+        except json.JSONDecodeError as exc:
+            raise RpgMakerMvError('INVALID_PLUGIN_REGISTRY') from exc
+        if not isinstance(parsed_plugins, list):
+            raise RpgMakerMvError('INVALID_PLUGIN_REGISTRY')
+        seen_external_paths = {p.relative_to(runtime_root).as_posix() for p in external_paths}
+        for plugin in parsed_plugins:
+            if not isinstance(plugin, dict) or 'name' not in plugin:
+                raise RpgMakerMvError('INVALID_PLUGIN_REGISTRY')
             if plugin.get('status'):
                 active_plugin_configs.append(plugin)
                 name = _safe_relative_path(str(plugin['name']), label='plugin')
                 path = runtime_root / 'js' / 'plugins' / Path(str(name) + '.js')
                 if not path.is_file():
                     raise RpgMakerMvError('ACTIVE_PLUGIN_MISSING')
-                external_paths.append(path)
+                rel_key = path.relative_to(runtime_root).as_posix()
+                if rel_key not in seen_external_paths:
+                    seen_external_paths.add(rel_key)
+                    external_paths.append(path)
     external_sources = {p.relative_to(runtime_root).as_posix(): p.read_text(encoding='utf-8-sig') for p in external_paths}
     extractor = _Extractor(documents, choice_cond_enabled=has_choice_condition_plugin(external_sources))
     extractor.run()
@@ -1572,13 +1591,16 @@ def _candidate_issues(
 ) -> list[str]:
     segment = Segment(id="validation", source=source)
     issues = {issue.code for issue in validate_integrity(segment, candidate, [])}
-    for pattern in (*DEFAULT_PROTECTED_PATTERNS, *((CHOICE_COND_TOKEN_RE,) if check_choice_conds else ())):
+    for pattern in DEFAULT_PROTECTED_PATTERNS:
         if re.findall(pattern, source) != re.findall(pattern, candidate):
             issues.add("protected-order-mismatch")
             break
+    if check_choice_conds and find_choice_cond_tokens(source) != find_choice_cond_tokens(candidate):
+        issues.add("protected-order-mismatch")
     if source.count("\r") != candidate.count("\r"):
         issues.add("carriage-return-mismatch")
-    if line_count is not None and len(candidate.split("\n")) != line_count:
+    effective_line_count = line_count if line_count is not None else (1 if check_choice_conds else None)
+    if effective_line_count is not None and len(candidate.split("\n")) != effective_line_count:
         issues.add("line-count-mismatch")
     return sorted(issues)
 
@@ -1814,12 +1836,17 @@ def apply_translations(
                 status_counts["source_preserved_unaccepted"] += 1
             else:
                 target = row["text"]
-                line_count = len(paths) if entry.get("kind") in {"dialogue", "scrolling_text"} else None
+                kind = entry.get("kind")
+                line_count = (
+                    len(paths)
+                    if kind in {"dialogue", "scrolling_text"}
+                    else 1 if kind == "choice" else None
+                )
                 issues = _candidate_issues(
                     source,
                     target,
                     line_count=line_count,
-                    check_choice_conds=entry.get("kind") == "choice",
+                    check_choice_conds=kind == "choice",
                 )
                 if issues:
                     issue_counts.update(issues)
