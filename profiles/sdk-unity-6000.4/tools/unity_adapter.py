@@ -53,6 +53,17 @@ def configuration(source, output):
             or workspace.is_relative_to(repository) or repository.is_relative_to(workspace)
             or output.is_relative_to(repository)):
         raise ValueError('SOURCE_WORKSPACE_SEPARATION_REQUIRED')
+    if (workspace / 'game-l10n.json').is_file():
+        from game_l10n.extractor_preparation import require_extractor_preparation
+        from game_l10n.workspace import load_config, require_sdk_activation
+        config = load_config(workspace)
+        activation = require_sdk_activation(workspace, config)
+        target_info = activation.get('target', {})
+        if (target_info.get('engine') != 'unity'
+                or target_info.get('version') != '6000.4'
+                or target_info.get('branch') != 'sdk-unity-6000.4'):
+            raise ValueError('SDK_IDENTITY_MISMATCH')
+        require_extractor_preparation(workspace, config, activation)
     plan = read_json(within(plan_value, workspace))
     if (plan.get('schema_version') != 1 or plan.get('engine') != 'unity'
             or not re.fullmatch(r'6000\.4\.\d+[abfp]\d+', plan.get('engine_build', ''))
@@ -156,7 +167,8 @@ def extract_inventory(source, output):
 
 
 def translations(plan, result_path):
-    from game_l10n.validators import protected_tokens
+    from game_l10n.models import Segment
+    from game_l10n.validators import empty_target_allowed, protected_tokens
     text = Path(result_path).read_text(encoding='utf-8-sig')
     try:
         records = json.loads(text)
@@ -172,11 +184,19 @@ def translations(plan, result_path):
         identity = row.get('segment_id')
         if identity not in bindings or identity in targets:
             raise ValueError('RESULT_ID_AMBIGUOUS')
-        source, target = bindings[identity]['source'], row.get('text')
+        binding = bindings[identity]
+        source, target = binding['source'], row.get('text')
         if (row.get('source') != source or not isinstance(target, str)
                 or row.get('status') not in {'reviewed', 'source_preserved'}
                 or (row['status'] == 'source_preserved' and target != source)):
             raise ValueError('RESULT_SOURCE_OR_STATUS_CHANGED')
+        metadata = binding.get('metadata') if isinstance(binding.get('metadata'), dict) else {}
+        segment = Segment(id=identity, source=source, metadata=metadata)
+        exact_nonprinting = not source.strip() and target == source
+        if not target.strip() and not (
+            exact_nonprinting or (target == '' and empty_target_allowed(segment))
+        ):
+            raise ValueError('RESULT_EMPTY_TARGET')
         if (protected_tokens(source, [r'\{\d+\}']) != protected_tokens(target, [r'\{\d+\}'])
                 or any(source.count(c) != target.count(c) for c in '\r\n\t')):
             raise ValueError('RESULT_PROTECTED_TOKENS_CHANGED')
@@ -189,12 +209,13 @@ def build_payload(result_path, output):
     if os.environ.get('GAME_L10N_STAGE') != 'pack':
         raise ValueError('PACK_STAGE_REQUIRED')
     workspace_value = os.environ.get('GAME_L10N_WORKDIR', '')
-    if not workspace_value:
+    plan_value = os.environ.get('GAME_L10N_BINDINGS', '')
+    if not workspace_value or not plan_value:
         raise ValueError('WORKSPACE_AND_BINDINGS_REQUIRED')
     workspace = Path(workspace_value).resolve()
     result_path = within(result_path, workspace)
     _require_pack_input_binding(workspace, result_path)
-    plan = read_json(within(os.environ.get('GAME_L10N_BINDINGS', ''), workspace_value))
+    plan = read_json(within(plan_value, workspace))
     source = Path(plan['game_root']).resolve()
     workspace, plan = configuration(source, output)
     output = Path(output).resolve()

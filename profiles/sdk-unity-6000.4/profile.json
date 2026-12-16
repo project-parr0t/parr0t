@@ -22,8 +22,8 @@
   "files": [
     {
       "path": "ManagedLiteralWriter.cs",
-      "bytes": 8235,
-      "sha256": "cbab0ab1419ffdad89ad4325eb6dc0ffe59fcbaa24d6108b1dcc9b1c0df6bd6b"
+      "bytes": 8374,
+      "sha256": "d6d2e3701793395d8cb2a6dbd1b70000b0aaac6c19cdb0243dd856fa8ed035e3"
     },
     {
       "path": "pack.py",
@@ -37,13 +37,13 @@
     },
     {
       "path": "unity_adapter.py",
-      "bytes": 10890,
-      "sha256": "8d314b92b85e9d7a15ac4f7eaa8200834b8a291baa3c9182d7028d04b1048ea5"
+      "bytes": 12101,
+      "sha256": "f5bde970af2b75eab9450a585e0f26c3eb36f77c59a6e37fad5f3b715d84e453"
     },
     {
       "path": "unity_fonts.py",
-      "bytes": 12822,
-      "sha256": "90308ae3c4752bb0db7418852c45b65b1f5123f419de8c94df22394c96812e70"
+      "bytes": 15715,
+      "sha256": "dd9c3288cb11bffd44ed2ffa6aeb5b446e1ef0b1e4f75a0892194070e5a6f08f"
     },
     {
       "path": "unity_serialized.py",

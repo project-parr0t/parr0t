@@ -31,6 +31,42 @@ class BoundaryTests(unittest.TestCase):
             path.write_text(json.dumps({'results':[good]}),encoding='utf-8')
             self.assertEqual(sdk.translations(plan,path),{'synthetic-1':good['text']})
 
+    def test_empty_target_rejected_unless_core_empty_target_allowed(self):
+        from game_l10n.store import stable_hash
+        source = 'Optional'
+        plan = {'files':[{'bindings':[{'id':'seg-1','source':source}]}]}
+        with tempfile.TemporaryDirectory(prefix='synthetic-empty-') as directory:
+            path = Path(directory)/'results.json'
+            for empty in ('', '   '):
+                path.write_text(json.dumps({'results':[{'segment_id':'seg-1','source':source,'text':empty,'status':'reviewed'}]}),encoding='utf-8')
+                with self.subTest(empty=empty), self.assertRaisesRegex(ValueError,'RESULT_EMPTY_TARGET'):
+                    sdk.translations(plan,path)
+            composition = {
+                'target_id':'seg-1',
+                'source_sha256':sdk.digest(source.encode('utf-8')),
+                'ui_slot_role':'template_fragment',
+                'ui_composed_with_ids':['seg-2'],
+                'ui_render_pattern':'Prefix {value}',
+                'ui_fixed_target_prefix':'Prefix ',
+                'ui_fixed_target_suffix':'',
+            }
+            plan['files'][0]['bindings'][0]['metadata'] = {
+                'ui_slot_role':'template_fragment',
+                'ui_composed_with_ids':['seg-2'],
+                'ui_render_pattern':'Prefix {value}',
+                'ui_fixed_target_prefix':'Prefix ',
+                'ui_fixed_target_suffix':'',
+                'ui_empty_target':{
+                    'schema':'parr0t.ui-empty-target/v1',
+                    'reason_code':'optional_grammatical_slot',
+                    'source_sha256':composition['source_sha256'],
+                    'composition_sha256':stable_hash(composition),
+                    'evidence_sha256':'a'*64,
+                },
+            }
+            path.write_text(json.dumps({'results':[{'segment_id':'seg-1','source':source,'text':'','status':'reviewed'}]}),encoding='utf-8')
+            self.assertEqual(sdk.translations(plan,path),{'seg-1':''})
+
 
 @unittest.skipUnless(importlib.util.find_spec('UnityPy') is not None,'Install pinned private UnityPy')
 class ProfileTests(unittest.TestCase):
@@ -139,3 +175,30 @@ class ProfileTests(unittest.TestCase):
                 sdk.extract_inventory(self.source,self.workspace/'invalid-output')
         sdk.write_json(self.plan_path,self.plan)
         with self.assertRaises(ValueError): sdk.extract_inventory(self.source,self.source/'output')
+
+    def test_build_payload_requires_non_empty_bindings_env_before_within(self):
+        with patch.dict(os.environ,{'GAME_L10N_BINDINGS':''}):
+            with self.assertRaisesRegex(ValueError,'WORKSPACE_AND_BINDINGS_REQUIRED'):
+                sdk.build_payload(self.results(),self.workspace/'payload')
+
+    def test_parr0t_workspace_enforces_sdk_activation_and_extractor_preparation(self):
+        from game_l10n.errors import ConfigurationError
+        from game_l10n.workspace import initialize_workspace
+        repo = Path(__file__).resolve().parents[1]
+        parr0t_work = self.root/'parr0t-work'
+        initialize_workspace(parr0t_work, repo, game_roots=[self.source])
+        plan_path = parr0t_work/'bindings.json'
+        sdk.write_json(plan_path, self.plan)
+        with patch.dict(os.environ,{'GAME_L10N_WORKDIR':str(parr0t_work),'GAME_L10N_BINDINGS':str(plan_path)}):
+            with self.assertRaises(ConfigurationError):
+                sdk.extract_inventory(self.source,parr0t_work/'inv-unactivated')
+            target = {'engine':'unity','version':'6000.4','branch':'sdk-unity-6000.4'}
+            with patch('game_l10n.workspace.require_sdk_activation',return_value={'target':target}), \
+                 patch('game_l10n.extractor_preparation.require_extractor_preparation',
+                       side_effect=ConfigurationError('E_EXTRACTOR_PREPARATION_PENDING: pending')):
+                with self.assertRaisesRegex(ConfigurationError,'E_EXTRACTOR_PREPARATION_PENDING'):
+                    sdk.extract_inventory(self.source,parr0t_work/'inv-unprepared')
+            with patch('game_l10n.workspace.require_sdk_activation',return_value={'target':target}), \
+                 patch('game_l10n.extractor_preparation.require_extractor_preparation',return_value={'status':'ready'}):
+                summary = sdk.extract_inventory(self.source,parr0t_work/'inv-ready')
+                self.assertEqual(summary['segments'],1)

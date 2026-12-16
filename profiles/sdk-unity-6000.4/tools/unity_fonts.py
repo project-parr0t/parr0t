@@ -55,6 +55,8 @@ def native_metrics(data):
         if tag in tables or offset + size > len(data):
             raise ValueError('FONT_TABLE_BOUNDARY_INVALID')
         tables[tag] = (offset, size)
+    if b'fvar' in tables:
+        raise ValueError('VARIABLE_FONT_UNSUPPORTED')
     for tag, size in ((b'head', 20), (b'hhea', 10), (b'OS/2', 90), (b'post', 12)):
         if tag not in tables or tables[tag][1] < size:
             raise ValueError('FONT_METRICS_LAYOUT_UNSUPPORTED')
@@ -108,6 +110,9 @@ def build_group(trees, font_bytes, *, names, label, ids, repertoire, space_advan
     width, height = tmp['m_AtlasWidth'], tmp['m_AtlasHeight']
     if width <= 1 or height <= 1:
         raise ValueError('DYNAMIC_ATLAS_DIMENSIONS_INVALID')
+    padding = tmp.get('m_AtlasPadding', tmp.get('m_fontInfo', {}).get('Padding', tmp.get('m_CreationSettings', {}).get('padding')))
+    if padding is not None and (type(padding) is not int or padding < 0):
+        raise ValueError('DYNAMIC_ATLAS_PADDING_INVALID')
     tmp['m_FreeGlyphRects'] = [dict(m_X=0, m_Y=0, m_Width=width-1, m_Height=height-1)]
     tmp['m_FontFeatureTable'] = {k: [] for k in tmp['m_FontFeatureTable']}
     tmp['m_KerningTable'] = {k: [] for k in tmp['m_KerningTable']}
@@ -123,10 +128,27 @@ def build_group(trees, font_bytes, *, names, label, ids, repertoire, space_advan
         strikethroughThickness=face['m_StrikethroughThickness'],
         TabWidth=face['m_TabWidth']*tmp['tabSize'], AtlasWidth=float(width), AtlasHeight=float(height))
     material['m_Name'] = label+' SDF Material'
-    main = [v for k, v in material['m_SavedProperties']['m_TexEnvs'] if k == '_MainTex']
+    saved = material['m_SavedProperties']
+    main = [v for k, v in saved['m_TexEnvs'] if k == '_MainTex']
     if len(main) != 1:
         raise ValueError('ATLAS_MATERIAL_BINDING_AMBIGUOUS')
     main[0]['m_Texture'] = pointer(texture_id)
+    if 'm_Floats' in saved:
+        updates = {'_TextureWidth': float(width), '_TextureHeight': float(height)}
+        if padding is not None:
+            updates['_GradientScale'] = float(padding + 1)
+        floats = saved['m_Floats']
+        seen_props = {}
+        for idx, pair in enumerate(floats):
+            prop_name = pair[0]
+            if prop_name in updates:
+                if prop_name in seen_props:
+                    raise ValueError('ATLAS_MATERIAL_BINDING_AMBIGUOUS')
+                seen_props[prop_name] = idx
+                floats[idx] = (prop_name, updates[prop_name]) if isinstance(pair, tuple) else [prop_name, updates[prop_name]]
+        for prop_name, value in updates.items():
+            if prop_name not in seen_props:
+                floats.append((prop_name, value))
     texture['m_Name'] = label+' SDF Atlas'
     if (texture['m_Width'], texture['m_Height'], texture['m_TextureFormat']) != (1, 1, 1):
         raise ValueError('DYNAMIC_ATLAS_TEMPLATE_CHANGED')
@@ -186,20 +208,45 @@ def integrate(members, groups, fallbacks):
             file.objects[oid] = clone
             additions.setdefault(name, set()).add(oid)
             expected[name, oid], node_map[name, oid] = canonical, schema
-        prepared.append((name, ids[1], node))
+        prepared.append((name, ids[1]))
     for binding in fallbacks:
         name, oid = binding['member'], binding['object_id']
         index = binding.get('group')
         if type(index) is not int or index < 0 or index >= len(prepared):
             raise ValueError('FALLBACK_GROUP_BINDING_INVALID')
-        group_name, tmp_id, node = prepared[index]
+        group_name, tmp_id = prepared[index]
+        if name not in files or oid not in files[name].objects:
+            raise ValueError('FALLBACK_BINDING_AMBIGUOUS')
         file = files[name]
         obj = file.objects[oid]
-        if oid in additions.get(name, set()) or (name, oid) in expected or obj.type.name != 'MonoBehaviour':
+        if oid in additions.get(name, set()) or obj.type.name != 'MonoBehaviour':
             raise ValueError('FALLBACK_BINDING_AMBIGUOUS')
-        tree = obj.read_typetree(nodes=node)
-        if obj.save_typetree(tree, nodes=node) != before[name][2][oid][1]:
-            raise ValueError('FALLBACK_TREE_NOT_LOSSLESS')
+        target_node = None
+        if binding.get('node') is not None:
+            target_node = (aligned_behaviour_node(binding['node'])
+                           if binding.get('align_enabled', True)
+                           else TypeTreeNode.from_list(binding['node']))
+        if (name, oid) in expected:
+            existing_node = node_map[name, oid]
+            if binding.get('node') is not None:
+                if existing_node is None or target_node.to_dict_list() != existing_node.to_dict_list():
+                    raise ValueError('FALLBACK_BINDING_AMBIGUOUS')
+            target_node = existing_node
+            tree = expected[name, oid]
+        else:
+            tree = obj.read_typetree(nodes=target_node)
+            if obj.save_typetree(tree, nodes=target_node) != before[name][2][oid][1]:
+                raise ValueError('FALLBACK_TREE_NOT_LOSSLESS')
+        field = binding.get('field')
+        if field is not None:
+            if field not in {'m_FallbackFontAssetTable', 'm_fallbackFontAssets'} or not isinstance(tree.get(field), list):
+                raise ValueError('FALLBACK_FIELD_INVALID')
+        elif isinstance(tree.get('m_FallbackFontAssetTable'), list):
+            field = 'm_FallbackFontAssetTable'
+        elif isinstance(tree.get('m_fallbackFontAssets'), list):
+            field = 'm_fallbackFontAssets'
+        else:
+            raise ValueError('FALLBACK_FIELD_INVALID')
         file_id = 0
         if name != group_name:
             matches = [i+1 for i, e in enumerate(file.externals) if e.path == group_name]
@@ -213,12 +260,12 @@ def integrate(members, groups, fallbacks):
                 file.externals.append(e)
                 file_id = len(file.externals)
         ref = pointer(tmp_id, file_id)
-        if ref in tree['m_FallbackFontAssetTable']:
+        if ref in tree[field]:
             raise ValueError('FALLBACK_ALREADY_BOUND')
-        tree['m_FallbackFontAssetTable'].append(ref)
-        obj.save_typetree(tree, nodes=node)
+        tree[field].append(ref)
+        obj.save_typetree(tree, nodes=target_node)
         changes.setdefault(name, set()).add(oid)
-        expected[name, oid], node_map[name, oid] = tree, node
+        expected[name, oid], node_map[name, oid] = tree, target_node
     outputs = {name: file.save() for name, file in files.items()
                if additions.get(name) or changes.get(name)}
     for name, raw in outputs.items():

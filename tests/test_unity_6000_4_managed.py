@@ -86,3 +86,12 @@ class ManagedTests(unittest.TestCase):
         self.assertEqual(result.returncode,0,result.stderr.decode())
         self.assertEqual(json.loads(result.stdout)['status'],'bound')
         self.assertFalse(Path(request['output']).exists())
+
+    def test_non_string_source_or_target_rejected_as_invalid_before_operand_check(self):
+        base=self.request()
+        row=base['literals'][0]
+        for bad_row in (dict(row,source=123),dict(row,source=None),dict(row,target=123),dict(row,target=None)):
+            with self.subTest(bad_row=bad_row):
+                result=self.invoke(dict(base,literals=[bad_row]))
+                self.assertNotEqual(result.returncode,0)
+                self.assertIn(b'MANAGED_LITERAL_INVALID',result.stderr)

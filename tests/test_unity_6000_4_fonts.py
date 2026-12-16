@@ -2,7 +2,7 @@
 import copy
 import importlib.util
 import unittest
-from tests.unity_6000_4_fixtures import font_members, font_trees, sfnt
+from tests.unity_6000_4_fixtures import font_members, font_trees, schema, serialized, sfnt
 import unity_fonts as sdk
 from unity_serialized import environment, metadata
 
@@ -24,6 +24,12 @@ class FontGroupTests(unittest.TestCase):
         self.assertEqual(tmp['m_CreationSettings']['characterSequence'],'65,66')
         self.assertEqual(tmp['m_GlyphTable'],[])
         self.assertEqual((texture['m_Width'],texture['m_Height']),(1,1))
+        self.assertEqual(dict(material['m_SavedProperties']['m_Floats']),
+                         {'_TextureWidth':512.0,'_TextureHeight':512.0,'_GradientScale':6.0})
+
+    def test_variable_font_fvar_table_is_rejected(self):
+        with self.assertRaisesRegex(ValueError,'VARIABLE_FONT_UNSUPPORTED'):
+            sdk.native_metrics(sfnt(extra_tags=[(b'fvar',16)]))
 
     def test_bad_metric_boundaries_and_atlas_templates_fail(self):
         for raw in [b'',sfnt()[:50],b'SYNTHETIC_NOT_SFNT']:
@@ -75,3 +81,29 @@ class FontIntegrationTests(unittest.TestCase):
         for index in [-1,True,0.0,1,None]:
             with self.subTest(index=index),self.assertRaisesRegex(ValueError,'FALLBACK_GROUP_BINDING_INVALID'):
                 sdk.integrate(members,[group],[dict(member='synthetic-b',object_id=50,group=index)])
+
+    def test_integrate_supports_multiple_fallbacks_on_same_target_and_distinct_settings_typetree(self):
+        members,group0 = font_members()
+        group1 = dict(group0,new_ids=[200,201,202,203],names=['Synthetic Target','Bold'],
+                      label='SYNTHETIC_DYNAMIC_BOLD')
+        settings_tree = {'m_GameObject':sdk.pointer(0),'m_Enabled':1,'m_Script':sdk.pointer(998),
+                         'm_Name':'TMP Settings','m_fallbackFontAssets':[sdk.pointer(777)],
+                         'm_defaultFontSize':18}
+        settings_rec = schema(settings_tree,'MonoBehaviour')
+        members['synthetic-settings'] = serialized([(80,114,settings_rec,settings_tree)])
+        result = sdk.integrate(
+            members,
+            [group0,group1],
+            [
+                dict(member='synthetic-b',object_id=50,group=0),
+                dict(member='synthetic-b',object_id=50,group=1),
+                dict(member='synthetic-settings',object_id=80,group=0,node=settings_rec),
+                dict(member='synthetic-settings',object_id=80,group=1),
+            ],
+        )
+        b = environment(result['synthetic-b']).file
+        s = environment(result['synthetic-settings']).file
+        self.assertEqual(b.objects[50].read_typetree()['m_FallbackFontAssetTable'],
+                         [sdk.pointer(777),sdk.pointer(101,1),sdk.pointer(201,1)])
+        self.assertEqual(s.objects[80].read_typetree()['m_fallbackFontAssets'],
+                         [sdk.pointer(777),sdk.pointer(101,1),sdk.pointer(201,1)])

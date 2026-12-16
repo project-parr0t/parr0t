@@ -116,9 +116,9 @@ def bundle(members):
     return file.save(packer='lz4')
 
 
-def sfnt():
+def sfnt(extra_tags=()):
     """Minimal metric-only synthetic SFNT; never a usable font program."""
-    tags = [(b'head',20),(b'hhea',10),(b'OS/2',90),(b'post',12)]
+    tags = [(b'head',20),(b'hhea',10),(b'OS/2',90),(b'post',12), *extra_tags]
     raw = bytearray(b'OTTO'+struct.pack('>HHHH',len(tags),0,0,0))
     offset = 12+len(tags)*16
     positions = {}
@@ -150,7 +150,7 @@ def font_trees():
         m_AtlasPopulationMode=1,InternalDynamicOS=0,m_GlyphTable=[],m_CharacterTable=[],
         m_AtlasTextures=[pointer(40)],m_AtlasTextureIndex=0,m_IsMultiAtlasTexturesEnabled=1,
         m_UsedGlyphRects=[],m_FallbackFontAssetTable=[pointer(777)],m_glyphInfoList=[],
-        fallbackFontAssets=[],atlas=pointer(),m_AtlasWidth=512,m_AtlasHeight=512,
+        fallbackFontAssets=[],atlas=pointer(),m_AtlasWidth=512,m_AtlasHeight=512,m_AtlasPadding=5,
         m_FreeGlyphRects=[dict(m_X=0,m_Y=0,m_Width=511,m_Height=511)],
         m_FontFeatureTable={'syntheticFeature':[]}, m_KerningTable={'syntheticPair':[]},
         m_CreationSettings=dict(sourceFontFileName='',sourceFontFileGUID='',
@@ -161,7 +161,8 @@ def font_trees():
     tmp['m_FaceInfo'].update(m_FamilyName='Synthetic Sans',m_StyleName='Regular',m_UnitsPerEM=1000)
     tmp['m_fontInfo'].update(Name='Synthetic Sans',CharacterCount=0)
     material = {'m_Name':'SYNTHETIC_MATERIAL','m_Shader':pointer(888),
-                'm_SavedProperties':{'m_TexEnvs':[('_MainTex',{'m_Texture':pointer(40)})]}}
+                'm_SavedProperties':{'m_TexEnvs':[('_MainTex',{'m_Texture':pointer(40)})],
+                                     'm_Floats':[('_TextureWidth',1.0),('_TextureHeight',1.0),('_GradientScale',1.0)]}}
     texture = {'m_Name':'SYNTHETIC_ATLAS','m_Width':1,'m_Height':1,'m_TextureFormat':1,
                'm_StreamData':{'size':0,'path':''},'image data':b'\0'}
     return font,tmp,material,texture

@@ -99,11 +99,13 @@ public static class ManagedLiteralWriter {
                 var method=methods[token];
                 Require(method.FullName == Text(row["method_full_name"]) && method.HasBody, "MANAGED_METHOD_CHANGED");
                 Require(seen.Add(token+":"+offset), "MANAGED_SITE_AMBIGUOUS");
+                Require(row.ContainsKey("source") && row.ContainsKey("target")
+                    && row["source"] is string && row["target"] is string, "MANAGED_LITERAL_INVALID");
                 var instructions=method.Body.Instructions.Where(x => x.Offset == offset).ToArray();
                 Require(instructions.Length == 1 && instructions[0].OpCode.Code == Code.Ldstr
-                    && (string)instructions[0].Operand == Text(row["source"]), "MANAGED_LITERAL_CHANGED");
-                Require(row["source"] is string && row["target"] is string, "MANAGED_LITERAL_INVALID");
-                instructions[0].Operand=Text(row["target"]); count++;
+                    && instructions[0].Operand is string
+                    && (string)instructions[0].Operand == (string)row["source"], "MANAGED_LITERAL_CHANGED");
+                instructions[0].Operand=(string)row["target"]; count++;
                 expected[token]=Body(method);
             }
             Require(count > 0, "MANAGED_BINDINGS_EMPTY");
