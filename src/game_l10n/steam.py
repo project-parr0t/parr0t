@@ -527,9 +527,29 @@ def validate_steam_package(package_path: Path) -> dict[str, Any]:
         validated_custom = _custom_errors({"custom_errors": custom_errors})
         if custom_errors != validated_custom:
             raise SteamPackageError("Package custom error registry is not canonical")
+        display_name = manifest.get("display_name")
+        if not isinstance(display_name, str) or not display_name.strip() or any(ord(character) < 32 for character in display_name):
+            raise SteamPackageError("Package display_name is invalid")
         steam_contract = manifest.get("steam")
         if not isinstance(steam_contract, dict):
             raise SteamPackageError("Package Steam contract is not supported")
+        app_id = steam_contract.get("app_id")
+        install_dir = steam_contract.get("install_dir")
+        if not isinstance(app_id, str) or not app_id.isdecimal():
+            raise SteamPackageError("steam.app_id must contain decimal digits only")
+        if (
+            not isinstance(install_dir, str)
+            or not install_dir.strip()
+            or any(item in install_dir for item in ("/", "\\", ":"))
+            or install_dir in {".", ".."}
+            or any(ord(character) < 32 for character in install_dir)
+        ):
+            raise SteamPackageError("steam.install_dir must be one directory name")
+        required_files = steam_contract.get("required_files")
+        if not isinstance(required_files, list) or not all(isinstance(item, str) for item in required_files):
+            raise SteamPackageError("steam.required_files must be a list of relative paths")
+        for req_file in required_files:
+            _safe_relative(req_file, field="steam.required_files")
         source_bindings = steam_contract.get("source_bindings", [])
         validated_bindings = _source_bindings(
             {"source_bindings": source_bindings}, validated_custom
