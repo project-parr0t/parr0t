@@ -1383,6 +1383,39 @@ class NeonHostTests(unittest.TestCase):
             self.assertEqual(tok2, 0)
             self.assertEqual(res2["c3"]["text"], "KO:SYNTHETIC CHOICE")
 
+    def test_structural_equiv_ignores_plumbing_and_flat_table_neighbors_but_keeps_face_index(self) -> None:
+        from game_l10n.neon_host import _structural_equiv_key
+
+        def row(tid: str, src: str, *, prev: str = "", nxt: str = "", ctx: dict | None = None, kind: str = "dialogue") -> dict:
+            return {
+                "target_id": tid,
+                "segment": {
+                    "id": tid,
+                    "source": src,
+                    "speaker": "",
+                    "previous": prev,
+                    "next": nxt,
+                    "metadata": {"kind": kind, "context": ctx or {}},
+                },
+            }
+
+        # Same source/prev/next/face_index & branch values, differing only in plumbing & indent key
+        d1 = row("d1", "SYNTHETIC LINE", prev="P", nxt="N", ctx={"conditions": {"s": 1}, "indent": 0, "trigger": 0, "switch_id": 2, "message": {"face_index": 3}, "branches": {"0": "OPT"}})
+        d2 = row("d2", "SYNTHETIC LINE", prev="P", nxt="N", ctx={"conditions": {"s": 9}, "indent": 2, "trigger": 1, "switch_id": 8, "message": {"face_index": 3}, "branches": {"2": "OPT"}})
+        d_face = row("d3", "SYNTHETIC LINE", prev="P", nxt="N", ctx={"message": {"face_index": 6}, "branches": {"0": "OPT"}})
+        d_prev = row("d4", "SYNTHETIC LINE", prev="OTHER_P", nxt="N", ctx={"message": {"face_index": 3}, "branches": {"0": "OPT"}})
+
+        self.assertEqual(_structural_equiv_key(d1, "translation"), _structural_equiv_key(d2, "translation"))
+        self.assertNotEqual(_structural_equiv_key(d1, "translation"), _structural_equiv_key(d_face, "translation"))
+        self.assertNotEqual(_structural_equiv_key(d1, "translation"), _structural_equiv_key(d_prev, "translation"))
+
+        # Flat database / system_ui tables ignore artificial sibling prev/next and record_id, preserve field
+        db1 = row("db1", "SYNTHETIC ITEM", prev="SIB_1", nxt="SIB_2", kind="database", ctx={"record_id": 1, "field": "name"})
+        db2 = row("db2", "SYNTHETIC ITEM", prev="SIB_9", nxt="SIB_10", kind="database", ctx={"record_id": 22, "field": "name"})
+        db_desc = row("db3", "SYNTHETIC ITEM", prev="SIB_9", nxt="SIB_10", kind="database", ctx={"record_id": 22, "field": "description"})
+        self.assertEqual(_structural_equiv_key(db1, "translation"), _structural_equiv_key(db2, "translation"))
+        self.assertNotEqual(_structural_equiv_key(db1, "translation"), _structural_equiv_key(db_desc, "translation"))
+
 
 if __name__ == "__main__":
     unittest.main()

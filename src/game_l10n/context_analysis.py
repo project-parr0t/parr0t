@@ -47,8 +47,21 @@ _CONTEXT_DEDUP_EXCLUDED_CONTEXT_FIELDS = frozenset(
     {
         "command_index",
         "flow_position",
+        "conditions",
+        "indent",
+        "trigger",
+        "switch_id",
+        "record_id",
     }
 )
+_CONTEXT_DEDUP_CHOICE_EXTRA_EXCLUDED_CONTEXT_FIELDS = frozenset(
+    {
+        "map_display_name",
+        "branches",
+        "message",
+    }
+)
+_CONTEXT_DEDUP_STANDALONE_KINDS = frozenset({"choice", "database", "system_ui"})
 _CONTEXT_DEDUP_EXCLUDED_RENDER_APP_FIELDS = frozenset(
     {
         "argument_start",
@@ -754,8 +767,16 @@ def parse_context_dedup_window(raw: Any) -> int:
     return int(raw)
 
 
-def _dedup_normalized_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
+def _dedup_normalized_metadata(metadata: dict[str, Any], *, speaker: str = "") -> dict[str, Any]:
     """Keep semantic and structural metadata while dropping positional IDs."""
+
+    kind = str(metadata.get("kind") or "")
+    speakerless_choice = (not speaker) and (kind == "choice")
+    ctx_drop = (
+        _CONTEXT_DEDUP_EXCLUDED_CONTEXT_FIELDS | _CONTEXT_DEDUP_CHOICE_EXTRA_EXCLUDED_CONTEXT_FIELDS
+        if speakerless_choice
+        else _CONTEXT_DEDUP_EXCLUDED_CONTEXT_FIELDS
+    )
 
     normalized: dict[str, Any] = {}
     for key, value in metadata.items():
@@ -764,11 +785,16 @@ def _dedup_normalized_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
         if key == "protected_tokens" and isinstance(value, list) and not value:
             continue
         if key == "context" and isinstance(value, dict):
-            stripped_ctx = {
-                sub_key: sub_val
-                for sub_key, sub_val in value.items()
-                if sub_key not in _CONTEXT_DEDUP_EXCLUDED_CONTEXT_FIELDS
-            }
+            stripped_ctx: dict[str, Any] = {}
+            for sub_key, sub_val in value.items():
+                if sub_key in ctx_drop:
+                    continue
+                if sub_key == "branches" and isinstance(sub_val, dict):
+                    labels = sorted({str(v) for v in sub_val.values() if isinstance(v, str) and v.strip()})
+                    if labels:
+                        stripped_ctx[sub_key] = labels
+                else:
+                    stripped_ctx[sub_key] = sub_val
             if stripped_ctx:
                 normalized[key] = stripped_ctx
         elif key == "display_scope_evidence" and isinstance(value, dict):
@@ -795,7 +821,7 @@ def _segment_dedup_row_key(segment: Segment) -> str:
             "speaker": segment.speaker,
             "domains": sorted(infer_segment_domains(segment)),
             "disposition": classify_context_disposition(segment)[0],
-            "metadata": _dedup_normalized_metadata(segment.metadata),
+            "metadata": _dedup_normalized_metadata(segment.metadata, speaker=segment.speaker),
         }
     )
 
@@ -850,31 +876,35 @@ def build_context_dedup_plan(
     for idx, segment in enumerate(segments):
         if eligible_ids is not None and segment.id not in eligible_ids:
             continue
-        cur_bnd = boundaries[idx]
-        left_tokens: list[str] = []
-        crossed_left = False
-        for offset in range(1, window + 1):
-            j = idx - offset
-            if not crossed_left and j >= 0 and boundaries[j] == cur_bnd:
-                left_tokens.append(row_keys[j])
-            else:
-                crossed_left = True
-                left_tokens.append("<BND>")
-        left_tokens.reverse()
+        kind = str(segment.metadata.get("kind") or "")
+        if not segment.speaker and kind in _CONTEXT_DEDUP_STANDALONE_KINDS:
+            win_sig = hashlib.sha256(f"standalone:{kind}:{row_keys[idx]}".encode("utf-8")).hexdigest()
+        else:
+            cur_bnd = boundaries[idx]
+            left_tokens: list[str] = []
+            crossed_left = False
+            for offset in range(1, window + 1):
+                j = idx - offset
+                if not crossed_left and j >= 0 and boundaries[j] == cur_bnd:
+                    left_tokens.append(row_keys[j])
+                else:
+                    crossed_left = True
+                    left_tokens.append("<BND>")
+            left_tokens.reverse()
 
-        right_tokens: list[str] = []
-        crossed_right = False
-        for offset in range(1, window + 1):
-            j = idx + offset
-            if not crossed_right and j < n and boundaries[j] == cur_bnd:
-                right_tokens.append(row_keys[j])
-            else:
-                crossed_right = True
-                right_tokens.append("<BND>")
+            right_tokens: list[str] = []
+            crossed_right = False
+            for offset in range(1, window + 1):
+                j = idx + offset
+                if not crossed_right and j < n and boundaries[j] == cur_bnd:
+                    right_tokens.append(row_keys[j])
+                else:
+                    crossed_right = True
+                    right_tokens.append("<BND>")
 
-        win_sig = hashlib.sha256(
-            "\n".join([*left_tokens, row_keys[idx], *right_tokens]).encode("utf-8")
-        ).hexdigest()
+            win_sig = hashlib.sha256(
+                "\n".join([*left_tokens, row_keys[idx], *right_tokens]).encode("utf-8")
+            ).hexdigest()
         canon_id = seen_windows.get(win_sig)
         if canon_id is None:
             seen_windows[win_sig] = segment.id
