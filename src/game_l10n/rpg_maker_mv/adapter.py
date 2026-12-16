@@ -7,7 +7,7 @@ import json
 import re
 import tempfile
 import zipfile
-from collections import Counter
+from collections import Counter, deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Mapping
@@ -17,8 +17,9 @@ from ..errors import GameL10nError
 from ..models import Segment
 from ..validators import DEFAULT_PROTECTED_PATTERNS, validate_integrity
 from .display import (
-    MAP_INFO, IndependentInventory, binding_metadata, display_accounting, independent_segments, script_displays,
-    source_census, structural_facts, target_id,
+    CHOICE_COND_TOKEN_RE, MAP_INFO, IndependentInventory, binding_metadata, display_accounting,
+    has_choice_condition_plugin, independent_segments, script_displays, source_census,
+    split_choice_condition_span, structural_facts, target_id,
 )
 
 
@@ -150,8 +151,132 @@ def _literal_script_reference(script: str, function: str) -> tuple[set[int], boo
     return values, dynamic
 
 
+_PLUGIN_DYNAMIC_MAP_RE = re.compile(r"\b(?:reserveTransfer|performTransfer|loadMapData)\b")
+_PLUGIN_DYNAMIC_COMMON_RE = re.compile(r"\b(?:reserveCommonEvent|setupCommonEvent)\b")
+_PLUGIN_DYNAMIC_TROOP_RE = re.compile(r"\bBattleManager\.setup\b")
+_PLUGIN_COMMAND_DEF_RE = re.compile(r"\bpluginCommand\b")
+
+
+def _masked_js_code(source: str) -> str:
+    from .display import LEXICAL
+
+    chars = list(source)
+    for token in LEXICAL.finditer(source):
+        chars[token.start():token.end()] = " " * len(token[0])
+    return "".join(chars)
+
+
+def _extract_plugin_param_common_events(value: Any, *, key_hint: str = "") -> set[int]:
+    found: set[int] = set()
+    if isinstance(value, str):
+        stripped = value.strip()
+        if stripped.startswith(("[", "{")):
+            try:
+                return _extract_plugin_param_common_events(json.loads(stripped), key_hint=key_hint)
+            except ValueError:
+                return set()
+        if re.fullmatch(r"\d+", stripped) and "commonevent" in key_hint.replace("_", "").casefold():
+            val = int(stripped)
+            if val > 0:
+                found.add(val)
+        return found
+    if type(value) is int and value > 0 and "commonevent" in key_hint.replace("_", "").casefold():
+        return {value}
+    if isinstance(value, list):
+        for item in value:
+            found.update(_extract_plugin_param_common_events(item, key_hint=key_hint))
+    elif isinstance(value, dict):
+        for sub_key, sub_val in value.items():
+            found.update(_extract_plugin_param_common_events(sub_val, key_hint=str(sub_key)))
+    return found
+
+
+def _analyze_plugin_scope_effects(
+    external_sources: Mapping[str, str] | None,
+    active_plugin_configs: Iterable[Mapping[str, Any]] | None = None,
+) -> tuple[set[str], set[str], set[str]]:
+    """Lexically inspect active scripts/plugins for fixed roots and actual dynamic graph edges."""
+    roots: set[str] = set()
+    root_dynamic: set[str] = set()
+    plugin_cmd_dynamic: set[str] = set()
+
+    for plugin in active_plugin_configs or ():
+        if not isinstance(plugin, Mapping) or not plugin.get("status"):
+            continue
+        params = plugin.get("parameters")
+        if isinstance(params, Mapping):
+            for ce_id in _extract_plugin_param_common_events(params):
+                roots.add(_scope_node("common", ce_id))
+
+    for filename, source in sorted((external_sources or {}).items()):
+        if not filename.endswith(".js"):
+            continue
+        code = _masked_js_code(source)
+        file_dynamic: set[str] = set()
+        for function, category, pattern in (
+            ("reserveTransfer", "map", _PLUGIN_DYNAMIC_MAP_RE),
+            ("reserveCommonEvent", "common", _PLUGIN_DYNAMIC_COMMON_RE),
+            ("BattleManager.setup", "troop", _PLUGIN_DYNAMIC_TROOP_RE),
+        ):
+            values, unresolved = _literal_script_reference(code, function)
+            roots.update(_scope_node(category, value) for value in values if value > 0)
+            if unresolved or pattern.search(code):
+                file_dynamic.add(category)
+        if filename.startswith("js/plugins/"):
+            root_dynamic.update(file_dynamic)
+            if _PLUGIN_COMMAND_DEF_RE.search(code):
+                plugin_cmd_dynamic.update(file_dynamic)
+        else:
+            root_dynamic.update(file_dynamic)
+
+    return roots, root_dynamic, plugin_cmd_dynamic
+
+
+def _current_map_id_only_vars(documents: Mapping[str, Any]) -> frozenset[int]:
+    """Identify variables written ONLY with the current Map ID (`code 122` GameData->MapID)."""
+    map_id_writes: set[int] = set()
+    other_writes: set[int] = set()
+    for _, commands in _all_document_command_lists(documents):
+        for command in commands:
+            if not isinstance(command, Mapping):
+                continue
+            code = command.get("code")
+            params = command.get("parameters", [])
+            if code == 122 and isinstance(params, list) and len(params) >= 5:
+                start_v, end_v = params[0], params[1]
+                if type(start_v) is not int or type(end_v) is not int or start_v > end_v:
+                    continue
+                is_map_capture = (
+                    start_v == end_v
+                    and params[2] == 0
+                    and params[3] == 3
+                    and params[4] == 7
+                    and (len(params) < 6 or params[5] == 0)
+                )
+                if is_map_capture:
+                    map_id_writes.add(start_v)
+                else:
+                    other_writes.update(range(start_v, end_v + 1))
+            elif code in {355, 655} and isinstance(params, list) and params and isinstance(params[0], str):
+                if "$gameVariables.setValue" in _masked_js_code(params[0]):
+                    return frozenset()
+    return frozenset(map_id_writes - other_writes)
+
+
+def _all_document_command_lists(documents: Mapping[str, Any]) -> Iterable[tuple[str, list[dict[str, Any]]]]:
+    for filename, document in sorted(documents.items()):
+        if re.fullmatch(r"Map\d+\.json", filename) and isinstance(document, dict):
+            map_id = int(re.search(r"\d+", filename).group())
+            yield from _event_command_lists({**document, "_scope_id": map_id}, "map")
+    yield from _event_command_lists(documents.get("CommonEvents.json", []), "common")
+    yield from _event_command_lists(documents.get("Troops.json", []), "troop")
+
+
 def _command_scope_references(
     commands: Iterable[Mapping[str, Any]],
+    *,
+    safe_map_return_vars: frozenset[int] = frozenset(),
+    plugin_cmd_dynamic: frozenset[str] = frozenset({"map", "common", "troop"}),
 ) -> tuple[set[str], set[str]]:
     references: set[str] = set()
     dynamic: set[str] = set()
@@ -165,6 +290,13 @@ def _command_scope_references(
         if code == 201:
             if len(parameters) >= 2 and parameters[0] == 0 and type(parameters[1]) is int:
                 references.add(_scope_node("map", parameters[1]))
+            elif (
+                len(parameters) >= 2
+                and parameters[0] == 1
+                and type(parameters[1]) is int
+                and parameters[1] in safe_map_return_vars
+            ):
+                pass  # Capturing and returning to a previously visited Map ID cannot expand reachable maps.
             else:
                 dynamic.add("map")
         elif code == 117:
@@ -178,7 +310,7 @@ def _command_scope_references(
             elif not parameters or parameters[0] != 2:
                 dynamic.add("troop")
         elif code in {355, 655}:
-            script = parameters[0] if parameters and isinstance(parameters[0], str) else ""
+            script = _masked_js_code(parameters[0]) if parameters and isinstance(parameters[0], str) else ""
             for function, category in (
                 ("reserveTransfer", "map"),
                 ("reserveCommonEvent", "common"),
@@ -188,17 +320,20 @@ def _command_scope_references(
                 references.update(_scope_node(category, value) for value in values)
                 if unresolved:
                     dynamic.add(category)
-            if script.strip() and SCRIPT_DISPLAY_ONLY_RE.fullmatch(script) is None:
+            if script.strip() and SCRIPT_DISPLAY_ONLY_RE.fullmatch(parameters[0] if parameters and isinstance(parameters[0], str) else "") is None:
                 dynamic.update({"map", "common", "troop"})
         elif code == 356:
             value = parameters[0] if parameters and isinstance(parameters[0], str) else ""
             if not PLUGIN_DISPLAY_RE.match(value):
-                dynamic.update({"map", "common", "troop"})
+                dynamic.update(plugin_cmd_dynamic)
     return references, dynamic
 
 
 def _scope_graph(
-    documents: Mapping[str, Any], external_sources: Mapping[str, str] | None = None
+    documents: Mapping[str, Any],
+    external_sources: Mapping[str, str] | None = None,
+    *,
+    active_plugin_configs: Iterable[Mapping[str, Any]] | None = None,
 ) -> tuple[set[str], dict[str, set[str]], dict[str, set[str]]]:
     maps: dict[int, dict[str, Any]] = {}
     for filename, document in documents.items():
@@ -215,21 +350,35 @@ def _scope_graph(
     edges: dict[str, set[str]] = {node: set() for node in nodes}
     dynamic: dict[str, set[str]] = {node: set() for node in nodes}
 
+    plugin_roots, plugin_root_dyn, plugin_cmd_dyn = (
+        _analyze_plugin_scope_effects(external_sources, active_plugin_configs)
+        if external_sources is not None or active_plugin_configs is not None
+        else (set(), set(), {"map", "common", "troop"})
+    )
+    safe_map_return_vars = _current_map_id_only_vars(documents)
+    cmd_taint = frozenset(plugin_cmd_dyn)
+
     for map_id, document in maps.items():
         owner = _scope_node("map", map_id)
         for encounter in document.get("encounterList", []):
             if isinstance(encounter, dict) and type(encounter.get("troopId")) is int:
                 edges[owner].add(_scope_node("troop", encounter["troopId"]))
         for _, commands in _event_command_lists(document, "map"):
-            references, unresolved = _command_scope_references(commands)
+            references, unresolved = _command_scope_references(
+                commands, safe_map_return_vars=safe_map_return_vars, plugin_cmd_dynamic=cmd_taint
+            )
             edges[owner].update(references)
             dynamic[owner].update(unresolved)
     for owner, commands in _event_command_lists(commons, "common"):
-        references, unresolved = _command_scope_references(commands)
+        references, unresolved = _command_scope_references(
+            commands, safe_map_return_vars=safe_map_return_vars, plugin_cmd_dynamic=cmd_taint
+        )
         edges[owner].update(references)
         dynamic[owner].update(unresolved)
     for owner, commands in _event_command_lists(troops, "troop"):
-        references, unresolved = _command_scope_references(commands)
+        references, unresolved = _command_scope_references(
+            commands, safe_map_return_vars=safe_map_return_vars, plugin_cmd_dynamic=cmd_taint
+        )
         edges[owner].update(references)
         dynamic[owner].update(unresolved)
 
@@ -245,29 +394,121 @@ def _scope_graph(
         for index, row in enumerate(commons):
             if isinstance(row, dict) and row.get("trigger") in {1, 2}:
                 roots.add(_scope_node("common", index))
-    items = documents.get("Items.json", [])
-    if isinstance(items, list):
-        for row in items:
+    for doc_name in ("Items.json", "Skills.json"):
+        rows = documents.get(doc_name, [])
+        if isinstance(rows, list):
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                for effect in row.get("effects", []):
+                    if isinstance(effect, dict) and effect.get("code") == 44 and type(effect.get("dataId")) is int:
+                        roots.add(_scope_node("common", effect["dataId"]))
+    roots.update(plugin_roots)
+    if plugin_root_dyn:
+        dynamic.setdefault("root", set()).update(plugin_root_dyn)
+    return roots, edges, dynamic
+
+
+def _unused_template_diagnostics(documents: Mapping[str, Any]) -> dict[str, int]:
+    """Summarize unreferenced DB records and unused battle/menu UI template slots (diagnostic only)."""
+    enemies = [row for row in documents.get("Enemies.json", []) if isinstance(row, dict) and str(row.get("name", "")).strip()]
+    troops = [
+        row for row in documents.get("Troops.json", [])
+        if isinstance(row, dict) and (row.get("members") or any(isinstance(p, dict) and len(p.get("list") or []) > 1 for p in row.get("pages", [])))
+    ]
+    has_encounters = any(
+        isinstance(doc, dict) and bool(doc.get("encounterList"))
+        for fname, doc in documents.items()
+        if re.fullmatch(r"Map\d+\.json", fname)
+    )
+    has_battle_cmd = False
+    ref_items: set[int] = set()
+    ref_weapons: set[int] = set()
+    ref_armors: set[int] = set()
+    ref_actors: set[int] = set()
+    ref_classes: set[int] = set()
+    ref_skills: set[int] = set()
+    ref_states: set[int] = set()
+
+    system = documents.get("System.json", {})
+    if isinstance(system, Mapping):
+        for aid in system.get("partyMembers", []) or ():
+            if type(aid) is int:
+                ref_actors.add(aid)
+    for row in documents.get("Actors.json", []) or ():
+        if isinstance(row, dict) and type(row.get("id")) is int:
+            cid = row.get("classId")
+            if type(cid) is int and row["id"] in ref_actors:
+                ref_classes.add(cid)
+
+    for _, commands in _all_document_command_lists(documents):
+        for cmd in commands:
+            if not isinstance(cmd, Mapping):
+                continue
+            c = cmd.get("code")
+            p = cmd.get("parameters", [])
+            if not isinstance(p, list):
+                continue
+            if c == 301:
+                has_battle_cmd = True
+            elif c == 126 and p and type(p[0]) is int:
+                ref_items.add(p[0])
+            elif c == 127 and p and type(p[0]) is int:
+                ref_weapons.add(p[0])
+            elif c == 128 and p and type(p[0]) is int:
+                ref_armors.add(p[0])
+            elif c == 302 and len(p) >= 2 and type(p[1]) is int:
+                if p[0] == 0:
+                    ref_items.add(p[1])
+                elif p[0] == 1:
+                    ref_weapons.add(p[1])
+                elif p[0] == 2:
+                    ref_armors.add(p[1])
+            elif c in {129, 319, 320, 321, 324, 325} and p and type(p[0]) is int:
+                ref_actors.add(p[0])
+                if c == 321 and len(p) >= 2 and type(p[1]) is int:
+                    ref_classes.add(p[1])
+            elif c == 313 and len(p) >= 3 and type(p[2]) is int:
+                ref_states.add(p[2])
+            elif c == 318 and len(p) >= 3 and type(p[2]) is int:
+                ref_skills.add(p[2])
+
+    is_zero_battle = not enemies and not troops and not has_encounters and not has_battle_cmd
+    unreferenced_db = 0
+    for fname, refs in (
+        ("Items.json", ref_items),
+        ("Weapons.json", ref_weapons),
+        ("Armors.json", ref_armors),
+        ("Actors.json", ref_actors),
+        ("Classes.json", ref_classes),
+        ("Skills.json", ref_skills),
+        ("States.json", ref_states),
+    ):
+        fields = DATABASE_FIELDS.get(fname, ())
+        for row in documents.get(fname, []) or ():
             if not isinstance(row, dict):
                 continue
-            for effect in row.get("effects", []):
-                if isinstance(effect, dict) and effect.get("code") == 44 and type(effect.get("dataId")) is int:
-                    roots.add(_scope_node("common", effect["dataId"]))
-    for filename, source in sorted((external_sources or {}).items()):
-        if not filename.endswith(".js"):
-            continue
-        if filename.startswith("js/plugins/"):
-            dynamic.setdefault("root", set()).update({"map", "common", "troop"})
-        for function, category in (
-            ("reserveTransfer", "map"),
-            ("reserveCommonEvent", "common"),
-            ("BattleManager.setup", "troop"),
-        ):
-            values, unresolved = _literal_script_reference(source, function)
-            roots.update(_scope_node(category, value) for value in values)
-            if unresolved:
-                dynamic.setdefault("root", set()).add(category)
-    return roots, edges, dynamic
+            rid = row.get("id")
+            if type(rid) is int and rid in refs:
+                continue
+            for field in fields:
+                val = row.get(field)
+                if isinstance(val, str) and val.strip() and PROTECTED_TOKEN_RE.sub("", val).strip():
+                    unreferenced_db += 1
+
+    unused_system = 0
+    if is_zero_battle and isinstance(system, Mapping):
+        for group_key in ("armorTypes", "weaponTypes", "elements", "equipTypes", "skillTypes"):
+            unused_system += sum(1 for v in (system.get(group_key) or []) if isinstance(v, str) and v.strip())
+        terms = system.get("terms") or {}
+        if isinstance(terms, Mapping):
+            unused_system += sum(1 for v in (terms.get("basic") or []) if isinstance(v, str) and v.strip())
+            unused_system += sum(1 for v in (terms.get("params") or []) if isinstance(v, str) and v.strip())
+    return {
+        "zero_battle_game": 1 if is_zero_battle else 0,
+        "unreferenced_database_segments": unreferenced_db,
+        "unused_system_battle_slots": unused_system,
+    }
 
 
 def _bfs_scope(
@@ -279,10 +520,11 @@ def _bfs_scope(
     conservative = {
         node for node in nodes if any(node.startswith(f"{category}:") for category in root_categories)
     }
-    queue = list(sorted((roots & nodes) | conservative))
+    queue: deque[str] = deque(sorted((roots & nodes) | conservative))
+    queued: set[str] = set(queue)
     dynamic_count = len(dynamic.get("root", set()))
     while queue:
-        node = queue.pop(0)
+        node = queue.popleft()
         if node in reached:
             continue
         reached.add(node)
@@ -291,8 +533,14 @@ def _bfs_scope(
         for category in categories:
             additions = {item for item in nodes if item.startswith(f"{category}:")} - reached
             conservative.update(additions)
-            queue.extend(sorted(additions))
-        queue.extend(sorted((edges.get(node, set()) & nodes) - reached))
+            fresh = sorted(additions - queued)
+            if fresh:
+                queued.update(fresh)
+                queue.extend(fresh)
+        neighbors = sorted((edges.get(node, set()) & nodes) - reached - queued)
+        if neighbors:
+            queued.update(neighbors)
+            queue.extend(neighbors)
     return reached, conservative, dynamic_count
 
 
@@ -325,9 +573,14 @@ def _fixed_point_scope(
 
 
 def build_static_display_scope(
-    documents: Mapping[str, Any], external_sources: Mapping[str, str] | None = None
+    documents: Mapping[str, Any],
+    external_sources: Mapping[str, str] | None = None,
+    *,
+    active_plugin_configs: Iterable[Mapping[str, Any]] | None = None,
 ) -> StaticDisplayScope:
-    roots, edges, dynamic = _scope_graph(documents, external_sources)
+    roots, edges, dynamic = _scope_graph(
+        documents, external_sources, active_plugin_configs=active_plugin_configs
+    )
     primary = _bfs_scope(roots, edges, dynamic)
     independent = _fixed_point_scope(roots, edges, dynamic)
     agree = primary[:2] == independent[:2]
@@ -656,8 +909,9 @@ def discover_game(game_root: Path, *, expected_version: str = EXPECTED_ENGINE_VE
 
 
 class _Extractor:
-    def __init__(self, documents: Mapping[str, Any]) -> None:
+    def __init__(self, documents: Mapping[str, Any], *, choice_cond_enabled: bool = False) -> None:
         self.documents = documents
+        self.choice_cond_enabled = choice_cond_enabled
         self.segments: list[dict[str, Any]] = []
         self.mappings: list[dict[str, Any]] = []
         self.contexts: list[dict[str, Any]] = []
@@ -697,7 +951,9 @@ class _Extractor:
             "file": filename,
             "json_pointer": key[1],
             "order": len(self.segments),
-            "protected_tokens": PROTECTED_TOKEN_RE.findall(value),
+            "protected_tokens": (
+                list(dict.fromkeys([*PROTECTED_TOKEN_RE.findall(value), *(CHOICE_COND_TOKEN_RE.findall(value) if kind == "choice" and self.choice_cond_enabled else [])]))
+            ),
             "preserve_control_code_order": True,
             "context": dict(context or {}),
             **binding_metadata(filename, paths[0], value, kind, span),
@@ -853,13 +1109,24 @@ class _Extractor:
                             if other_parameters[1] != choice_text:
                                 raise RpgMakerMvError("CHOICE_BRANCH_SOURCE_MISMATCH")
                             mirrors.append(base + [cursor, "parameters", 1])
+                    choice_span, _ = (
+                        split_choice_condition_span(choice_text)
+                        if self.choice_cond_enabled
+                        else (None, [])
+                    )
+                    extracted_choice = (
+                        choice_text[choice_span[0]:choice_span[1]]
+                        if choice_span is not None
+                        else choice_text
+                    )
                     self.add(
                         filename,
                         [base + [index, "parameters", 0, choice_index]],
-                        choice_text,
+                        extracted_choice,
                         "choice",
                         scene,
                         context=context,
+                        span=choice_span,
                         mirrors=mirrors,
                     )
             elif code in {320, 324, 325} and len(parameters) >= 2:
@@ -1097,34 +1364,40 @@ def extract_game(
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise RpgMakerMvError(f"INVALID_SOURCE_JSON:{path.name}") from exc
 
-    extractor = _Extractor(documents)
-    extractor.run()
     runtime_root = layout.data_root.parent
     external_paths = []
     index = runtime_root / 'index.html'
     if index.is_file():
         external_paths.append(index)
     registry = runtime_root / 'js' / 'plugins.js'
+    active_plugin_configs: list[dict[str, Any]] = []
     if registry.is_file():
         match = re.search(r'var\s+\$plugins\s*=\s*(\[.*\])\s*;', registry.read_text(encoding='utf-8-sig'), re.S)
         if not match:
             raise RpgMakerMvError('INVALID_PLUGIN_REGISTRY')
         for plugin in json.loads(match[1]):
             if plugin.get('status'):
+                active_plugin_configs.append(plugin)
                 name = _safe_relative_path(str(plugin['name']), label='plugin')
                 path = runtime_root / 'js' / 'plugins' / Path(str(name) + '.js')
                 if not path.is_file():
                     raise RpgMakerMvError('ACTIVE_PLUGIN_MISSING')
                 external_paths.append(path)
     external_sources = {p.relative_to(runtime_root).as_posix(): p.read_text(encoding='utf-8-sig') for p in external_paths}
+    extractor = _Extractor(documents, choice_cond_enabled=has_choice_condition_plugin(external_sources))
+    extractor.run()
     extract_external_text(extractor, external_sources)
     independent = IndependentInventory(independent_segments(documents, external_sources))
     census = source_census(documents, external_sources)
-    scope = build_static_display_scope(documents, external_sources)
+    scope = build_static_display_scope(
+        documents, external_sources, active_plugin_configs=active_plugin_configs
+    )
     static_tracking, static_exclusions, static_ledger = _apply_static_display_scope(
         extractor, scope
     )
     independent_tracking, independent_exclusions, _ = _apply_static_display_scope(independent, scope)
+    template_diagnostics = _unused_template_diagnostics(documents)
+    static_ledger["unused_template_diagnostics"] = template_diagnostics
     if not extractor.segments:
         raise RpgMakerMvError("NO_TRANSLATABLE_SEGMENTS")
 
@@ -1237,6 +1510,7 @@ def extract_game(
             **static_tracking,
             "runtime_complete": False,
         },
+        "unused_template_diagnostics": template_diagnostics,
         "inventory_status": inventory_attestation["status"],
         "pending_display_dependency_count": len(census["pending_display_dependencies"]),
         "issue_codes": dict(extractor.issues),
@@ -1293,10 +1567,12 @@ def _load_results(path: Path) -> dict[str, dict[str, Any]]:
     return results
 
 
-def _candidate_issues(source: str, candidate: str, *, line_count: int | None) -> list[str]:
+def _candidate_issues(
+    source: str, candidate: str, *, line_count: int | None, check_choice_conds: bool = False
+) -> list[str]:
     segment = Segment(id="validation", source=source)
     issues = {issue.code for issue in validate_integrity(segment, candidate, [])}
-    for pattern in DEFAULT_PROTECTED_PATTERNS:
+    for pattern in (*DEFAULT_PROTECTED_PATTERNS, *((CHOICE_COND_TOKEN_RE,) if check_choice_conds else ())):
         if re.findall(pattern, source) != re.findall(pattern, candidate):
             issues.add("protected-order-mismatch")
             break
@@ -1463,6 +1739,8 @@ def _verify_span_surroundings(
             chunks.append(r'(?:[^<&]|&(?:[A-Za-z][A-Za-z0-9]*|#[0-9]+|#x[0-9A-Fa-f]+);)*')
         elif kind == "plugin_display_text":
             chunks.append(r"[\s\S]*")
+        elif kind == "choice":
+            chunks.append(r"[^\r\n]*")
         else:
             raise RpgMakerMvError("INVALID_EXTERNAL_SPAN_KIND")
         cursor = end
@@ -1537,7 +1815,12 @@ def apply_translations(
             else:
                 target = row["text"]
                 line_count = len(paths) if entry.get("kind") in {"dialogue", "scrolling_text"} else None
-                issues = _candidate_issues(source, target, line_count=line_count)
+                issues = _candidate_issues(
+                    source,
+                    target,
+                    line_count=line_count,
+                    check_choice_conds=entry.get("kind") == "choice",
+                )
                 if issues:
                     issue_counts.update(issues)
                     if not preserve_invalid:
@@ -1550,7 +1833,7 @@ def apply_translations(
 
         baseline_document = baselines[filename]
         if "span" in entry:
-            if len(paths) != 1 or mirrors:
+            if len(paths) != 1 or (mirrors and entry.get("kind") != "choice"):
                 raise RpgMakerMvError("INVALID_SPAN_MAPPING")
             span = entry["span"]
             if not (
@@ -1576,18 +1859,28 @@ def apply_translations(
                 if html.unescape(original) != source:
                     raise RpgMakerMvError("HTML_SPAN_SOURCE_MISMATCH")
                 replacement = html.escape(target, quote=False)
+            elif entry.get("kind") == "choice":
+                if original != source:
+                    raise RpgMakerMvError("PLUGIN_SPAN_SOURCE_MISMATCH")
+                replacement = target
             else:
                 if original != source:
                     raise RpgMakerMvError("PLUGIN_SPAN_SOURCE_MISMATCH")
                 replacement = target
-            key = (filename, tuple(path))
-            if key in assignments:
-                raise RpgMakerMvError("CONFLICTING_PATH_ASSIGNMENT")
-            edits = span_edits.setdefault(key, [])
-            for start, end, _ in edits:
-                if not (span[1] <= start or span[0] >= end):
-                    raise RpgMakerMvError("OVERLAPPING_SPAN_ASSIGNMENT")
-            edits.append((span[0], span[1], replacement))
+            for target_path in [path, *mirrors]:
+                if target_path != path:
+                    if not isinstance(target_path, list) or not target_path:
+                        raise RpgMakerMvError("INVALID_MIRROR_PATH")
+                    if _get_path(baseline_document, target_path) != parent:
+                        raise RpgMakerMvError("MIRROR_VALUE_MISMATCH")
+                key = (filename, tuple(target_path))
+                if key in assignments:
+                    raise RpgMakerMvError("CONFLICTING_PATH_ASSIGNMENT")
+                edits = span_edits.setdefault(key, [])
+                for start, end, _ in edits:
+                    if not (span[1] <= start or span[0] >= end):
+                        raise RpgMakerMvError("OVERLAPPING_SPAN_ASSIGNMENT")
+                edits.append((span[0], span[1], replacement))
             continue
 
         # Only event dialogue groups distribute text over multiple commands.
@@ -1721,6 +2014,8 @@ def _verify_patch_loaded(
         for entry in manifest["segments"]:
             if entry["file"] == item["file"] and "span" in entry:
                 span_groups.setdefault(tuple(entry["paths"][0]), []).append(entry)
+                for mirror in entry.get("mirrors", []):
+                    span_groups.setdefault(tuple(mirror), []).append(entry)
         for path, entries in span_groups.items():
             _verify_span_surroundings(
                 entries, _get_path(baselines[item["file"]], path),

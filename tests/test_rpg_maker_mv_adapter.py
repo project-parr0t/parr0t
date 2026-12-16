@@ -376,7 +376,7 @@ class RpgMakerMvAdapterTests(unittest.TestCase):
             )
             self.assertGreater(report["static_scope"]["unresolved_dynamic_reference_count"], 0)
 
-    def test_active_plugin_keeps_unproven_graph_targets(self) -> None:
+    def test_active_plugin_with_dynamic_transfer_keeps_unproven_graph_targets(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             game = _fixture_static_scope_game(root)
@@ -387,7 +387,10 @@ class RpgMakerMvAdapterTests(unittest.TestCase):
             )
             plugin = scripts / "plugins" / "SyntheticPlugin.js"
             plugin.parent.mkdir()
-            plugin.write_text("window.drawText('SOURCE_PLUGIN_UI', 0);", encoding="utf-8")
+            plugin.write_text(
+                "window.drawText('SOURCE_PLUGIN_UI', 0); $gamePlayer.reserveTransfer(targetMapId, 0, 0);",
+                encoding="utf-8",
+            )
 
             extracted = root / "plugin-extracted"
             report = extract_game(game, extracted)
@@ -397,7 +400,28 @@ class RpgMakerMvAdapterTests(unittest.TestCase):
                 retained["metadata"]["display_scope"]["status"],
                 "conservative_retained",
             )
-            self.assertEqual(report["static_scope"]["proven_unused_count"], 0)
+            self.assertNotIn("SOURCE_COMMON_UNUSED", sources)
+            self.assertEqual(report["static_scope"]["proven_unused_count"], 1)
+
+    def test_pure_display_plugin_does_not_block_static_scope_pruning(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            game = _fixture_static_scope_game(root)
+            scripts = game / "www" / "js"
+            (scripts / "plugins.js").write_text(
+                'var $plugins = [{"name":"SyntheticDisplayOnly","status":true}];',
+                encoding="utf-8",
+            )
+            plugin = scripts / "plugins" / "SyntheticDisplayOnly.js"
+            plugin.parent.mkdir()
+            plugin.write_text("window.drawText('SOURCE_PLUGIN_UI', 0);", encoding="utf-8")
+
+            extracted = root / "display-plugin-extracted"
+            report = extract_game(game, extracted)
+            sources = {str(row["source"]): row for row in _rows(extracted / "segments.jsonl")}
+            self.assertNotIn("SOURCE_MAP_THREE_UNUSED", sources)
+            self.assertNotIn("SOURCE_COMMON_UNUSED", sources)
+            self.assertGreater(report["static_scope"]["proven_unused_count"], 0)
 
     def test_extract_apply_verify_and_pack_round_trip(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -566,6 +590,85 @@ class RpgMakerMvAdapterTests(unittest.TestCase):
             game = _fixture_game(valid_root)
             with self.assertRaisesRegex(RpgMakerMvError, "OUTPUT_INSIDE_READ_ONLY_SOURCE"):
                 extract_game(game, game / "fixture-output")
+
+    def test_mpp_choiceex_condition_spans_round_trip_with_mirrors(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            game = _fixture_game(root)
+            scripts = game / "www" / "js"
+            (scripts / "plugins.js").write_text(
+                'var $plugins = [{"name":"MPP_ChoiceEX","status":true}];',
+                encoding="utf-8",
+            )
+            plugin = scripts / "plugins" / "MPP_ChoiceEX.js"
+            plugin.parent.mkdir(exist_ok=True)
+            plugin.write_text("// choice helper", encoding="utf-8")
+
+            map_path = game / "www" / "data" / "Map001.json"
+            document = json.loads(map_path.read_text(encoding="utf-8"))
+            commands = document["events"][1]["pages"][0]["list"]
+            c102 = next(c for c in commands if c["code"] == 102)
+            c402 = [c for c in commands if c["code"] == 402]
+            c102["parameters"][0] = ["if(s[1]) SOURCE_CHOICE_A", "SOURCE_CHOICE_B en(s[2])"]
+            c402[0]["parameters"][1] = "if(s[1]) SOURCE_CHOICE_A"
+            c402[1]["parameters"][1] = "SOURCE_CHOICE_B en(s[2])"
+            _write_json(map_path, document)
+
+            extracted = root / "choiceex-extracted"
+            report = extract_game(game, extracted)
+            self.assertEqual(report["inventory_status"], "static_verified")
+            segments = _rows(extracted / "segments.jsonl")
+            by_src = {row["source"]: row for row in segments}
+            self.assertIn("SOURCE_CHOICE_A", by_src)
+            self.assertIn("SOURCE_CHOICE_B", by_src)
+            self.assertEqual(by_src["SOURCE_CHOICE_A"]["metadata"]["source_span"], [9, 24])
+            self.assertEqual(by_src["SOURCE_CHOICE_B"]["metadata"]["source_span"], [0, 15])
+
+            results = root / "choice-results.json"
+            _write_json(
+                results,
+                {
+                    "results": [
+                        _result(str(by_src["SOURCE_CHOICE_A"]["id"]), "TARGET_CHOICE_A"),
+                        _result(str(by_src["SOURCE_CHOICE_B"]["id"]), "TARGET_CHOICE_B"),
+                    ]
+                },
+            )
+            patch = root / "choiceex-patch"
+            apply_translations(extracted / "apply-manifest.json", results, game, patch)
+            rebuilt = json.loads((patch / "www" / "data" / "Map001.json").read_text(encoding="utf-8"))
+            rcmds = rebuilt["events"][1]["pages"][0]["list"]
+            rc102 = next(c for c in rcmds if c["code"] == 102)
+            rc402 = [c for c in rcmds if c["code"] == 402]
+            self.assertEqual(rc102["parameters"][0], ["if(s[1]) TARGET_CHOICE_A", "TARGET_CHOICE_B en(s[2])"])
+            self.assertEqual(rc402[0]["parameters"][1], "if(s[1]) TARGET_CHOICE_A")
+            self.assertEqual(rc402[1]["parameters"][1], "TARGET_CHOICE_B en(s[2])")
+            verify_patch(extracted / "apply-manifest.json", game, patch)
+
+            # Mutating condition syntax outside the visible choice span must fail verification.
+            rc402[0]["parameters"][1] = "if(s[9]) TARGET_CHOICE_A"
+            _write_json(patch / "www" / "data" / "Map001.json", rebuilt)
+            with self.assertRaisesRegex(RpgMakerMvError, "PATCH_CHANGED_UNMAPPED_DATA"):
+                verify_patch(extracted / "apply-manifest.json", game, patch)
+
+    def test_map_id_capture_return_variable_preserves_unreachable_maps_and_diagnostics(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            game = _fixture_static_scope_game(root)
+            map_path = game / "www" / "data" / "Map001.json"
+            document = json.loads(map_path.read_text(encoding="utf-8"))
+            document["events"][1]["pages"][0]["list"].extend(
+                [
+                    {"code": 122, "indent": 0, "parameters": [5, 5, 0, 3, 7, 0, 0]},
+                    {"code": 201, "indent": 0, "parameters": [1, 5, 1, 1, 2, 0]},
+                ]
+            )
+            _write_json(map_path, document)
+            extracted = root / "return-var-extracted"
+            report = extract_game(game, extracted)
+            sources = {str(row["source"]): row for row in _rows(extracted / "segments.jsonl")}
+            self.assertNotIn("SOURCE_MAP_THREE_UNUSED", sources)
+            self.assertEqual(report["unused_template_diagnostics"]["zero_battle_game"], 1)
 
 
 if __name__ == "__main__":

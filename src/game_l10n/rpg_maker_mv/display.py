@@ -11,6 +11,40 @@ from typing import Any, Iterable, Mapping
 LEXICAL = re.compile(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|\x27(?:\\.|[^\x27\\])*\x27|`(?:\\.|[^`\\])*`', re.S)
 DISPLAY_CALL = re.compile(r'(?:\.drawText(?:Ex)?|\.addCommand|\.setText|\$gameMessage\.add|\.setName|\.setNickname|\.setProfile)\s*\(\s*')
 MAP_INFO = re.compile(r'\$dataMapInfos\s*\[\s*(\d+)\s*\]\s*\.\s*name')
+CHOICE_COND_TOKEN_RE = re.compile(r'(?:if|en)\([^)\r\n]+\)')
+_LEADING_CHOICE_COND_RE = re.compile(r'^(?:\s*(?:if|en)\([^)\r\n]+\)\s*)+')
+_TRAILING_CHOICE_COND_RE = re.compile(r'(?:\s*(?:if|en)\([^)\r\n]+\)\s*)+$')
+
+
+def has_choice_condition_plugin(sources: Mapping[str, str] | None) -> bool:
+    if not sources:
+        return False
+    for filename, text in sources.items():
+        if not filename.endswith(".js"):
+            continue
+        if "mpp_choiceex" in filename.casefold():
+            return True
+        if "if(" in text and "en(" in text and "102" in text and "setupChoices" in text:
+            return True
+    return False
+
+
+def split_choice_condition_span(value: str) -> tuple[tuple[int, int] | None, list[str]]:
+    """Separate outer MPP_ChoiceEX ``if(...)``/``en(...)`` tags into an exact editable span."""
+    if not isinstance(value, str) or not value:
+        return None, []
+    start = 0
+    end = len(value)
+    lead = _LEADING_CHOICE_COND_RE.match(value)
+    if lead:
+        start = lead.end()
+    trail = _TRAILING_CHOICE_COND_RE.search(value, start)
+    if trail:
+        end = trail.start()
+    visible = value[start:end]
+    if (start > 0 or end < len(value)) and start < end and is_display_text(visible):
+        return (start, end), CHOICE_COND_TOKEN_RE.findall(visible)
+    return None, CHOICE_COND_TOKEN_RE.findall(value)
 
 
 def pointer(path: Iterable[Any]) -> str:
@@ -160,6 +194,7 @@ def independent_segments(documents: Mapping[str, Any], sources: Mapping[str, str
     parsing, stable identity, display evidence, and token rules are shared.
     """
     from .adapter import PLUGIN_DISPLAY_RE
+    choice_cond_enabled = has_choice_condition_plugin(sources)
     rows: list[dict[str, Any]] = []
 
     def record(filename: str, path: list[Any], value: Any, kind: str, scene: str,
@@ -252,7 +287,11 @@ def independent_segments(documents: Mapping[str, Any], sources: Mapping[str, str
                     record(filename, path + [0], "\n".join(lines), "dialogue" if code == 401 else "scrolling_text", scene)
                 elif code == 102 and parameters and isinstance(parameters[0], list):
                     for choice, value in enumerate(parameters[0]):
-                        record(filename, path + [0, choice], value, "choice", scene)
+                        if not isinstance(value, str):
+                            continue
+                        span, _ = split_choice_condition_span(value) if choice_cond_enabled else (None, [])
+                        target_val = value[span[0]:span[1]] if span is not None else value
+                        record(filename, path + [0, choice], target_val, "choice", scene, span=span)
                 elif code in {320, 324, 325} and len(parameters) >= 2:
                     record(filename, path + [1], parameters[1], "actor_text", scene)
                 elif code == 356 and parameters and isinstance(parameters[0], str):
@@ -279,6 +318,7 @@ def source_census(documents: Mapping[str, Any], sources: Mapping[str, str]) -> d
     Records carry identities/digests only. Unknown string values are unclassified,
     not made eligible by reachability, naming heuristics, or a plugin's presence.
     """
+    choice_cond_enabled = has_choice_condition_plugin(sources)
     records: list[tuple[str, str, str]] = []
     pending: list[dict[str, Any]] = []
 
@@ -312,9 +352,11 @@ def source_census(documents: Mapping[str, Any], sources: Mapping[str, str]) -> d
                     operand = path[parameter_at + 1:]
                     if code in {108, 408}:
                         role = "control_only"
-                    elif (code in {401, 405} and operand == [0]) or (
-                        code == 102 and len(operand) == 2 and operand[0] == 0
-                    ) or (code in {320, 324, 325} and operand == [1]):
+                    elif code == 102 and len(operand) == 2 and operand[0] == 0:
+                        span, _ = split_choice_condition_span(value) if choice_cond_enabled else (None, [])
+                        display_val = value[span[0]:span[1]] if span is not None else value
+                        role = "display" if is_display_text(display_val) else "control_only"
+                    elif (code in {401, 405} and operand == [0]) or (code in {320, 324, 325} and operand == [1]):
                         role = "display" if is_display_text(value) else "control_only"
                     elif code == 402 and operand == [1]:
                         role = "display_mirror"
