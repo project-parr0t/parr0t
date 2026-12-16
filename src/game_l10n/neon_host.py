@@ -577,7 +577,18 @@ _EQUIV_STRIPPED_META = frozenset(
         "parr0t_focused_context",
     }
 )
-_EQUIV_POS_CTX_KEYS = frozenset({"command_index", "flow_position"})
+_EQUIV_POS_CTX_KEYS = frozenset(
+    {
+        "command_index",
+        "flow_position",
+        "conditions",
+        "indent",
+        "trigger",
+        "switch_id",
+        "record_id",
+    }
+)
+_EQUIV_NON_SEQUENTIAL_KINDS = frozenset({"choice", "database", "system_ui"})
 _EQUIV_CHOICE_EVENT_CTX_KEYS = frozenset(
     {
         "command_index",
@@ -647,6 +658,7 @@ def _structural_equiv_key(
     speaker = str(seg.get("speaker") or "")
     kind = str(raw_meta.get("kind") or raw_meta.get("text_type") or "")
     speakerless_choice = (not speaker) and (kind == "choice")
+    non_sequential = (not speaker) and (kind in _EQUIV_NON_SEQUENTIAL_KINDS)
 
     norm_meta: dict[str, Any] = {}
     ctx_drop = _EQUIV_CHOICE_EVENT_CTX_KEYS if speakerless_choice else _EQUIV_POS_CTX_KEYS
@@ -656,7 +668,16 @@ def _structural_equiv_key(
         if key == "protected_tokens" and isinstance(val, list) and not val:
             continue
         if key == "context" and isinstance(val, dict):
-            cleaned_ctx = {ck: cv for ck, cv in val.items() if ck not in ctx_drop}
+            cleaned_ctx: dict[str, Any] = {}
+            for ck, cv in val.items():
+                if ck in ctx_drop:
+                    continue
+                if ck == "branches" and isinstance(cv, dict):
+                    labels = sorted({str(v) for v in cv.values() if isinstance(v, str) and v.strip()})
+                    if labels:
+                        cleaned_ctx[ck] = labels
+                else:
+                    cleaned_ctx[ck] = cv
             if cleaned_ctx:
                 norm_meta[key] = cleaned_ctx
             continue
@@ -682,7 +703,7 @@ def _structural_equiv_key(
         "speaker": speaker,
         "metadata": norm_meta,
     }
-    if not speakerless_choice:
+    if not non_sequential:
         payload["previous"] = seg.get("previous") or ""
         payload["next"] = seg.get("next") or ""
     if slim_fc:

@@ -411,6 +411,70 @@ class ContextDedupTests(unittest.TestCase):
         att = context_attestation_for_mode(segs, projected, context_mode="narrative")
         require_complete_context(att)
 
+    def test_plumbing_context_and_standalone_kinds_dedup_while_preserving_face_index(self) -> None:
+        d1 = Segment(
+            "d1",
+            "SYNTHETIC DLG",
+            speaker="",
+            scene="s:1",
+            metadata={
+                "kind": "dialogue",
+                "file": "M1.json",
+                "context": {
+                    "conditions": {"switch1Id": 10},
+                    "indent": 0,
+                    "trigger": 0,
+                    "switch_id": 1,
+                    "message": {"face_index": 2},
+                    "branches": {"0": "OPT_A"},
+                },
+            },
+        )
+        d2 = Segment(
+            "d2",
+            "SYNTHETIC DLG",
+            speaker="",
+            scene="s:2",
+            metadata={
+                "kind": "dialogue",
+                "file": "M2.json",
+                "context": {
+                    "conditions": {"switch1Id": 99},
+                    "indent": 2,
+                    "trigger": 1,
+                    "switch_id": 88,
+                    "message": {"face_index": 2},
+                    "branches": {"2": "OPT_A"},
+                },
+            },
+        )
+        d_diff_face = Segment(
+            "d3",
+            "SYNTHETIC DLG",
+            speaker="",
+            scene="s:3",
+            metadata={
+                "kind": "dialogue",
+                "file": "M3.json",
+                "context": {"message": {"face_index": 5}, "branches": {"0": "OPT_A"}},
+            },
+        )
+        # Standalone speakerless choice & database items dedup even with different adjacent neighbors
+        n1 = Segment("n1", "SYNTHETIC NEIGHBOR 1", speaker="A", scene="s:1", metadata={"kind": "dialogue", "file": "M1.json"})
+        c1 = Segment("c1", "SYNTHETIC MENU", speaker="", scene="s:1", metadata={"kind": "choice", "file": "M1.json", "context": {"conditions": {"switch1Id": 1}, "branches": {"0": "X"}}})
+        n2 = Segment("n2", "SYNTHETIC NEIGHBOR 2", speaker="B", scene="s:4", metadata={"kind": "dialogue", "file": "M4.json"})
+        c2 = Segment("c2", "SYNTHETIC MENU", speaker="", scene="s:4", metadata={"kind": "choice", "file": "M4.json", "context": {"conditions": {"switch1Id": 77}, "branches": {"3": "Y"}}})
+        db1 = Segment("db1", "SYNTHETIC POTION", speaker="", scene="Items.json", metadata={"kind": "database", "file": "Items.json", "context": {"record_id": 1, "field": "name"}})
+        db2 = Segment("db2", "SYNTHETIC POTION", speaker="", scene="Items.json", metadata={"kind": "database", "file": "Items.json", "context": {"record_id": 9, "field": "name"}})
+        db_desc = Segment("db3", "SYNTHETIC POTION", speaker="", scene="Items.json", metadata={"kind": "database", "file": "Items.json", "context": {"record_id": 10, "field": "description"}})
+
+        plan = build_context_dedup_plan([d1, d2, d_diff_face, n1, c1, n2, c2, db1, db2, db_desc], window=2)
+        self.assertEqual(plan["canonical_to_duplicates"], {"d1": ["d2"], "c1": ["c2"], "db1": ["db2"]})
+        self.assertEqual([s.id for s in plan["canonical_segments"]], ["d1", "d3", "n1", "c1", "n2", "db1", "db3"])
+
+        plan_zero = build_context_dedup_plan([c1, c2, db1, db2], window=0)
+        self.assertEqual(plan_zero["deduplicated_records"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()
