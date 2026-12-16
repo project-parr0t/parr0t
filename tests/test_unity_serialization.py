@@ -339,6 +339,7 @@ class UnityCatalogTests(unittest.TestCase):
     def test_python_optimize_mode_preserves_integrity_guards(self):
         root = Path(__file__).resolve().parents[1]
         env = os.environ.copy()
+        env['PYTHONDONTWRITEBYTECODE'] = '1'
         env['PYTHONPATH'] = os.pathsep.join(
             [str(root / 'src'), *(p for p in sys.path if p)]
         )
@@ -362,7 +363,7 @@ class UnityCatalogTests(unittest.TestCase):
             "        raise SystemExit('expected ValueError under -O')\n"
         )
         completed = subprocess.run(
-            [sys.executable, '-O', '-c', script],
+            [sys.executable, '-O', '-B', '-c', script],
             cwd=root,
             env=env,
             text=True,
