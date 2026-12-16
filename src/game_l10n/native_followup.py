@@ -583,6 +583,7 @@ def collect_native_translation_candidates(
                     segment, candidate, recovery_integrity.get("glossary", []),
                     extra_patterns=recovery_integrity.get("extra_patterns"),
                     max_length_ratio=recovery_integrity.get("max_length_ratio", 4.0),
+                    default_source_language=recovery_integrity.get("default_source_language"),
                 )
             }
             codes.update(target_language_review_reasons(candidate, target, segment.metadata))
