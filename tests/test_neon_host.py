@@ -1010,6 +1010,379 @@ class NeonHostTests(unittest.TestCase):
         self.assertEqual(sum(1 for r in result_lines if r["status"] == "error"), _STRONG_REVIEW_MAX_BATCH_ROWS)
         self.assertEqual(sum(1 for r in result_lines if r["status"] == "success"), 6)
 
+    def test_context_slot_requires_verbatim_keys_and_distinguishes_coverage_gate_error(self) -> None:
+        from game_l10n.coverage import save_inventory_attestation
+        from game_l10n.data_plane_task import prepare_data_plane_task
+        from game_l10n.neon_host import OpenCodexNativeHost
+
+        inputs = self.workspace / "inputs"
+        inputs.mkdir(exist_ok=True)
+        primary, independent = inputs / "primary.json", inputs / "independent.json"
+        inventory = {
+            "schema": "parr0t.source-inventory.v1",
+            "method": "synthetic-primary",
+            "implementation_fingerprint": "synthetic-primary-v1",
+            "coverage": {"declared_complete": True, "exclusions": []},
+            "segments": [
+                {
+                    "id": "synthetic-num-1",
+                    "source": "SYNTHETIC LINE",
+                    "speaker": "1",
+                    "scene": "Scene1",
+                    "metadata": {"text_type": "dialogue"},
+                }
+            ],
+        }
+        primary.write_text(json.dumps(inventory), encoding="utf-8")
+        independent.write_text(
+            json.dumps({**inventory, "method": "synthetic-independent", "implementation_fingerprint": "syn-ind-v1"}),
+            encoding="utf-8",
+        )
+        save_inventory_attestation(self.workspace, primary, independent)
+        game_dir = self.root / "game"
+        game_dir.mkdir(exist_ok=True)
+        cfg = json.loads((self.workspace / "game-l10n.json").read_text(encoding="utf-8"))
+        cfg["game_roots"] = [str(game_dir)]
+        cfg["sdk_selection"] = {"inventory_fingerprint": "synthetic-sdk"}
+        cfg["routing"]["context_analyzers"] = ["native-luna"]
+        (self.workspace / "game-l10n.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+        profile = configure_native_host(
+            self.workspace, "neon", self.endpoint, protocol=NEON_OPENCODEX_PROTOCOL, max_workers=1
+        )
+        configure_native_runtime(self.workspace, "neon", {"native-luna": "opencodex/gpt-6-luna:high"})
+        probe_native_host(self.workspace, "native-luna", live=True, poll_seconds=0)
+        host_profile = json.loads((self.workspace / profile["profile"]).read_text(encoding="utf-8"))
+        out_dir = self.workspace / ".game-l10n" / "data-plane" / "context_analyzer"
+        prepare_data_plane_task(
+            self.workspace,
+            out_dir,
+            worker_role="context_analyzer",
+            config=cfg,
+            sdk_activation={"status": "active"},
+        )
+        task_item = {"task_key": "worker-1", "task": ".game-l10n/data-plane/context_analyzer/task.json", "slot": 1, "finalizer": False}
+        host = OpenCodexNativeHost(self.workspace, host_profile)
+        captured_systems: list[str] = []
+
+        def fake_call_model_json(self_host, *, system, **kwargs):
+            captured_systems.append(system)
+            return (
+                {
+                    "status": "success",
+                    "reason": "",
+                    "global_style_rules": ["SYNTHETIC RULE"],
+                    "terminology_rules": [],
+                    "reference_cues": [],
+                    "story_summary": "SYNTHETIC STORY",
+                    "scenes": [{"scene": "Scene1", "summary": "S", "tone": "T", "relationship_state": "R"}],
+                    "characters": [],
+                    "relationship_timeline": [],
+                    "dialogue_contexts": [],
+                },
+                False,
+                15,
+                2.0,
+            )
+
+        with patch.object(OpenCodexNativeHost, "_call_model_json", new=fake_call_model_json):
+            row, _, _ = host._run_context_slot(task_item, "opencodex/gpt-6-luna:high", "gpt-6-luna", "high", "responses")
+
+        self.assertEqual(row["status"], "failed")
+        self.assertEqual(len(captured_systems), 1)
+        self.assertIn('scenes[*].scene must include verbatim: ["Scene1"]', captured_systems[0])
+        self.assertIn('characters[*].name must include verbatim (even if numeric/symbolic): ["1"]', captured_systems[0])
+        result_files = list((self.workspace / ".game-l10n/context-progress/claims").glob("*/*/neon-slot-*.result.json"))
+        self.assertEqual(len(result_files), 1)
+        result_doc = json.loads(result_files[0].read_text(encoding="utf-8"))
+        self.assertEqual(result_doc["status"], "error")
+        self.assertEqual(result_doc["issue_code"], "worker_error")
+
+    def test_compact_task_payload_drops_non_semantic_metadata_and_empty_protected_tokens(self) -> None:
+        from game_l10n.neon_host import _compact_task_payload
+
+        rows = [
+            {
+                "target_id": "syn-compact-1",
+                "segment": {
+                    "id": "syn-compact-1",
+                    "source": "SYNTHETIC HELLO",
+                    "metadata": {
+                        "display_scope": "statically_reachable",
+                        "storage_role": "display_value",
+                        "json_pointer": "/0/list/0/parameters/0",
+                        "protected_tokens": [],
+                        "kind": "dialogue",
+                        "context": "SYNTHETIC_CTX",
+                    },
+                },
+            },
+            {
+                "target_id": "syn-compact-2",
+                "segment": {
+                    "id": "syn-compact-2",
+                    "source": "SYNTHETIC {slot}",
+                    "metadata": {
+                        "display_scope": "conservative_retained",
+                        "storage_role": "display_value",
+                        "json_pointer": "/0/list/1/parameters/0",
+                        "protected_tokens": ["{slot}"],
+                        "kind": "ui_label",
+                    },
+                },
+            },
+        ]
+        compacted = json.loads(_compact_task_payload(rows, "translation"))
+        meta_1 = compacted["items"][0]["metadata"]
+        for stripped in ("display_scope", "storage_role", "json_pointer", "protected_tokens"):
+            self.assertNotIn(stripped, meta_1)
+        self.assertEqual(meta_1["kind"], "dialogue")
+        self.assertEqual(meta_1["context"], "SYNTHETIC_CTX")
+
+        meta_2 = compacted["items"][1]["metadata"]
+        for stripped in ("display_scope", "storage_role", "json_pointer"):
+            self.assertNotIn(stripped, meta_2)
+        self.assertEqual(meta_2["protected_tokens"], ["{slot}"])
+
+    def test_confirmation_batch_detection_and_instructions(self) -> None:
+        from game_l10n.neon_host import _is_confirmation_batch, _system_instructions
+
+        triage_rows = [
+            {
+                "target_id": "syn-rev-1",
+                "segment": {
+                    "id": "syn-rev-1",
+                    "source": "SYNTHETIC SRC",
+                    "metadata": {
+                        "_parr0t_candidate": {"text": "SYNTHETIC KO", "generation": 1},
+                        "_parr0t_review_state": {"metadata": {}},
+                    },
+                },
+            }
+        ]
+        confirm_flag_rows = [
+            {
+                "target_id": "syn-rev-2",
+                "segment": {
+                    "id": "syn-rev-2",
+                    "source": "SYNTHETIC SRC",
+                    "metadata": {
+                        "_parr0t_candidate": {"text": "SYNTHETIC KO", "generation": 1},
+                        "_parr0t_review_state": {"metadata": {"native_confirmation_pending": True}},
+                    },
+                },
+            }
+        ]
+        confirm_gen_rows = [
+            {
+                "target_id": "syn-rev-3",
+                "segment": {
+                    "id": "syn-rev-3",
+                    "source": "SYNTHETIC SRC",
+                    "metadata": {"_parr0t_candidate": {"text": "SYNTHETIC KO V2", "generation": 2}},
+                },
+            }
+        ]
+
+        self.assertFalse(_is_confirmation_batch("translation", confirm_gen_rows))
+        self.assertFalse(_is_confirmation_batch("review", triage_rows))
+        self.assertTrue(_is_confirmation_batch("review", confirm_flag_rows))
+        self.assertTrue(_is_confirmation_batch("review", confirm_gen_rows))
+
+        manifest = {"language_binding": {"source_language": "ja", "target_language": "ko"}}
+        base_review = _system_instructions("review", manifest, findings_required=True)
+        confirm_review = _system_instructions(
+            "review", manifest, findings_required=True, confirmation_pass=True
+        )
+        self.assertNotIn("Confirmation pass discipline:", base_review)
+        self.assertIn("Confirmation pass discipline:", confirm_review)
+        self.assertIn("adjacent_prev=true", base_review)
+
+    def test_compact_task_payload_collapses_contiguous_adjacent_prev_only_when_symmetric(self) -> None:
+        from game_l10n.neon_host import _compact_task_payload
+
+        line_a = "SYNTHETIC FIRST LONG ENOUGH LINE A"
+        line_b = "SYNTHETIC SECOND LONG ENOUGH LINE B"
+        line_c = "SYNTHETIC THIRD LONG ENOUGH LINE C"
+        line_gap = "SYNTHETIC NON ADJACENT GAP"
+        rows = [
+            {
+                "target_id": "syn-adj-1",
+                "segment": {"id": "syn-adj-1", "source": line_a, "previous": None, "next": line_b, "metadata": {}},
+            },
+            {
+                "target_id": "syn-adj-2",
+                "segment": {"id": "syn-adj-2", "source": line_b, "previous": line_a, "next": line_c, "metadata": {}},
+            },
+            {
+                "target_id": "syn-adj-3",
+                "segment": {"id": "syn-adj-3", "source": line_c, "previous": line_b, "next": line_gap, "metadata": {}},
+            },
+            {
+                "target_id": "syn-adj-4",
+                "segment": {"id": "syn-adj-4", "source": line_gap, "previous": "DIFFERENT PREV", "next": None, "metadata": {}},
+            },
+        ]
+        compacted = json.loads(_compact_task_payload(rows, "translation"))["items"]
+        self.assertNotIn("next", compacted[0])
+        self.assertNotIn("adjacent_prev", compacted[0])
+
+        self.assertTrue(compacted[1]["adjacent_prev"])
+        self.assertNotIn("previous", compacted[1])
+        self.assertNotIn("next", compacted[1])
+
+        self.assertTrue(compacted[2]["adjacent_prev"])
+        self.assertNotIn("previous", compacted[2])
+        self.assertEqual(compacted[2]["next"], line_gap)
+
+        self.assertNotIn("adjacent_prev", compacted[3])
+        self.assertEqual(compacted[3]["previous"], "DIFFERENT PREV")
+
+    def test_dynamic_manifest_wave_does_not_repeat_worker_scaled_when_limit_unchanged(self) -> None:
+        from game_l10n import user_model_limits
+        from game_l10n.neon_host import OpenCodexNativeHost
+
+        with tempfile.TemporaryDirectory() as tmp:
+            controls_dir = Path(tmp) / "controls"
+            work = self.workspace
+            profile = configure_native_host(
+                work, "neon-scale-manifest", self.endpoint, protocol=NEON_OPENCODEX_PROTOCOL, max_workers=6
+            )
+            host_profile = json.loads((work / profile["profile"]).read_text(encoding="utf-8"))
+            host = OpenCodexNativeHost(work, host_profile)
+
+            def slow_wave_task(self_host, item, model, wire_model, effort, api_kind):
+                import time
+
+                time.sleep(1.2)
+                return (
+                    {
+                        "task_key": item["task_key"],
+                        "worker_id": f"w-{item['task_key']}",
+                        "model": model,
+                        "observed_model": model,
+                        "status": "completed",
+                    },
+                    5,
+                    5.0,
+                )
+
+            tasks = [
+                {"task_key": f"task-{i}", "task": f"task-{i}.jsonl", "slot": i}
+                for i in range(1, 5)
+            ]
+            with (
+                patch.object(user_model_limits, "_USER_CONTROLS_ROOT", controls_dir),
+                patch.object(OpenCodexNativeHost, "_effective_model_limit", return_value=2),
+                patch.object(OpenCodexNativeHost, "_run_wave_task", new=slow_wave_task),
+            ):
+                workers_by_key, _, _ = host._run_dynamic_manifest_wave(
+                    tasks, "opencodex/gpt-6-luna:high", "gpt-6-luna", "high", "responses"
+                )
+            self.assertEqual(len(workers_by_key), 4)
+            events_path = host._activity.log_path
+            events = [json.loads(line) for line in events_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+            scaled = [e for e in events if e.get("stage") == "native_manifest" and e.get("event") == "worker_scaled"]
+            self.assertEqual(len(scaled), 1)
+            self.assertEqual(scaled[0]["counts"]["target_workers"], 2)
+
+    def test_structural_equiv_cache_dedups_choices_and_clones_but_isolates_refusals(self) -> None:
+        from game_l10n.neon_host import OpenCodexNativeHost, _structural_equiv_key
+
+        policy: dict = {}
+        # Different speaker/neighbor dialogues must keep distinct keys; speakerless choices share a key.
+        dlg_1 = {
+            "target_id": "d1",
+            "segment": {"id": "d1", "source": "SYNTHETIC SAME", "speaker": "", "previous": "PREV A", "next": "NEXT A", "metadata": {"kind": "dialogue", "order": 1, "json_pointer": "/a", "context": {"command_index": 1, "flow_position": 1, "trigger": 0}}},
+        }
+        dlg_2 = {
+            "target_id": "d2",
+            "segment": {"id": "d2", "source": "SYNTHETIC SAME", "speaker": "", "previous": "PREV B", "next": "NEXT B", "metadata": {"kind": "dialogue", "order": 2, "json_pointer": "/b", "context": {"command_index": 9, "flow_position": 9, "trigger": 0}}},
+        }
+        ch_1 = {
+            "target_id": "c1",
+            "content_source_policy": policy,
+            "segment": {"id": "c1", "source": "SYNTHETIC CHOICE", "speaker": "", "previous": "P1", "next": "N1", "metadata": {"kind": "choice", "order": 3, "json_pointer": "/c1", "context": {"command_index": 2, "map_display_name": "Map1"}}},
+        }
+        ch_2 = {
+            "target_id": "c2",
+            "content_source_policy": policy,
+            "segment": {"id": "c2", "source": "SYNTHETIC CHOICE", "speaker": "", "previous": "P2", "next": "N2", "metadata": {"kind": "choice", "order": 4, "json_pointer": "/c2", "context": {"command_index": 8, "map_display_name": "Map2"}}},
+        }
+        ch_3 = {
+            "target_id": "c3",
+            "content_source_policy": policy,
+            "segment": {"id": "c3", "source": "SYNTHETIC CHOICE", "speaker": "", "previous": "P3", "next": "N3", "metadata": {"kind": "choice", "order": 5, "json_pointer": "/c3", "context": {"command_index": 12, "map_display_name": "Map3"}}},
+        }
+        self.assertNotEqual(_structural_equiv_key(dlg_1, "translation"), _structural_equiv_key(dlg_2, "translation"))
+        self.assertEqual(_structural_equiv_key(ch_1, "translation"), _structural_equiv_key(ch_2, "translation"))
+
+        # Test within-batch dedup + cross-task cache hit + refusal isolation (no refusal fan-out).
+        host = OpenCodexNativeHost(self.workspace, {"host": "neon", "endpoint": self.endpoint, "max_workers": 2})
+        calls: list[list[str]] = []
+
+        def fake_call_model_json(*, wire_model, effort, api_kind, system, user, schema, schema_name, stream_meta=None):
+            payload = json.loads(user)
+            ids = [item["target_id"] for item in payload["items"]]
+            calls.append(ids)
+            rows = []
+            for item in payload["items"]:
+                if item["source"] == "SYNTHETIC REFUSE":
+                    rows.append({"target_id": item["target_id"], "status": "refused", "text": ""})
+                else:
+                    rows.append({"target_id": item["target_id"], "status": "success", "text": f"KO:{item['source']}"})
+            return {"rows": rows}, False, 10, 1.0
+
+        ref_1 = {
+            "target_id": "r1",
+            "content_source_policy": policy,
+            "segment": {"id": "r1", "source": "SYNTHETIC REFUSE", "speaker": "", "previous": "", "next": "", "metadata": {"kind": "choice"}},
+        }
+        ref_2 = {
+            "target_id": "r2",
+            "content_source_policy": policy,
+            "segment": {"id": "r2", "source": "SYNTHETIC REFUSE", "speaker": "", "previous": "", "next": "", "metadata": {"kind": "choice"}},
+        }
+        manifest = {"language_binding": {"source_language": "ja", "target_language": "ko"}, "route_binding": {"provider": "native-luna"}}
+        with patch.object(host, "_call_model_json", side_effect=fake_call_model_json):
+            res1, tok1, _ = host._process_semantic_batch(
+                [ch_1, ch_2, ref_1, ref_2],
+                manifest=manifest,
+                pass_kind="translation",
+                findings_required=False,
+                provider="native-luna",
+                exact_model="synthetic/m",
+                wire_model="synthetic/m",
+                effort=None,
+                api_kind="responses",
+                allow_split=True,
+                pass_cache_scope="manifest-a",
+            )
+            # Batch 1 sends c1 + r1; r1 refuses -> r2 is tried independently (NOT auto-refused); c2 reuses c1.
+            self.assertEqual(calls, [["c1", "r1"], ["r2"]])
+            self.assertEqual(res1["c1"]["text"], "KO:SYNTHETIC CHOICE")
+            self.assertEqual(res1["c2"]["text"], "KO:SYNTHETIC CHOICE")
+            self.assertEqual(res1["r1"]["status"], "refused")
+            self.assertEqual(res1["r2"]["status"], "refused")
+
+            # Batch 2 under same pass_cache_scope hits cache for c3 -> 0 model calls!
+            calls.clear()
+            res2, tok2, _ = host._process_semantic_batch(
+                [ch_3],
+                manifest=manifest,
+                pass_kind="translation",
+                findings_required=False,
+                provider="native-luna",
+                exact_model="synthetic/m",
+                wire_model="synthetic/m",
+                effort=None,
+                api_kind="responses",
+                allow_split=True,
+                pass_cache_scope="manifest-a",
+            )
+            self.assertEqual(calls, [])
+            self.assertEqual(tok2, 0)
+            self.assertEqual(res2["c3"]["text"], "KO:SYNTHETIC CHOICE")
+
 
 if __name__ == "__main__":
     unittest.main()

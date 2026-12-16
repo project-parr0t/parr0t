@@ -2824,6 +2824,100 @@ class NativePassTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "reports success without text"):
                 _validate_manifest_rows(root, manifest, bad_rows, bound_segments=fresh_segments)
 
+    def test_default_translation_shard_material_token_cap_and_workspace_default(self) -> None:
+        from game_l10n.native_pass import DEFAULT_MAX_MATERIAL_TOKENS, DEFAULT_MAX_RECORDS
+        from game_l10n.workspace import initialize_workspace, load_config
+
+        self.assertEqual(DEFAULT_MAX_MATERIAL_TOKENS, 24_000)
+        self.assertEqual(DEFAULT_MAX_RECORDS, 64)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            sdk = root / "sdk"
+            work = root / "work"
+            sdk.mkdir()
+            initialize_workspace(work, sdk, git_choice="disabled")
+            execution = load_config(work)["execution"]
+            self.assertEqual(execution["native_shard_material_tokens"], 24_000)
+
+    def test_estimated_material_tokens_excludes_bookkeeping_and_keeps_raw_worker_view_trigger(self) -> None:
+        from game_l10n.native_pass import (
+            _compact_worker_material,
+            _estimated_material_tokens,
+            _pack_native_batches,
+        )
+
+        bloated_meta = {
+            "display_scope_evidence": {"provenance": "Z" * 12_000},
+            "display_scope": "statically_reachable",
+            "display_binding_id": "b" * 64,
+            "storage_role": "display_value",
+            "json_pointer": "/0/list/0/parameters/0",
+            "inventory_comparison_key": "k" * 64,
+            "source_root_index": 0,
+            "location": "scenes/s1.json#1",
+            "file": "scenes/s1.json",
+            "order": 1,
+            "protected_tokens": [],
+            "_parr0t_candidate": {
+                "text": "SYNTHETIC KO",
+                "generation": 2,
+                "digest": "d" * 64,
+                "history": [{"generation": 1, "text": "OLD" * 200}],
+            },
+            "_parr0t_review_state": {
+                "metadata": {"target_language_risk": ["target_script_absent"]},
+                "attempts": [{"stage": "review", "issues": ["meaning"], "blob": "A" * 4_000}],
+            },
+        }
+        seg = Segment("syn-est-1", "SYNTHETIC SRC", speaker="Guide", metadata=bloated_meta)
+        trans_tokens = _estimated_material_tokens(seg, pass_kind="translation")
+        rev_tokens = _estimated_material_tokens(seg, pass_kind="review")
+        self.assertLess(trans_tokens, 60)
+        self.assertLess(rev_tokens, 120)
+        self.assertGreater(rev_tokens, trans_tokens)
+
+        segments = [
+            Segment(f"syn-pack-{i}", f"SYNTHETIC SRC {i}", metadata=dict(bloated_meta))
+            for i in range(6)
+        ]
+        batches = _pack_native_batches(
+            segments,
+            pass_kind="translation",
+            task_max_records=64,
+            task_min_records=1,
+            task_max_material_tokens=400,
+        )
+        self.assertEqual(len(batches), 1)
+        self.assertEqual(len(batches[0]), 6)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            source, tasks = root / "source.jsonl", root / "tasks"
+            big_meta = {
+                "display_scope_evidence": {"provenance": "Y" * 200_000},
+                "display_scope": "statically_reachable",
+                "storage_role": "display_value",
+                "json_pointer": "/0/parameters/0",
+            }
+            big_seg = Segment("syn-view-1", "SYNTHETIC SHORT", metadata=big_meta)
+            self._write_rows(source, [asdict(big_seg)])
+            prepare_native_tasks(
+                root, source, [big_seg], tasks, max_material_tokens=24_000
+            )
+            manifest_data = json.loads((tasks / "manifest.json").read_text(encoding="utf-8"))
+            self.assertIn("worker_view", manifest_data["tasks"][0])
+            view = _compact_worker_material(
+                [{"target_id": big_seg.id, "segment": asdict(seg)}]
+            )
+            rec = dict(zip(view["columns"], view["records"][0], strict=True))
+            self.assertNotIn("display_scope", rec["metadata_refs"])
+            self.assertNotIn("storage_role", rec["metadata_refs"])
+            self.assertNotIn("json_pointer", rec["metadata_refs"])
+            self.assertEqual(
+                view["values"][rec["metadata_refs"]["_parr0t_candidate"]],
+                {"text": "SYNTHETIC KO"},
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2776,14 +2776,20 @@ def _expected_context_pack_from_fragments(
     )
     canonical_to_duplicates = (manifest.get("context_dedup") or {}).get("canonical_to_duplicates") or {}
     id_order: dict[str, int] | None = None
+    scene_by_id: dict[str, str] | None = None
     if canonical_to_duplicates and task.get("input_inventory"):
         try:
             inv_path = (work_dir / str(task["input_inventory"])).resolve()
             if is_within(inv_path, work_dir) and inv_path.is_file():
-                id_order = {seg.id: idx for idx, seg in enumerate(read_segments(inv_path))}
+                inv_segments = read_segments(inv_path)
+                id_order = {seg.id: idx for idx, seg in enumerate(inv_segments)}
+                scene_by_id = {seg.id: seg.scene for seg in inv_segments if seg.scene}
         except Exception:
             id_order = None
-    pack = project_context_pack_duplicates(pack, canonical_to_duplicates, id_order=id_order)
+            scene_by_id = None
+    pack = project_context_pack_duplicates(
+        pack, canonical_to_duplicates, id_order=id_order, scene_by_id=scene_by_id
+    )
     return pack, complete, manifest
 
 
@@ -2950,7 +2956,19 @@ def accept_incomplete_context(work_dir: Path, *, expected_missing: int) -> dict[
     pack = merge_context_parts([item[2]["context_part"] for item in complete],
                                str(manifest["resolved_context_mode"]))
     canonical_to_duplicates = (manifest.get("context_dedup") or {}).get("canonical_to_duplicates") or {}
-    pack = project_context_pack_duplicates(pack, canonical_to_duplicates)
+    id_order: dict[str, int] | None = None
+    scene_by_id: dict[str, str] | None = None
+    if canonical_to_duplicates and source.is_file():
+        try:
+            inv_segments = read_segments(source)
+            id_order = {seg.id: idx for idx, seg in enumerate(inv_segments)}
+            scene_by_id = {seg.id: seg.scene for seg in inv_segments if seg.scene}
+        except Exception:
+            id_order = None
+            scene_by_id = None
+    pack = project_context_pack_duplicates(
+        pack, canonical_to_duplicates, id_order=id_order, scene_by_id=scene_by_id
+    )
     artifact_path = (work_dir / task["output_artifact"]).resolve()
     state_path = (work_dir / task["output_state"]).resolve()
     if not is_within(artifact_path, work_dir) or not is_within(state_path, work_dir):

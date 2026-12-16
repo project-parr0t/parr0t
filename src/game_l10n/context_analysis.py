@@ -38,6 +38,15 @@ _CONTEXT_DEDUP_EXCLUDED_META = frozenset(
         "display_binding_id",
         "inventory_comparison_key",
         "display_projection_of",
+        "order",
+        "json_pointer",
+        "display_scope",
+    }
+)
+_CONTEXT_DEDUP_EXCLUDED_CONTEXT_FIELDS = frozenset(
+    {
+        "command_index",
+        "flow_position",
     }
 )
 _CONTEXT_DEDUP_EXCLUDED_RENDER_APP_FIELDS = frozenset(
@@ -52,9 +61,12 @@ _CONTEXT_DEDUP_EXCLUDED_RENDER_APP_FIELDS = frozenset(
 _CONTEXT_WIRE_EXCLUDED_META = frozenset(
     {
         "display_scope_evidence",
+        "display_scope",
         "display_binding_id",
         "inventory_comparison_key",
         "source_root_index",
+        "json_pointer",
+        "order",
         "display_projection_of",
         "parr0t_focused_context",
         "parr0t_context_fragment_id",
@@ -463,8 +475,12 @@ complete source catalog, or authoritative source metadata. Presentation, manifes
 cannot override it; secondary locales corroborate only. Derive personality and stable voice from that authoritative
 source. Do not normalize all speakers to one register. For every dialogue target, emit one dialogue_contexts entry
 bound to that target and its evidence. Record addressees, relationship state, delivery, emotion, speech act,
-situational register, address form, consistency group, and consistency status only when supported. Use empty
-values plus uncertainties, confidence=uncertain, and consistency_status=uncertain instead of guessing. Mark
+situational register, address form, consistency group, and consistency status only when supported. When the source text
+itself establishes a clear baseline speech level and consistent tone despite an omitted speaker or addressee label, record
+confidence=medium, register_shift=baseline, consistency_status=stable, and place only the missing label note (such as
+speaker_unspecified or addressee_unspecified) in uncertainties; reserve confidence=uncertain, register_shift=uncertain,
+and consistency_status=uncertain for genuine pragmatic ambiguity or conflict where source phrasing cannot determine the
+speech level. Mark
 register_shift=supported only when relationship, hierarchy, scene-state, emotion with source-visible pragmatic
 force, or progression evidence supports the shift.
 Return only the requested JSON object."""
@@ -472,9 +488,13 @@ Return only the requested JSON object."""
 _MODE_SYSTEM_PROMPTS = {
     ContextMode.NARRATIVE.value: """Analyze story flow, scene state, changing relationships, personality, social
 hierarchy, formality, forms of address, cadence, stable speech habits, atmosphere, and supported references.
-Every named scene and speaker must receive an evidence-grounded entry. Every supplied dialogue target must receive
-one target-bound dialogue context, including an explicit uncertainty record when the addressee, relationship,
-situation, or register cannot be established.""",
+Every named scene and speaker must receive an evidence-grounded entry: for every distinct non-empty line.scene,
+emit a scenes entry whose scene field equals line.scene verbatim; for every distinct non-empty line.speaker,
+emit a characters entry whose name field equals line.speaker verbatim (even when numeric or symbolic; describe
+the inferred character in personality and voice). Every supplied dialogue target must receive one target-bound
+dialogue context; use confidence=medium with register_shift=baseline and consistency_status=stable when source
+phrasing settles the register despite missing metadata, and mark confidence=uncertain only when pragmatic register or
+speaker consistency is genuinely ambiguous.""",
     ContextMode.FUNCTIONAL.value: """Analyze user-facing function rather than inventing a story. Reconstruct
 screens, actions, state transitions, conditions, units, controls, text-length or layout constraints, and stable
 feature terminology. Identify render-time composition boundaries such as fixed labels plus value/state slots, and
@@ -486,8 +506,11 @@ supplied line ID must be cited by a knowledge-node entry.""",
     ContextMode.HYBRID.value: """Analyze only the evidence-backed combination of narrative, functional, and
 knowledge domains present in the supplied data. Fill irrelevant domain sections with empty strings or arrays.
 For functional and knowledge domains, cite every applicable line ID. For narrative domains, cover every named
-scene and speaker and every supplied dialogue target. Keep shared terminology and style guidance consistent across
-domains; record unresolved dialogue context as uncertainty rather than inventing it.""",
+scene and speaker (matching every distinct non-empty line.scene verbatim in scenes[*].scene and every distinct
+non-empty line.speaker verbatim in characters[*].name, even when numeric or symbolic) and every supplied
+dialogue target. Keep shared terminology and style guidance consistent across domains; distinguish clear source-backed
+baseline register (confidence=medium, register_shift=baseline, consistency_status=stable) from genuine pragmatic
+ambiguity (confidence=uncertain) rather than inventing missing context.""",
 }
 
 # Backward-compatible prompt export for narrative-only integrations.
@@ -738,7 +761,17 @@ def _dedup_normalized_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
     for key, value in metadata.items():
         if key in _CONTEXT_DEDUP_EXCLUDED_META:
             continue
-        if key == "display_scope_evidence" and isinstance(value, dict):
+        if key == "protected_tokens" and isinstance(value, list) and not value:
+            continue
+        if key == "context" and isinstance(value, dict):
+            stripped_ctx = {
+                sub_key: sub_val
+                for sub_key, sub_val in value.items()
+                if sub_key not in _CONTEXT_DEDUP_EXCLUDED_CONTEXT_FIELDS
+            }
+            if stripped_ctx:
+                normalized[key] = stripped_ctx
+        elif key == "display_scope_evidence" and isinstance(value, dict):
             normalized[key] = {
                 sub_key: sub_val
                 for sub_key, sub_val in value.items()
@@ -760,7 +793,6 @@ def _segment_dedup_row_key(segment: Segment) -> str:
         {
             "source": segment.source,
             "speaker": segment.speaker,
-            "scene": segment.scene,
             "domains": sorted(infer_segment_domains(segment)),
             "disposition": classify_context_disposition(segment)[0],
             "metadata": _dedup_normalized_metadata(segment.metadata),
@@ -896,6 +928,7 @@ def project_context_pack_duplicates(
     canonical_to_duplicates: dict[str, list[str]],
     *,
     id_order: dict[str, int] | None = None,
+    scene_by_id: dict[str, str] | None = None,
 ) -> ContextPack:
     """Project canonical ContextPack analysis and citations back onto deduplicated IDs."""
 
@@ -963,6 +996,20 @@ def project_context_pack_duplicates(
             )
         reference_cues.append(copied_cue)
 
+    scene_summaries: dict[str, dict[str, Any]] = copy.deepcopy(pack.scene_summaries)
+    if scene_by_id:
+        for canon_id, dup_ids in clean_map.items():
+            canon_scene = scene_by_id.get(canon_id)
+            if not canon_scene or canon_scene not in scene_summaries:
+                continue
+            canon_summary = scene_summaries[canon_scene]
+            for dup_id in dup_ids:
+                dup_scene = scene_by_id.get(dup_id)
+                if dup_scene and dup_scene not in scene_summaries:
+                    copied_summary = copy.deepcopy(canon_summary)
+                    copied_summary["scene"] = dup_scene
+                    scene_summaries[dup_scene] = copied_summary
+
     return ContextPack(
         context_mode=pack.context_mode,
         story_summary=pack.story_summary,
@@ -970,7 +1017,7 @@ def project_context_pack_duplicates(
         knowledge_summary=pack.knowledge_summary,
         global_style_rules=pack.global_style_rules,
         terminology_rules=pack.terminology_rules,
-        scene_summaries=copy.deepcopy(pack.scene_summaries),
+        scene_summaries=scene_summaries,
         character_guides=project_entries(pack.character_guides),
         dialogue_contexts=dialogue_contexts,
         relationship_timeline=pack.relationship_timeline,
@@ -1650,8 +1697,12 @@ class ContextAnalyzer:
         }
         pack = _merge(completed_parts, mode)
         order_map = {segment.id: idx for idx, segment in enumerate(segments)}
+        scene_map = {segment.id: segment.scene for segment in segments if segment.scene}
         return project_context_pack_duplicates(
-            pack, dedup_plan["canonical_to_duplicates"], id_order=order_map
+            pack,
+            dedup_plan["canonical_to_duplicates"],
+            id_order=order_map,
+            scene_by_id=scene_map,
         )
 
 

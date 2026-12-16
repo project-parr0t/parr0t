@@ -1335,10 +1335,10 @@ class NativeReviewTests(unittest.TestCase):
         from game_l10n.store import stable_hash
         from tests.test_coverage import write_inventory
 
-        def seg_row(key, source_text, *, proj=False):
+        def seg_row(key, source_text, *, proj=False, canonical_locator=False):
             meta = {
-                "display_binding_id": key,
-                "storage_role": "display_value",
+                "display_binding_id": f"fmt:data/CommonEvents.json#{key}" if canonical_locator else key,
+                "storage_role": "display_text" if canonical_locator else "display_value",
                 "display_scope_evidence": {
                     "kind": "positive_display_binding",
                     "source_sha256": sha256(source_text.encode("utf-8")).hexdigest(),
@@ -1355,7 +1355,7 @@ class NativeReviewTests(unittest.TestCase):
             establish_control_plane_entry(root)
             inventory = root / "primary.json"
             other = root / "independent.json"
-            rows = [seg_row("a", "Menu"), seg_row("a2", "Menu"), seg_row("a3", "Menu", proj=True), seg_row("b", "Other")]
+            rows = [seg_row("a", "Menu"), seg_row("a2", "Menu"), seg_row("a3", "Menu", proj=True), seg_row("a4", "Menu", canonical_locator=True), seg_row("b", "Other")]
             for path, method in ((inventory, "primary"), (other, "independent")):
                 write_inventory(path, method, rows, declared_complete=False)
                 payload = json.loads(path.read_bytes())
@@ -1396,19 +1396,20 @@ class NativeReviewTests(unittest.TestCase):
                 self.assertEqual(code, 0)
                 summary = json.loads(out.getvalue())
                 self.assertEqual((summary["reviewed"], summary["propagated_by_source"], summary["accepted_unreviewed"]),
-                                 (1, 2, 2))
+                                 (1, 3, 3))
                 binding = json.loads((root / "deliver/propagated.binding.json").read_bytes())
                 self.assertTrue(binding["current_snapshot"])
-                self.assertEqual(binding["user_accepted"], 2)
+                self.assertEqual(binding["user_accepted"], 3)
                 self.assertTrue((root / binding["acceptance_receipt"]["path"]).is_file())
                 from game_l10n.data_plane_task import _reviewed_package_binding
-                self.assertEqual(_reviewed_package_binding(root, root / "deliver/propagated.binding.json")["user_accepted"], 2)
+                self.assertEqual(_reviewed_package_binding(root, root / "deliver/propagated.binding.json")["user_accepted"], 3)
                 written = [(r.segment_id, r.status, r.acceptance_authority, r.text)
                            for r in read_translation_results(root / "deliver/propagated.json")]
                 self.assertEqual(written, [
                     ("a", "reviewed", "reviewer", "\uba54\ub274"),
                     ("a2", "accepted_unreviewed", "user_policy", "\uba54\ub274"),
                     ("a3", "accepted_unreviewed", "user_policy", "\uba54\ub274"),
+                    ("a4", "accepted_unreviewed", "user_policy", "\uba54\ub274"),
                 ])
 
     def test_dialogue_tone_replan_expands_only_receipt_bound_original_groups(self):
