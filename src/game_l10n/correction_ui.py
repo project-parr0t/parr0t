@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import json
 import math
+import os
 import secrets
 import sqlite3
 import struct
@@ -22,7 +23,7 @@ from .formats import read_existing_translations, read_segments
 from .models import Segment
 from .release_checkpoint import CHECKPOINT_SCHEMA, canonical_checkpoint_bytes
 from .store import stable_hash
-from .validators import validate_integrity
+from .validators import empty_target_allowed, validate_integrity
 
 
 STATE_SCHEMA = "parr0t.user-interpretation-store/v1"
@@ -61,7 +62,7 @@ def _sha256_text(value: str) -> str:
 
 def _atomic_json(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.tmp")
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
     try:
         temporary.write_text(
             json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
@@ -160,6 +161,7 @@ class CorrectionWorkspace:
     def __init__(self, path: Path):
         self.path = path.resolve()
         self._lock = threading.RLock()
+        self._apply_lock = threading.Lock()
 
     @classmethod
     def prepare(
@@ -265,7 +267,10 @@ class CorrectionWorkspace:
         if len(ids) != len(segments) or set(checkpoint_by_id) != ids:
             raise CorrectionUIError("Inventory and checkpoint IDs must match exactly")
         if base_results_path:
-            existing = read_existing_translations(base_results_path)
+            existing = read_existing_translations(
+                base_results_path,
+                empty_allowed_ids={item.id for item in segments if empty_target_allowed(item)},
+            )
         else:
             existing = {
                 target_id: {"source": segment.source, "text": checkpoint_by_id[target_id]["target"]}
@@ -953,53 +958,57 @@ class CorrectionWorkspace:
         return self.get_record(target_id)
 
     def apply_approved(self) -> dict[str, Any]:
-        if self._metadata_value("applied_output_sha256", ""):
-            raise CorrectionUIError("This correction state has already produced an output")
-        with self._lock, closing(self._connect()) as db:
-            rows = db.execute(
-                """SELECT a.target_id, a.replacement FROM annotations a
-                JOIN records r ON r.target_id=a.target_id
-                WHERE a.status='approved' ORDER BY r.ordinal"""
-            ).fetchall()
-            reviewed_dependencies = {
-                row[0]
-                for row in db.execute(
-                    "SELECT target_id FROM annotations WHERE status='reviewed_unchanged'"
+        with self._apply_lock:
+            if self._metadata_value("applied_output_sha256", ""):
+                raise CorrectionUIError("This correction state has already produced an output")
+            with self._lock, closing(self._connect()) as db:
+                rows = db.execute(
+                    """SELECT a.target_id, a.replacement FROM annotations a
+                    JOIN records r ON r.target_id=a.target_id
+                    WHERE a.status='approved' ORDER BY r.ordinal"""
                 ).fetchall()
+                reviewed_dependencies = {
+                    row[0]
+                    for row in db.execute(
+                        "SELECT target_id FROM annotations WHERE status='reviewed_unchanged'"
+                    ).fetchall()
+                }
+            if not rows:
+                raise CorrectionUIError("No user-approved corrections are ready")
+            request_path = Path(self._metadata_value("request_output_path"))
+            output_path = Path(self._metadata_value("corrected_output_path"))
+            if request_path.exists() or output_path.exists():
+                raise CorrectionUIError("Correction request or output already exists; choose a new bound state")
+            request = {
+                "schema": CORRECTION_REQUEST_SCHEMA,
+                "changes": [{"id": row["target_id"], "target": row["replacement"]} for row in rows],
             }
-        if not rows:
-            raise CorrectionUIError("No user-approved corrections are ready")
-        request_path = Path(self._metadata_value("request_output_path"))
-        output_path = Path(self._metadata_value("corrected_output_path"))
-        if request_path.exists() or output_path.exists():
-            raise CorrectionUIError("Correction request or output already exists; choose a new bound state")
-        request = {
-            "schema": CORRECTION_REQUEST_SCHEMA,
-            "changes": [{"id": row["target_id"], "target": row["replacement"]} for row in rows],
-        }
-        _atomic_json(request_path, request)
-        source_path = Path(self._metadata_value("source_path"))
-        base_value = self._metadata_value("base_results_path", "")
-        try:
-            summary = apply_user_corrections(
-                segments=read_segments(source_path),
-                base_results_path=Path(base_value) if base_value else None,
-                checkpoint_path=Path(self._metadata_value("checkpoint_path")),
-                request_path=request_path,
-                output_path=output_path,
-                expected_inventory_fingerprint=self._metadata_value("inventory_fingerprint"),
-                reviewed_dependency_ids=reviewed_dependencies,
-            )
-        except Exception:
-            request_path.unlink(missing_ok=True)
-            raise
-        with self._lock, closing(self._connect()) as db:
-            db.execute(
-                "UPDATE annotations SET status='applied' WHERE status IN ('approved', 'reviewed_unchanged')"
-            )
-            db.commit()
-        self._set_metadata("applied_output_sha256", summary["output_sha256"])
-        return summary
+            applied_ids = [row["target_id"] for row in rows] + sorted(reviewed_dependencies)
+            _atomic_json(request_path, request)
+            source_path = Path(self._metadata_value("source_path"))
+            base_value = self._metadata_value("base_results_path", "")
+            try:
+                summary = apply_user_corrections(
+                    segments=read_segments(source_path),
+                    base_results_path=Path(base_value) if base_value else None,
+                    checkpoint_path=Path(self._metadata_value("checkpoint_path")),
+                    request_path=request_path,
+                    output_path=output_path,
+                    expected_inventory_fingerprint=self._metadata_value("inventory_fingerprint"),
+                    reviewed_dependency_ids=reviewed_dependencies,
+                )
+            except Exception:
+                request_path.unlink(missing_ok=True)
+                raise
+            with self._lock, closing(self._connect()) as db:
+                placeholders = ",".join("?" for _ in applied_ids)
+                db.execute(
+                    f"UPDATE annotations SET status='applied' WHERE target_id IN ({placeholders}) AND status IN ('approved', 'reviewed_unchanged')",
+                    applied_ids,
+                )
+                db.commit()
+            self._set_metadata("applied_output_sha256", summary["output_sha256"])
+            return summary
 
 
 HTML = r"""<!doctype html>

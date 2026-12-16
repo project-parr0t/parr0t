@@ -2918,6 +2918,40 @@ class NativePassTests(unittest.TestCase):
                 {"text": "SYNTHETIC KO"},
             )
 
+            review_row = {
+                "target_id": "rev-1",
+                "segment": {
+                    "id": "rev-1",
+                    "source": "SYNTHETIC",
+                    "speaker": "",
+                    "scene": "S",
+                    "previous": "",
+                    "next": "",
+                    "metadata": {
+                        "_parr0t_candidate": {"text": "KO"},
+                        "_parr0t_review_state": {
+                            "metadata": {
+                                "target_language_risk": ["target_script_absent"],
+                                "rewrite_issues": ["meaning"],
+                                "rewrite_findings": [{"issue": "meaning"}],
+                            },
+                            "attempts": [{"stage": "review-rewrite", "status": "error", "operational": False, "issues": ["meaning"]}],
+                        },
+                    },
+                },
+            }
+            rev_view = _compact_worker_material([review_row], pass_kind="review")
+            rev_rec = dict(zip(rev_view["columns"], rev_view["records"][0], strict=True))
+            rs_val = rev_view["values"][rev_rec["metadata_refs"]["_parr0t_review_state"]]
+            self.assertEqual(rs_val, {"metadata": {"target_language_risk": ["target_script_absent"]}})
+
+            tone_dir = root / "tone-tasks"
+            s0 = Segment("tone-0", "SYNTHETIC A")
+            s1 = Segment("tone-1", "SYNTHETIC B", metadata={"dialogue_tone_priority": True, "display_scope_evidence": {"p": "Z" * 100}})
+            prepare_native_tasks(root, source, [s0, s1], tone_dir)
+            tone_manifest = json.loads((tone_dir / "manifest.json").read_text(encoding="utf-8"))
+            self.assertIn("worker_view", tone_manifest["tasks"][0])
+
 
 if __name__ == "__main__":
     unittest.main()

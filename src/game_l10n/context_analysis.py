@@ -819,6 +819,7 @@ def _segment_dedup_row_key(segment: Segment) -> str:
         {
             "source": segment.source,
             "speaker": segment.speaker,
+            "has_scene": bool(segment.scene),
             "domains": sorted(infer_segment_domains(segment)),
             "disposition": classify_context_disposition(segment)[0],
             "metadata": _dedup_normalized_metadata(segment.metadata, speaker=segment.speaker),
@@ -1481,7 +1482,10 @@ def context_attestation_for_mode(
         if context_pack.dialogue_contexts[target_id].get("confidence") == "uncertain"
         or context_pack.dialogue_contexts[target_id].get("register_shift") == "uncertain"
         or context_pack.dialogue_contexts[target_id].get("consistency_status") == "uncertain"
-        or bool(context_pack.dialogue_contexts[target_id].get("uncertainties"))
+        or (
+            bool(context_pack.dialogue_contexts[target_id].get("uncertainties"))
+            and context_pack.dialogue_contexts[target_id].get("confidence") not in {"high", "medium"}
+        )
     )
     return {
         "ordered_script_hash": stable_hash_sequence(asdict(item) for item in segments),

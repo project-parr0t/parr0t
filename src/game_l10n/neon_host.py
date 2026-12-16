@@ -348,21 +348,26 @@ def _batch_schema(pass_kind: str, *, findings_required: bool) -> dict[str, Any]:
     }
 
 
-def _is_confirmation_batch(pass_kind: str, rows: Iterable[dict[str, Any]]) -> bool:
-    """Return True when a review batch evaluates rewritten confirmation candidates."""
+def _is_confirmation_row(pass_kind: str, row: dict[str, Any]) -> bool:
+    """Return True when one review row evaluates a rewritten/post-rewrite confirmation candidate."""
     if pass_kind != "review":
         return False
-    for row in rows:
-        seg = row.get("segment")
-        meta = (seg.get("metadata") if isinstance(seg, dict) else None) or {}
-        review_state = meta.get("_parr0t_review_state")
-        rs_meta = (review_state.get("metadata") if isinstance(review_state, dict) else None) or {}
-        if rs_meta.get("native_confirmation_pending") is True:
-            return True
-        cand = meta.get("_parr0t_candidate")
-        if isinstance(cand, dict) and int(cand.get("generation") or 1) >= 2:
-            return True
-    return False
+    seg = row.get("segment")
+    meta = (seg.get("metadata") if isinstance(seg, dict) else None) or {}
+    review_state = meta.get("_parr0t_review_state")
+    rs_meta = (review_state.get("metadata") if isinstance(review_state, dict) else None) or {}
+    if rs_meta.get("native_confirmation_pending") is True:
+        return True
+    cand = meta.get("_parr0t_candidate")
+    return isinstance(cand, dict) and int(cand.get("generation") or 1) >= 2
+
+
+def _is_confirmation_batch(pass_kind: str, rows: Iterable[dict[str, Any]]) -> bool:
+    """Return True only when every row in a review batch is a confirmation candidate."""
+    if pass_kind != "review":
+        return False
+    row_list = list(rows)
+    return bool(row_list) and all(_is_confirmation_row(pass_kind, row) for row in row_list)
 
 
 def _system_instructions(
@@ -400,9 +405,9 @@ def _system_instructions(
     )
     if pass_kind == "translation":
         extra = (
-            "\nTranslate each item's segment.source into natural, idiomatic target_language "
-            "using segment.speaker, segment.scene, segment.previous, segment.next, and "
-            "segment.metadata (including parr0t_focused_context when present) as read-only evidence. "
+            "\nTranslate each item's `source` into natural, idiomatic target_language "
+            "using `speaker`, `scene`, `previous`, `next`, and "
+            "`metadata` (including focused context via `focused_context_ref` or `parr0t_focused_context` when present) as read-only evidence. "
             "If policy truly prevents transforming one specific item, return status='refused' and "
             "text='' for that item only; otherwise return status='success' and the translated text."
         )
@@ -417,14 +422,14 @@ def _system_instructions(
     if pass_kind == "rewrite":
         return (
             base
-            + "\nRewrite each item's current candidate in segment.metadata._parr0t_candidate.text "
-            "to resolve segment.metadata._parr0t_review_state.metadata.rewrite_issues and any "
-            "candidate-bound rewrite_findings (and resolve last_rewrite_issues if present). "
+            + "\nRewrite each item's current `candidate_translation` "
+            "to resolve `review_feedback.rewrite_issues` and any "
+            "candidate-bound `review_feedback.rewrite_findings` (and resolve `last_rewrite_issues` if present). "
             "If rewrite_guidance_filter is present: when filter_verdict=='false_rewrite_keep_candidate', "
             "preserve candidate_translation unchanged and return status='success'; when "
             "filter_verdict=='partial_filter_valid_only', address ONLY keep_valid_findings and ignore "
             "drop_ungrounded_findings so canonical proper nouns and undefined substitution-slot roles stay intact. "
-            "For meaning/omission/addition issues, rederive from segment.source. Resolve any "
+            "For meaning/omission/addition issues, rederive from `source`. Resolve any "
             "target_script_absent, target_script_contamination, or target_script_japanese_mixed "
             "risk cleanly into the locked target language while keeping protected tokens intact. "
             "Return status='success' with the complete corrected translation in text (never a verdict "
@@ -432,14 +437,14 @@ def _system_instructions(
         )
     # review
     review_extra = (
-        "\nIndependently judge each item's current candidate in segment.metadata._parr0t_candidate.text "
-        "against segment.source and bound context. Do not translate or rewrite the candidate. "
+        "\nIndependently judge each item's current `candidate_translation` "
+        "against `source` and bound context. Do not translate or rewrite the candidate. "
         "Accept grounded equivalent phrasing; flag only concrete defects (semantic/role inversion, "
         "omission, explicit rule violation, broken token/formatting). Do not force verdict='rewrite' for "
         "optional stylistic/punctuation preferences, unresolved active_conflict_warnings variants, or "
         "speculative character/possessive claims on undefined substitution slots; when speaker and scene are "
         "empty, do not force honorific/register uniformity solely from an adjacent line if source shows "
-        "distinct or informal phrasing. Ground every finding instruction in segment.source or a delivered rule. "
+        "distinct or informal phrasing. Ground every finding instruction in `source` or a delivered rule. "
         "When dialogue_tone_priority "
         "is set, evaluate naturalness, speaker voice, register, and forms of address against source "
         "and context without assuming every line needs rewriting. Allowed issue codes (at most 4): "
@@ -589,14 +594,8 @@ _EQUIV_POS_CTX_KEYS = frozenset(
     }
 )
 _EQUIV_NON_SEQUENTIAL_KINDS = frozenset({"choice", "database", "system_ui"})
-_EQUIV_CHOICE_EVENT_CTX_KEYS = frozenset(
+_EQUIV_CHOICE_EVENT_CTX_KEYS = _EQUIV_POS_CTX_KEYS | frozenset(
     {
-        "command_index",
-        "flow_position",
-        "trigger",
-        "switch_id",
-        "indent",
-        "conditions",
         "map_display_name",
         "branches",
         "message",
@@ -651,7 +650,7 @@ def _structural_equiv_key(
 ) -> str:
     """Return deterministic SHA-256 equivalence key for identical semantic work items."""
     from .models import Segment
-    from .terminology_guidance import match_guidance_for_segment
+    from .terminology_guidance import match_guidance_for_segment, matching_rewrite_finding_filter
 
     seg = row.get("segment") or {}
     raw_meta = seg.get("metadata") or {}
@@ -706,6 +705,8 @@ def _structural_equiv_key(
     if not non_sequential:
         payload["previous"] = seg.get("previous") or ""
         payload["next"] = seg.get("next") or ""
+        if not slim_fc and seg.get("scene"):
+            payload["scene"] = seg["scene"]
     if slim_fc:
         payload["focused_context"] = slim_fc
     if matched_guidance:
@@ -714,22 +715,18 @@ def _structural_equiv_key(
         cand = raw_meta.get("_parr0t_candidate")
         if isinstance(cand, dict) and isinstance(cand.get("text"), str):
             payload["candidate_translation"] = cand["text"]
+        if pass_kind == "review":
+            payload["confirmation_pass"] = _is_confirmation_row(pass_kind, row)
         focused_rs = _focused_review_state(raw_meta.get("_parr0t_review_state"), pass_kind)
         if focused_rs:
             payload["review_feedback"] = focused_rs
     if pass_kind == "rewrite" and rewrite_filters:
-        filt = rewrite_filters.get(row.get("target_id", ""))
-        if isinstance(filt, dict) and filt.get("filter_verdict") in {
-            "partial_filter_valid_only",
-            "false_rewrite_keep_candidate",
-        }:
-            payload["rewrite_guidance_filter"] = {
-                "filter_verdict": filt["filter_verdict"],
-                "keep_valid_findings": filt.get("keep_valid_findings") or [],
-                "drop_ungrounded_findings": filt.get("drop_ungrounded_findings") or [],
-                "drop_reasons": filt.get("drop_reasons") or [],
-                "guidance_note_ko": filt.get("guidance_note_ko") or "",
-            }
+        matched_filt = matching_rewrite_finding_filter(
+            rewrite_filters.get(row.get("target_id", "")),
+            raw_meta.get("_parr0t_candidate"),
+        )
+        if matched_filt is not None:
+            payload["rewrite_guidance_filter"] = matched_filt
     canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
@@ -744,7 +741,7 @@ def _compact_task_payload(
 ) -> str:
     """Serialize bound task rows cleanly without dropping or mutating bound context."""
     from .models import Segment
-    from .terminology_guidance import match_guidance_for_segment
+    from .terminology_guidance import match_guidance_for_segment, matching_rewrite_finding_filter
 
     items = []
     focused_contexts: list[tuple[int, str, Any]] = []
@@ -796,18 +793,12 @@ def _compact_task_payload(
         if matched_guidance:
             entry["matched_global_guidance"] = matched_guidance
         if pass_kind == "rewrite" and rewrite_filters:
-            filt = rewrite_filters.get(row["target_id"])
-            if isinstance(filt, dict) and filt.get("filter_verdict") in {
-                "partial_filter_valid_only",
-                "false_rewrite_keep_candidate",
-            }:
-                entry["rewrite_guidance_filter"] = {
-                    "filter_verdict": filt["filter_verdict"],
-                    "keep_valid_findings": filt.get("keep_valid_findings") or [],
-                    "drop_ungrounded_findings": filt.get("drop_ungrounded_findings") or [],
-                    "drop_reasons": filt.get("drop_reasons") or [],
-                    "guidance_note_ko": filt.get("guidance_note_ko") or "",
-                }
+            matched_filt = matching_rewrite_finding_filter(
+                rewrite_filters.get(row["target_id"]),
+                (seg.get("metadata") or {}).get("_parr0t_candidate"),
+            )
+            if matched_filt is not None:
+                entry["rewrite_guidance_filter"] = matched_filt
         if "parr0t_focused_context" in meta:
             slim_fc = _slim_focused_context(meta["parr0t_focused_context"])
             meta["parr0t_focused_context"] = slim_fc
@@ -899,13 +890,14 @@ class OpenCodexNativeHost:
         from .terminology_guidance import (
             COMPILED_GUIDANCE_RELATIVE,
             REWRITE_FILTERS_RELATIVE,
+            _glossary_path,
             load_compiled_guidance,
             load_rewrite_finding_filters,
             load_workspace_glossary,
         )
 
         cpath = self.work_dir / COMPILED_GUIDANCE_RELATIVE
-        gpath = self.work_dir / "context" / "glossary.json"
+        gpath = _glossary_path(self.work_dir)
         fpath = self.work_dir / REWRITE_FILTERS_RELATIVE
         cmtime = cpath.stat().st_mtime if cpath.is_file() else None
         gmtime = gpath.stat().st_mtime if gpath.is_file() else None
@@ -1461,6 +1453,8 @@ class OpenCodexNativeHost:
                         raw_findings = item.get("findings")
                         if not isinstance(raw_findings, list):
                             continue
+                        cand_obj = ((source_row.get("segment") or {}).get("metadata") or {}).get("_parr0t_candidate")
+                        cand_text = cand_obj.get("text") if isinstance(cand_obj, dict) else None
                         by_issue: dict[str, dict[str, str]] = {}
                         for f in raw_findings:
                             if not isinstance(f, dict):
@@ -1475,6 +1469,7 @@ class OpenCodexNativeHost:
                                 and inst
                                 and len(span) <= 4000
                                 and len(inst) <= 4000
+                                and (not isinstance(cand_text, str) or span in cand_text)
                             ):
                                 by_issue[iss] = {
                                     "issue": iss,
@@ -2237,6 +2232,7 @@ class OpenCodexNativeHost:
 
         active_futures: dict[Future[tuple[dict[str, Any], int, float]], tuple[int, str]] = {}
         active_slots: set[int] = set()
+        failed_slots: set[int] = set()
         workers_by_key: dict[str, dict[str, Any]] = {}
         total_tokens = 0
         total_ms = 0.0
@@ -2286,10 +2282,12 @@ class OpenCodexNativeHost:
                     )
                 if not exhausted.is_set():
                     for slot_num in range(1, effective_cap_box[0] + 1):
-                        if slot_num not in active_slots:
+                        if slot_num not in active_slots and slot_num not in failed_slots:
                             _submit_slot(pool, slot_num)
                 if not active_futures:
                     if exhausted.is_set():
+                        break
+                    if all(s in failed_slots for s in range(1, effective_cap_box[0] + 1)):
                         break
                     time.sleep(0.2)
                     continue
@@ -2304,6 +2302,8 @@ class OpenCodexNativeHost:
                     row, tokens, elapsed_ms = fut.result()
                     total_tokens += tokens
                     total_ms += elapsed_ms
+                    if row.get("status") == "failed":
+                        failed_slots.add(slot_num)
                     if tkey in original_keys:
                         workers_by_key[tkey] = row
 
@@ -2413,7 +2413,7 @@ class OpenCodexNativeHost:
                 tasks, model, wire_model, effort, api_kind
             )
         else:
-            width = max(1, min(len(tasks), max(self.max_workers, self._effective_model_limit(model, default=self.max_workers))))
+            width = max(1, min(len(tasks), self._effective_model_limit(model, default=self.max_workers)))
             if width == 1:
                 for item in tasks:
                     row, tokens, elapsed_ms = execute_one(item)

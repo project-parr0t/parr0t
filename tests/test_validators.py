@@ -511,6 +511,20 @@ class ValidatorTests(unittest.TestCase):
         )
         self.assertFalse(authority_issue.retryable)
 
+    def test_source_language_glossary_scope_lt_prose_and_empty_authority_preservation(self) -> None:
+        ja_glossary = [GlossaryEntry(source="Sword", target="\uac80", source_language="ja")]
+        self.assertEqual(
+            validate_integrity(Segment("en-seg", "Use Sword now"), "TARGET", ja_glossary, default_source_language="en"),
+            [],
+        )
+        self.assertEqual(dict(protected_tokens("x<y and a<b>")), {"<b>": 1})
+        issues = validate_integrity(
+            Segment("bad-auth", "SOURCE", metadata={"terminology_concept_ids": ["dup", "dup"]}),
+            "",
+            [],
+        )
+        self.assertEqual([item.code for item in issues], ["localization-authority-invalid", "empty"])
+
 
 if __name__ == "__main__":
     unittest.main()

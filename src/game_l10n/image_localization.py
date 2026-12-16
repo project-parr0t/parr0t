@@ -90,7 +90,7 @@ def image_localization_policy(work_dir: Path) -> dict[str, Any]:
         }
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ConfigurationError("E_IMAGE_POLICY_INVALID: policy is unreadable") from exc
     required = {"schema", "status", "request_revision", "requested_scope"}
     if (
@@ -315,7 +315,7 @@ def _load_workspace_json(work_dir: Path, path: Path, *, label: str) -> tuple[Pat
         raise ConfigurationError(f"E_{label}_PATH_INVALID: artifact must be a workspace file")
     try:
         payload = json.loads(resolved.read_text(encoding="utf-8-sig"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ConfigurationError(f"E_{label}_INVALID: artifact is unreadable") from exc
     if not isinstance(payload, dict):
         raise ConfigurationError(f"E_{label}_INVALID: artifact must be an object")
@@ -659,7 +659,9 @@ def _current_scope(work_dir: Path, *, checked_sources: _ImageSources | None = No
         return None
     try:
         receipt = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(receipt, dict):
         return None
     required = {
         "schema",
@@ -675,8 +677,7 @@ def _current_scope(work_dir: Path, *, checked_sources: _ImageSources | None = No
     policy = image_localization_policy(work_dir)
     inventory = (work_dir / str(receipt.get("inventory_path", ""))).resolve()
     if (
-        not isinstance(receipt, dict)
-        or required - set(receipt)
+        required - set(receipt)
         or set(receipt) - required - {
             "candidate_discovery", "game_roots", "source_roots", "derived_assets_digest",
         }
@@ -810,7 +811,7 @@ def _current_user_acceptance(
         return None
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return None
     required = {"schema", "request_revision", "inventory_sha256", "asset_ids"}
     asset_ids = payload.get("asset_ids") if isinstance(payload, dict) else None
@@ -941,7 +942,7 @@ def _verify_image_localization_results(
             or not _is_sha256(integrity.get("evidence_sha256"))
         ):
             raise ConfigurationError("E_IMAGE_LOCALIZATION_RESULT_INVALID: image integrity proof is incomplete")
-        if source["format"].casefold() == "png":
+        if source["format"].casefold() in {"png", "image/png"}:
             from .image_region_pixels import verify_rgba_png_preservation
 
             original = (source_bindings.roots[source["source_root_index"]] / source["relative_path"]).resolve()
@@ -1028,7 +1029,9 @@ def public_image_localization_state(work_dir: Path) -> dict[str, Any]:
         }
     try:
         attestation = json.loads(attestation_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return {"status": "invalid", "issue_codes": ["IMAGE_RESULT_ATTESTATION_INVALID"]}
+    if not isinstance(attestation, dict):
         return {"status": "invalid", "issue_codes": ["IMAGE_RESULT_ATTESTATION_INVALID"]}
     result = (work_dir / str(attestation.get("result_path", ""))).resolve()
     required = {
@@ -1073,8 +1076,7 @@ def public_image_localization_state(work_dir: Path) -> dict[str, Any]:
                 outputs_valid = False
                 break
     if (
-        not isinstance(attestation, dict)
-        or set(attestation) != required
+        set(attestation) != required
         or attestation.get("schema") != RESULT_ATTESTATION_SCHEMA
         or attestation.get("status") != "complete"
         or attestation.get("request_revision") != policy["request_revision"]

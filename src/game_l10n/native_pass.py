@@ -1109,7 +1109,9 @@ def _estimated_material_tokens(
     return max(1, (len(payload) + 2) // 3)
 
 
-def _compact_worker_material(rows: Iterable[dict[str, Any]]) -> dict[str, Any]:
+def _compact_worker_material(
+    rows: Iterable[dict[str, Any]], *, pass_kind: str | None = None
+) -> dict[str, Any]:
     """Intern repeated evidence without flattening different contexts into one."""
     pool: list[Any] = [None]
     references = {"null": 0}
@@ -1148,7 +1150,9 @@ def _compact_worker_material(rows: Iterable[dict[str, Any]]) -> dict[str, Any]:
             # not the language judgment. Keep only the current wording and findings.
             roles[CANDIDATE_METADATA_KEY] = intern({"text": cand["text"]})
         if "_parr0t_review_state" in metadata:
-            feedback = _slim_review_feedback_for_payload(metadata.get("_parr0t_review_state"))
+            feedback = _slim_review_feedback_for_payload(
+                metadata.get("_parr0t_review_state"), pass_kind=pass_kind
+            )
             if feedback:
                 roles["_parr0t_review_state"] = intern({"metadata": feedback})
         records.append([row["target_id"], part["source"],
@@ -1159,8 +1163,14 @@ def _compact_worker_material(rows: Iterable[dict[str, Any]]) -> dict[str, Any]:
             "values": pool, "records": records}
 
 
-def _encoded_worker_view(rows: Iterable[dict[str, Any]]) -> bytes:
-    return json.dumps(_compact_worker_material(rows), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+def _encoded_worker_view(
+    rows: Iterable[dict[str, Any]], *, pass_kind: str | None = None
+) -> bytes:
+    return json.dumps(
+        _compact_worker_material(rows, pass_kind=pass_kind),
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ).encode("utf-8")
 
 
 def _pack_native_batches(
@@ -1210,7 +1220,7 @@ def _pack_native_batches(
     )
     if view_token_cap is not None and task_max_material_tokens > view_token_cap:
         batches = _fit_review_worker_batches(
-            batches, max_records=task_max_records, min_records=task_min_records,
+            batches, pass_kind=pass_kind, max_records=task_max_records, min_records=task_min_records,
             max_material_tokens=task_max_material_tokens, view_token_cap=view_token_cap,
         )
     return batches
@@ -1218,7 +1228,8 @@ def _pack_native_batches(
 
 def _fit_review_worker_batches(
     batches: list[list[tuple[int, Segment, int]]], *,
-    max_records: int, min_records: int, max_material_tokens: int, view_token_cap: int,
+    pass_kind: str = "review", max_records: int, min_records: int,
+    max_material_tokens: int, view_token_cap: int,
 ) -> list[list[tuple[int, Segment, int]]]:
     """Repack in source order using the same compact bytes workers receive."""
     entries = [entry for batch in batches for entry in batch]
@@ -1233,8 +1244,8 @@ def _fit_review_worker_batches(
         if raw_tokens <= view_token_cap:
             return True
         view = _encoded_worker_view(
-            {"target_id": segment.id, "segment": asdict(segment)}
-            for _, segment, _ in entries[start:end]
+            ({"target_id": segment.id, "segment": asdict(segment)} for _, segment, _ in entries[start:end]),
+            pass_kind=pass_kind,
         )
         return (len(view) + 2) // 3 <= view_token_cap
 
@@ -1895,8 +1906,8 @@ def prepare_native_tasks(
         )
         if (raw_file_tokens > compact_threshold
                 or tasks[-1]["estimated_material_tokens"] > compact_threshold
-                or rows[0]["segment"]["metadata"].get("dialogue_tone_priority")):
-            view_bytes = _encoded_worker_view(rows)
+                or any(r["segment"]["metadata"].get("dialogue_tone_priority") for r in rows)):
+            view_bytes = _encoded_worker_view(rows, pass_kind=pass_kind)
             view_tokens = (len(view_bytes) + 2) // 3
             if view_tokens < raw_file_tokens or view_tokens < tasks[-1]["estimated_material_tokens"]:
                 view_path = path.with_suffix(".worker-view.json")

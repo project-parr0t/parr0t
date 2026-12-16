@@ -166,6 +166,17 @@ class FormatTests(unittest.TestCase):
                     for p in construction.values())
             )
 
+    def test_read_existing_translations_accepts_authorized_empty_target_ids(self) -> None:
+        from game_l10n.formats import read_existing_translations
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "prior.jsonl"
+            path.write_text(json.dumps({"segment_id": "opt-1", "source": "OPTIONAL", "text": ""}) + "\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                read_existing_translations(path)
+            loaded = read_existing_translations(path, empty_allowed_ids={"opt-1"})
+            self.assertEqual(loaded, {"opt-1": {"source": "OPTIONAL", "text": ""}})
+
 
 if __name__ == "__main__":
     unittest.main()

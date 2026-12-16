@@ -739,6 +739,41 @@ class SteamPackageTests(unittest.TestCase):
             self.assertNotEqual(expired.returncode, 0)
             self.assertFalse((game / target_relative).exists())
 
+    def test_validator_rejects_tampered_steam_install_dir(self) -> None:
+        from game_l10n.steam import _manifest_fingerprint
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            payload = root / "payload"
+            payload.mkdir()
+            (payload / "synthetic.dat").write_bytes(b"data")
+            checkpoint = write_release_checkpoint(root, "r1")
+            spec = root / "spec.json"
+            spec.write_text(
+                json.dumps({
+                    "patch_id": "fixture-localization",
+                    "release_id": "r1",
+                    "display_name": "Fixture Patch",
+                    "checkpoint_file": checkpoint.name,
+                    "steam": {"app_id": "123456", "install_dir": "FixtureGame", "required_files": ["synthetic.dat"]},
+                }),
+                encoding="utf-8",
+            )
+            package = root / "pkg.zip"
+            build_steam_package(payload, spec, package)
+            rewritten = root / "tampered-install-dir.zip"
+            with zipfile.ZipFile(package, "r") as src, zipfile.ZipFile(rewritten, "w") as dst:
+                for info in src.infolist():
+                    data = src.read(info.filename)
+                    if info.filename == MANIFEST_NAME:
+                        doc = json.loads(data)
+                        doc["steam"]["install_dir"] = "../../Windows"
+                        doc["artifact_fingerprint"] = _manifest_fingerprint(doc)
+                        data = json.dumps(doc).encode("utf-8")
+                    dst.writestr(info, data)
+            with self.assertRaisesRegex(SteamPackageError, "install_dir"):
+                validate_steam_package(rewritten)
+
 
 if __name__ == "__main__":
     unittest.main()

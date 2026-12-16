@@ -1333,6 +1333,7 @@ def collect_reviewed_candidates(
     work_dir: Path, source: Path, result_paths: list[Path], destination: Path,
     *, glossary: list[Any] | None = None, extra_patterns: list[str] | None = None,
     max_length_ratio: float = 4.0, target_language: str = "",
+    default_source_language: str | None = None,
 ) -> dict[str, Any]:
     """Join disjoint approved results in the original order, without reviewing again."""
     require_control_plane_ready(work_dir)
@@ -1366,7 +1367,8 @@ def collect_reviewed_candidates(
                         result.text, target_language, source_segment.metadata
                     ) or
                     validate_integrity(source_segment, result.text, glossary or [],
-                        extra_patterns=extra_patterns, max_length_ratio=max_length_ratio)):
+                        extra_patterns=extra_patterns, max_length_ratio=max_length_ratio,
+                        default_source_language=default_source_language)):
                 raise ValueError("E_NATIVE_REVIEW_ACCEPTED_RESULT_INVALID")
             results[result.segment_id] = result
     ordered = [results[s.id] for s in segments if s.id in results]
@@ -1833,6 +1835,9 @@ def _propagate_approved_by_source(
     unambig_sp = {k: max(v, key=_approved_conflict_rank) for k, v in by_sp.items() if len({r.text for r in v}) == 1}
     unambig_file = {k: max(v, key=_approved_conflict_rank) for k, v in by_file.items() if len({r.text for r in v}) == 1}
 
+    has_target_scoped_glossary = any(
+        getattr(entry, "target_ids", ()) for entry in (integrity.get("glossary") or ())
+    )
     validation_cache: dict[tuple[Any, ...], bool] = {}
     origin_fingerprints: dict[str, str] = {}
     source_sha_cache: dict[str, str] = {}
@@ -1864,11 +1869,22 @@ def _propagate_approved_by_source(
                     or best_by_src[segment.source])
         if seed is None or not seed.text.strip() or seed.text == segment.source:
             continue
+        src_auth = meta.get("source_language_authority")
+        loc_auth = meta.get("localization_authority")
         cache_key = (
             segment.source,
             seed.text,
             meta.get("text_type"),
             tuple(meta.get("terminology_concept_ids") or ()),
+            meta.get("ui_max_chars"),
+            meta.get("ui_slot_role"),
+            meta.get("ui_fixed_target_prefix"),
+            meta.get("ui_fixed_target_suffix"),
+            meta.get("target_language_exception"),
+            meta.get("target_language_exception_evidence_sha256"),
+            stable_hash(src_auth) if "source_language_authority" in meta else None,
+            stable_hash(loc_auth) if "localization_authority" in meta else None,
+            segment.id if has_target_scoped_glossary else None,
         )
         valid = validation_cache.get(cache_key)
         if valid is None:
@@ -2460,7 +2476,7 @@ def _delivery_native_checkpoints(work_dir, issues):
     paths = [*(work_dir / ".game-l10n/native/relay").glob("*-wave-*.json"),
              *(work_dir / ".game-l10n/native/review-splits").glob("*/chain.json")]
     for path in paths:
-        if path.name.endswith(("-receipt.json", "-launch.json")):
+        if path.name.endswith(("-receipt.json", "-launch.json", "-worker-contract.json")):
             continue
         try:
             if path.resolve() != path:
@@ -3115,6 +3131,7 @@ def materialize_delivery_candidates(
     report: Path | None = None, glossary: list[Any] | None = None,
     extra_patterns: list[str] | None = None, max_length_ratio: float = 4.0,
     target_language: str = "", recovery_dir: Path | None = None,
+    default_source_language: str | None = None,
 ) -> dict[str, Any]:
     """Materialize explicit delivery decisions without approving candidates.
 
@@ -3208,6 +3225,7 @@ def materialize_delivery_candidates(
             glossary or [],
             extra_patterns=extra_patterns,
             max_length_ratio=max_length_ratio,
+            default_source_language=default_source_language,
         )
         language_issues = target_language_review_reasons(
             result.text, target_language, segment.metadata
@@ -3826,7 +3844,8 @@ def _pending_segment(segment: Segment, result: TranslationResult) -> Segment:
         "errors": result.errors,
         "metadata": {key: result.metadata[key] for key in (
             "review_tier", "review_category", "strong_review_reasons", "rewrite_issues", "rewrite_findings",
-            "target_language_risk", _SAME_MODEL_FALLBACK, _JAPANESE_REOPEN, _PACKAGED_DRAFT_REVIEW,
+            "target_language_risk", "native_confirmation_pending", _SAME_MODEL_FALLBACK,
+            _JAPANESE_REOPEN, _PACKAGED_DRAFT_REVIEW,
             _LANGUAGE_REPAIR, _HELD_APPROVAL_CONFIRMATION,
         ) if key in result.metadata},
     }
@@ -4049,6 +4068,7 @@ def collect_native_review(
     primary_translator: str = "",
     packaged_engine_controls: Callable[[], Any] | None = None,
     user_requested_model_replan: bool = False,
+    default_source_language: str | None = None,
 ) -> dict[str, Any]:
     """Collect validated independent cohorts while preserving unfinished siblings."""
     require_control_plane_ready(work_dir)
@@ -4221,7 +4241,8 @@ def collect_native_review(
             model=model,
         ))
         integrity = validate_integrity(segment, result.text, glossary or [],
-            extra_patterns=extra_patterns, max_length_ratio=max_length_ratio)
+            extra_patterns=extra_patterns, max_length_ratio=max_length_ratio,
+            default_source_language=default_source_language)
         if integrity:
             result.attempts.append(AttemptRecord(
                 "integrity", "deterministic-validator", "rejected",
@@ -4774,6 +4795,7 @@ def collect_native_rewrite(
     awaiting_input: Path | None = None,
     language_integrity_recovery: bool = False,
     target_language: str = "",
+    default_source_language: str | None = None,
 ) -> dict[str, Any]:
     """Bind native corrections to their history, requiring a separate judge next.
 
@@ -4849,7 +4871,8 @@ def collect_native_rewrite(
         row_provider = provider or row.get("provider") or "native-worker"
         packaged = result.metadata.get(_PACKAGED_DRAFT_REVIEW)
         integrity = (validate_integrity(segment, row["text"], glossary or [],
-                     extra_patterns=extra_patterns, max_length_ratio=max_length_ratio)
+                     extra_patterns=extra_patterns, max_length_ratio=max_length_ratio,
+                     default_source_language=default_source_language)
                      if row["status"] == "success" else [])
         language = (target_language_review_reasons(row["text"], target_language, segment.metadata)
                     if row["status"] == "success" and (
