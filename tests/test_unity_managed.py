@@ -520,11 +520,15 @@ class ManagedTests(unittest.TestCase):
             0x04000002: {'name': 'defaultLabel', 'type': str_t},
             0x04000003: {'name': 'fallbackTemplate', 'type': str_t},
         }
+        # Method 1: labelMap[DICT_KEY_LITERAL] = defaultLabel; UI flow tested via Method 2/4.
         c1 = (b'\x02' + tok_call(0x7b, 0x04000001) + tok_call(0x72, 0x70000001)
               + b'\x02' + tok_call(0x7b, 0x04000002) + tok_call(0x6f, 0x0a000001) + b'\x2a')
+        # Method 2: TryGetValue("K", out V_0) -> returns V_0
         c2 = (b'\x02' + tok_call(0x7b, 0x04000001) + b'\x03' + bytes((0x12, 0))
               + tok_call(0x6f, 0x0a000002) + b'\x26\x06\x2a')
+        # Method 3 (out string arg_1): fallbackTemplate -> stind.ref(arg_1)
         c3 = b'\x03\x02' + tok_call(0x7b, 0x04000003) + b'\x51\x16\x2a'
+        # Method 4: receiver, GetDisplayName -> op_Implicit -> null -> ldloca V_1 -> initobj -> IToastUI::Show, plus out-param path.
         c4 = (b'\x14\x02\x03' + tok_call(0x28, 0x06000002) + tok_call(0x28, 0x0a000003)
               + b'\x14' + bytes((0x12, 1)) + bytes((0xfe, 0x15)) + b'\x16' + tok_call(0x6f, 0x0a000004)
               + b'\x14\x02' + bytes((0x12, 2)) + tok_call(0x28, 0x06000003) + b'\x26\x08'

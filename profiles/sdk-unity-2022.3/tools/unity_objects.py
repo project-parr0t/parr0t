@@ -30,13 +30,20 @@ def _digest(raw):
     return hashlib.sha256(raw).hexdigest()
 
 
-def _load_primary(raw):
+def _unitypy_version():
     try:
-        if importlib.metadata.version('UnityPy') != '1.25.4':
-            raise FormatError('UNITYPY_VERSION_NOT_BOUND')
-        import UnityPy
+        version = importlib.metadata.version('UnityPy')
     except importlib.metadata.PackageNotFoundError as exc:
         raise FormatError('UNITYPY_DEPENDENCY_UNAVAILABLE') from exc
+    if version.strip() != '1.25.4':
+        raise FormatError('UNITYPY_VERSION_NOT_BOUND')
+    return version
+
+
+def _load_primary(raw):
+    _unitypy_version()
+    try:
+        import UnityPy
     except ImportError as exc:
         raise FormatError('UNITYPY_DEPENDENCY_UNAVAILABLE') from exc
     try:
@@ -225,6 +232,7 @@ def _primary_stripped(obj, types, descriptor=None):
     """
     payload = obj['reader'].get_raw_data()
     p, strings, references = 0, [], []
+    saw_serialize_ref = False
 
     def take(n):
         nonlocal p
@@ -239,13 +247,17 @@ def _primary_stripped(obj, types, descriptor=None):
     def align():
         take((-p) % 4)
 
-    def string(path):
+    def raw_string():
         data = take(num('i'))
         try:
             result = data.decode('utf-8')
         except UnicodeDecodeError as exc:
             raise FormatError('STRING_UTF8_INVALID') from exc
         align()
+        return result
+
+    def string(path):
+        result = raw_string()
         strings.append(dict(field_path=path, source=result))
         return result
 
@@ -255,10 +267,13 @@ def _primary_stripped(obj, types, descriptor=None):
         return dict(m_FileID=fid, m_PathID=pid)
 
     def read(desc, path, packed=False, depth=0):
-        nonlocal p
+        nonlocal p, saw_serialize_ref
         if depth > 64:
             raise FormatError('MANAGED_DESCRIPTOR_UNSUPPORTED')
         kind = desc.get('kind')
+        if kind == 'unsupported' and desc.get('reason') == 'serialize_reference':
+            saw_serialize_ref = True
+            return {'rid': num('q')}
         if kind == 'string':
             return string(path)
         if kind == 'primitive' and desc.get('name') in raw_reader.PRIMITIVES:
@@ -278,11 +293,11 @@ def _primary_stripped(obj, types, descriptor=None):
             if num('i') == 0:
                 return {}
             p = start
-        if kind == 'pptr' or (kind == 'named' and raw_reader.is_object_type(types, desc)):
+        if kind == 'pptr' or (kind in ('named', 'generic') and raw_reader.is_object_type(types, desc)):
             return reference(path, desc.get('name'))
-        if kind == 'named':
-            name = desc.get('name')
-            if name not in raw_reader.NATIVE_LAYOUTS and name not in raw_reader.UNSUPPORTED_NATIVE_LAYOUTS:
+        if kind in ('named', 'generic'):
+            name = (desc.get('generic') or {}).get('name') if kind == 'generic' else desc.get('name')
+            if kind == 'named' and name not in raw_reader.NATIVE_LAYOUTS and name not in raw_reader.UNSUPPORTED_NATIVE_LAYOUTS:
                 typ = raw_reader.lookup_type(types, desc)
                 if typ.get('enum'):
                     return num('i')
@@ -307,6 +322,38 @@ def _primary_stripped(obj, types, descriptor=None):
         managed, pending_field = raw_reader._complete_managed_fields(
             raw_reader.managed_fields(types, descriptor), read, strings, references, allow_prefix=True)
         values.update(managed)
+        if pending_field is None and saw_serialize_ref and p < len(payload):
+            version = num('i')
+            if version == 2:
+                ref_count = num('i')
+                if ref_count < 0 or ref_count > len(payload) - p:
+                    raise FormatError('BOUNDARY_INVALID')
+                ref_rows = []
+                for idx in range(ref_count):
+                    rid = num('q')
+                    cls_name = raw_string()
+                    ns_name = raw_string()
+                    asm_name = raw_string()
+                    entry_data = None
+                    if cls_name:
+                        asm_short = asm_name[:-4] if asm_name.lower().endswith('.dll') else asm_name
+                        full_name = f'{ns_name}.{cls_name}' if ns_name else cls_name
+                        ref_desc = {'kind': 'named', 'name': full_name, 'assembly': asm_short}
+                        count_s, count_r = len(strings), len(references)
+                        try:
+                            entry_data = read(ref_desc, ['references', 'RefIds', idx, 'data'], depth=1)
+                        except FormatError as exc:
+                            if str(exc) not in raw_reader._UNKNOWN_MANAGED_LAYOUT:
+                                raise
+                            del strings[count_s:]
+                            del references[count_r:]
+                            pending_field = 'references'
+                            break
+                    ref_rows.append({'rid': rid, 'class': cls_name, 'ns': ns_name, 'asm': asm_name, 'data': entry_data})
+                else:
+                    values['references'] = {'version': version, 'RefIds': ref_rows}
+            else:
+                pending_field = 'references'
     elif cid == 49:
         values = {'m_Name': string(['m_Name']), 'm_Script': string(['m_Script'])}
     elif cid == 115:
@@ -333,10 +380,14 @@ def _descriptor(script):
 def _ui_type(types, descriptor, seen=()):
     if not descriptor:
         return False
-    name = descriptor.get('name')
-    if name in _UI_TYPES.get(descriptor.get('assembly'), ()):
+    kind = descriptor.get('kind')
+    if kind not in ('named', 'generic'):
+        return False
+    name = (descriptor.get('generic') or {}).get('name') if kind == 'generic' else descriptor.get('name')
+    asm = (descriptor.get('generic') or {}).get('assembly') if kind == 'generic' else descriptor.get('assembly')
+    if name in _UI_TYPES.get(asm, ()):
         return True
-    key = (descriptor.get('assembly'), name)
+    key = raw_reader._type_key(descriptor)
     if key in seen or name in raw_reader.NATIVE_BASES:
         return False
     typ = raw_reader.lookup_type(types, descriptor)
@@ -354,7 +405,7 @@ def _field_binding(types, descriptor, path):
                 return None
             desc = desc['element']
         else:
-            if desc.get('kind') != 'named':
+            if desc.get('kind') not in ('named', 'generic'):
                 return None
             fields = raw_reader.managed_fields(types, desc)
             found = [field for field in fields if field['name'] == component]
@@ -404,11 +455,15 @@ def _is_serialized_key_field(field_path):
     )
 
 
-def _display_field_reason(class_id, path, binding, ui_type, source=None):
+def _display_field_reason(class_id, path, binding, ui_type, descriptor=None, source=None):
     if len(path) == 1 and path[0] in _NATIVE_TEXT.get(class_id, ()):
         return 'NATIVE_SERIALIZED_DISPLAY_SLOT'
     if ui_type and tuple(path) in (('m_Text',), ('m_text',)):
         return 'UI_SERIALIZED_TEXT_SLOT'
+    if (descriptor and descriptor.get('assembly') == 'Elringus.Naninovel.Runtime'
+            and descriptor.get('name') == 'Naninovel.ManagedTextProvider'
+            and tuple(path) == ('defaultValue',)):
+        return 'NANINOVEL_MANAGED_TEXT_DISPLAY_SLOT'
     if class_id == 114 and _is_serialized_key_field(path):
         return None
     if binding and binding.get('display_consumers'):
@@ -422,6 +477,50 @@ def _display_field_reason(class_id, path, binding, ui_type, source=None):
         return 'SERIALIZED_LOCALIZED_DEFAULT_VALUE'
     return None
 
+
+
+def _classify_serialized_string(class_id, field_path, source, binding, ui_type, descriptor=None):
+    display_reason = _display_field_reason(class_id, field_path, binding, ui_type, descriptor, source)
+    desc_asm = descriptor.get('assembly') if descriptor else None
+    desc_name = descriptor.get('name') if descriptor else None
+    if desc_asm == 'Elringus.Naninovel.Runtime' and desc_name == 'Naninovel.CharactersConfiguration':
+        if (tuple(field_path) == ('DefaultMetadata', 'DisplayName')
+                or (len(field_path) == 4 and tuple(field_path[:2]) == ('Metadata', 'metas') and field_path[3] == 'DisplayName')):
+            return 'display', 'NANINOVEL_CHARACTER_DISPLAY_NAME'
+        if len(field_path) == 3 and tuple(field_path[:2]) == ('Metadata', 'ids'):
+            return 'non_display', 'NANINOVEL_CHARACTER_ACTOR_ID'
+        if class_id == 114 and _is_serialized_key_field(field_path):
+            return 'non_display', 'SERIALIZED_KEY_OR_IDENTIFIER_FIELD'
+        if display_reason:
+            return 'display', display_reason
+        return 'uncertain', 'SERIALIZED_STRING_UNCLASSIFIED'
+    if desc_asm == 'Elringus.Naninovel.Runtime' and desc_name == 'Naninovel.Script':
+        if len(field_path) == 4 and tuple(field_path[:3]) == ('textMap', 'idToText', 'values'):
+            return 'display', 'NANINOVEL_SCRIPT_TEXTMAP_VALUE'
+        if len(field_path) >= 6 and field_path[:2] == ['references', 'RefIds'] and field_path[3] == 'data' and field_path[-2:] == ['AuthorLabel', 'value']:
+            return 'display', 'NANINOVEL_SCRIPT_AUTHOR_LABEL'
+        if len(field_path) >= 6 and field_path[:2] == ['references', 'RefIds'] and field_path[3] == 'data' and field_path[-2:] == ['AuthorId', 'value']:
+            if _contains_cjk(source):
+                return 'display', 'NANINOVEL_SCRIPT_INLINE_AUTHOR_NAME'
+            return 'non_display', 'NANINOVEL_SCRIPT_ACTOR_ID'
+        if (tuple(field_path) in {('path',), ('hash',), ('playlist', 'scriptPath')}
+              or (len(field_path) == 4 and tuple(field_path[:3]) == ('textMap', 'idToText', 'keys'))
+              or (len(field_path) >= 5 and field_path[:2] == ['references', 'RefIds'] and field_path[3] == 'type')
+              or (len(field_path) >= 5 and field_path[:2] == ['references', 'RefIds'] and field_path[3] == 'data'
+                  and (field_path[-1] in ('lineHash', 'scriptPath') or tuple(field_path[-2:]) == ('spot', 'scriptPath')))):
+            return 'non_display', 'NANINOVEL_SCRIPT_IDENTITY_OR_META'
+        if class_id == 114 and _is_serialized_key_field(field_path):
+            return 'non_display', 'SERIALIZED_KEY_OR_IDENTIFIER_FIELD'
+        return 'uncertain', 'SERIALIZED_STRING_UNCLASSIFIED'
+    if class_id == 114 and _is_serialized_key_field(field_path):
+        return 'non_display', 'SERIALIZED_KEY_OR_IDENTIFIER_FIELD'
+    if display_reason:
+        return 'display', display_reason
+    if binding and binding.get('native_identity'):
+        return 'non_display', 'NATIVE_UI_IDENTITY_FIELD'
+    if field_path == ['m_Name'] or class_id == 115:
+        return 'non_display', 'SERIALIZED_IDENTITY_FIELD'
+    return 'uncertain', 'SERIALIZED_STRING_UNCLASSIFIED'
 
 
 def _json_strings(text):
@@ -481,16 +580,57 @@ def _json_strings(text):
     return result
 
 
+def _is_managed_text_key(key):
+    return bool(key) and all(ch.isalnum() or ch in '._-/|@ ' for ch in key) and not key.startswith(('{', '[', ';', '#'))
+
+
+def _managed_text_strings_with_spans(text):
+    body_text = text[1:] if text.startswith('\ufeff') else text
+    base = 1 if text.startswith('\ufeff') else 0
+    lines = body_text.splitlines(keepends=True)
+    result, offset, index, saw_entry = [], base, 0, False
+    for line in lines:
+        body = line.rstrip('\r\n')
+        stripped = body.strip()
+        if not stripped or stripped.startswith(';'):
+            offset += len(line)
+            continue
+        if ': ' in body:
+            colon = body.index(': ')
+            key, val_start = body[:colon].strip(), colon + 2
+        elif body.endswith(':'):
+            key, val_start = body[:-1].strip(), len(body)
+        else:
+            return []
+        if not _is_managed_text_key(key):
+            return []
+        saw_entry = True
+        result.append(dict(parser='managed_text', parser_path=[key, index],
+                           source=body[val_start:], char_start=offset + val_start,
+                           char_end=offset + len(body)))
+        index += 1
+        offset += len(line)
+    return result if saw_entry else []
+
+
 def _table_strings(text):
     # JSON decoding is syntax-bound; never infer a locale or display role.
-    if text.lstrip().startswith(('{', '[')):
+    if text.lstrip('\ufeff \t\r\n').startswith(('{', '[')):
         try:
-            return _json_strings(text)
+            offset = len(text) - len(text.lstrip('\ufeff'))
+            rows = _json_strings(text[offset:])
+            if offset:
+                for row in rows:
+                    row['char_start'] += offset
+                    row['char_end'] += offset
+            return rows
         except (ValueError, RecursionError):
             pass
     # INI requires an explicit section. Duplicate keys retain physical entry index.
-    result, section, offset, index = [], None, 0, 0
-    for line in text.splitlines(keepends=True):
+    base = 1 if text.startswith('\ufeff') else 0
+    ini_text = text[base:]
+    result, section, offset, index = [], None, base, 0
+    for line in ini_text.splitlines(keepends=True):
         body = line.rstrip('\r\n')
         stripped = body.strip()
         if stripped.startswith('[') and stripped.endswith(']'):
@@ -503,7 +643,9 @@ def _table_strings(text):
                                char_end=offset + len(body)))
             index += 1
         offset += len(line)
-    return result
+    if result:
+        return result
+    return _managed_text_strings_with_spans(text)
 
 
 def _primary_table_strings(text):
@@ -520,9 +662,10 @@ def _primary_table_strings(text):
         return result
 
     result = []
-    if text.lstrip().startswith(('{', '[')):
+    clean_text = text[1:] if text.startswith('\ufeff') else text
+    if clean_text.lstrip().startswith(('{', '[')):
         try:
-            value = json.loads(text, object_pairs_hook=pairs)
+            value = json.loads(clean_text, object_pairs_hook=pairs)
             def visit(item, path, depth=0):
                 if depth > 128:
                     raise ValueError('JSON_DEPTH_UNSUPPORTED')
@@ -539,7 +682,7 @@ def _primary_table_strings(text):
         except (ValueError, RecursionError):
             result = []
     section = None
-    for physical_line in text.splitlines():
+    for physical_line in clean_text.splitlines():
         stripped = physical_line.strip()
         if stripped[:1] == '[' and stripped[-1:] == ']':
             section = stripped[1:-1]
@@ -549,7 +692,24 @@ def _primary_table_strings(text):
         key, separator, source = physical_line.partition('=')
         if separator:
             result.append(dict(parser='ini', parser_path=[section, key.strip(), len(result)], source=source))
-    return result
+    if result:
+        return result
+    managed = []
+    for physical_line in clean_text.splitlines():
+        stripped = physical_line.strip()
+        if not stripped or stripped[0] == ';':
+            continue
+        if ': ' in physical_line:
+            key, _, source = physical_line.partition(': ')
+        elif physical_line.endswith(':'):
+            key, source = physical_line[:-1], ''
+        else:
+            return []
+        key = key.strip()
+        if not _is_managed_text_key(key):
+            return []
+        managed.append(dict(parser='managed_text', parser_path=[key, len(managed)], source=source))
+    return managed
 
 
 def _resolve_reference(documents, entry, doc, ref):
@@ -704,9 +864,9 @@ def scan_serialized(path: Path, relative_path: str, *, method='primary', managed
     raw, types = Path(path).read_bytes(), managed_types or {}
     result = {key: [] for key in ('occurrences', 'types', 'dependencies', 'pending', 'proofs')}
     proof_id = 'serialized:' + method + ':' + _digest(raw)
+    parser_label = ('UnityPy-' + _unitypy_version()) if method == 'primary' else 'first_party_v22_unityfs'
     result['proofs'].append(dict(id=proof_id, method=method, file=relative,
-                                 file_sha256=_digest(raw), parser='UnityPy-1.25.4' if method == 'primary'
-                                 else 'first_party_v22_unityfs', runtime_observed=False))
+                                 file_sha256=_digest(raw), parser=parser_label, runtime_observed=False))
 
     def pending(reason, obj=None, entry=None, affects_display=True, *, field_path=()):
         row = dict(reason=reason, file=relative, affects_display=affects_display, proof_ref=proof_id)
@@ -734,7 +894,8 @@ def scan_serialized(path: Path, relative_path: str, *, method='primary', managed
                             raise
                         data = _primary_stripped(obj, types)
                 elif doc['types'][obj['type_index']]['nodes']:
-                    data = raw_reader.tree_object(payload, obj, doc['types'][obj['type_index']])
+                    data = raw_reader.tree_object(payload, obj, doc['types'][obj['type_index']],
+                                                  ref_types=doc.get('ref_types'))
                 else:
                     data = _native_object(payload, obj)
                 decoded[(entry, obj['path_id'])] = data
@@ -803,22 +964,14 @@ def scan_serialized(path: Path, relative_path: str, *, method='primary', managed
                 field_path = string['field_path']
                 if not field_path:
                     continue
-                classification, reason = 'uncertain', 'SERIALIZED_STRING_UNCLASSIFIED'
                 binding = None
                 if descriptor and field_path[0] not in ('m_Name', 'm_EditorClassIdentifier'):
                     try:
                         binding = _field_binding(types, descriptor, field_path)
                     except FormatError:
                         pass
-                display_reason = _display_field_reason(obj['class_id'], field_path, binding, ui_type, string['source'])
-                if obj['class_id'] == 114 and _is_serialized_key_field(field_path):
-                    classification, reason = 'non_display', 'SERIALIZED_KEY_OR_IDENTIFIER_FIELD'
-                elif display_reason:
-                    classification, reason = 'display', display_reason
-                elif binding and binding.get('native_identity'):
-                    classification, reason = 'non_display', 'NATIVE_UI_IDENTITY_FIELD'
-                elif field_path == ['m_Name'] or obj['class_id'] == 115:
-                    classification, reason = 'non_display', 'SERIALIZED_IDENTITY_FIELD'
+                classification, reason = _classify_serialized_string(
+                    obj['class_id'], field_path, string['source'], binding, ui_type, descriptor)
                 kind = 'textasset' if obj['class_id'] == 49 and field_path == ['m_Script'] else 'serialized_string'
                 location = _location(obj, field_path, entry, field_index)
                 proof = dict(ref=proof_id, class_id=obj['class_id'])
@@ -929,6 +1082,10 @@ def _replace_tables(source, rows):
             target = json.dumps(target, ensure_ascii=False)
         elif '\n' in target or '\r' in target:
             raise FormatError('TEXTASSET_INI_MULTILINE_UNSUPPORTED')
+        elif (entry['parser'] == 'managed_text' and target
+              and entry['char_start'] == entry['char_end']
+              and entry['char_start'] > 0 and source[entry['char_start'] - 1] == ':'):
+            target = ' ' + target
         changes.append((entry['char_start'], entry['char_end'], target))
     for start, end, target in sorted(changes, reverse=True):
         source = source[:start] + target + source[end:]
@@ -981,7 +1138,8 @@ def patch_serialized(raw: bytes, replacements: list[dict], *, managed_types=None
             obj['object_index'] = index
             if obj['class_id'] == 115:
                 typ = doc['types'][obj['type_index']]
-                data = raw_reader.tree_object(payload, obj, typ) if typ['nodes'] else _native_object(payload, obj)
+                data = (raw_reader.tree_object(payload, obj, typ, ref_types=doc.get('ref_types'))
+                        if typ['nodes'] else _native_object(payload, obj))
                 scripts[(entry, obj['path_id'])] = _descriptor(data['value'])
     changed_entries = {}
     for entry, payload, doc in documents:
@@ -996,7 +1154,7 @@ def patch_serialized(raw: bytes, replacements: list[dict], *, managed_types=None
                 raise FormatError('PIXEL_OBJECT_PATCH_FORBIDDEN')
             typ = doc['types'][obj['type_index']]
             if typ['nodes']:
-                data = raw_reader.tree_object(payload, obj, typ)
+                data = raw_reader.tree_object(payload, obj, typ, ref_types=doc.get('ref_types'))
             else:
                 data = _native_object(payload, obj)
                 if obj['class_id'] == 114:
@@ -1011,7 +1169,7 @@ def patch_serialized(raw: bytes, replacements: list[dict], *, managed_types=None
                     if custom['pending_field'] is not None:
                         ui_type = _ui_type(types, descriptor)
                         if any(not _display_field_reason(obj['class_id'], path,
-                                   _field_binding(types, descriptor, path), ui_type) for path in fields):
+                                   _field_binding(types, descriptor, path), ui_type, descriptor) for path in fields):
                             raise FormatError('MANAGED_PREFIX_DISPLAY_FIELD_UNPROVEN')
                     data['strings'].extend(custom['strings'])
             spans = []

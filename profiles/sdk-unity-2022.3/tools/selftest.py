@@ -48,6 +48,88 @@ class UnityTextAssetPrototypeTests(unittest.TestCase):
         self.assertFalse(_token_mismatch("SOURCE {0} <b>%s</b>", "TARGET {0} <b>%s</b>"))
         self.assertTrue(_token_mismatch("SOURCE {0}", "TARGET"))
 
+    def test_variable_sfnt_font_is_rejected(self) -> None:
+        import struct
+        from unity_tmp import sfnt_metrics
+        header = struct.pack(">IHHHH", 0x00010000, 1, 16, 0, 0)
+        fvar_rec = struct.pack(">4sIII", b"fvar", 0, 28, 4)
+        synthetic_vf = header + fvar_rec + b"\x00\x01\x00\x00"
+        with self.assertRaisesRegex(ValueError, "TMP_VARIABLE_FONT_UNSUPPORTED"):
+            sfnt_metrics(synthetic_vf)
+
+    def test_generic_managed_fields_and_key_field_exclusions(self) -> None:
+        from unity_raw import managed_fields
+        from unity_objects import _contains_cjk, _is_serialized_key_field
+
+        types = {
+            "Asm::Meta": {
+                "name": "Meta", "assembly": "Asm", "base": None, "enum": False,
+                "fields": [{"name": "DisplayName", "type": {"kind": "string"}, "serialized": True, "static": False}],
+            },
+            "Asm::BaseMap`1": {
+                "name": "BaseMap`1", "assembly": "Asm", "base": None, "enum": False,
+                "fields": [
+                    {"name": "ids", "type": {"kind": "array", "element": {"kind": "string"}}, "serialized": True, "static": False},
+                    {"name": "metas", "type": {"kind": "array", "element": {"kind": "generic_parameter", "index": 0}}, "serialized": True, "static": False},
+                ],
+            },
+            "Asm::MetaMap": {
+                "name": "MetaMap", "assembly": "Asm", "enum": False, "fields": [],
+                "base": {
+                    "kind": "generic",
+                    "generic": {"kind": "named", "name": "BaseMap`1", "assembly": "Asm"},
+                    "arguments": [{"kind": "named", "name": "Meta", "assembly": "Asm"}],
+                },
+            },
+        }
+        resolved = managed_fields(types, {"kind": "named", "name": "MetaMap", "assembly": "Asm"})
+        self.assertEqual([f["name"] for f in resolved], ["ids", "metas"])
+        self.assertEqual(resolved[1]["type"], {"kind": "array", "element": {"kind": "named", "name": "Meta", "assembly": "Asm"}})
+
+        for key_name in ("targetVariable", "variableKey", "document", "locationId", "categoryId", "displayNameManagedTextKey", "statusParamKey", "normalVariableKeys", "fieldId"):
+            self.assertTrue(_is_serialized_key_field(["groups", 0, key_name]))
+        for disp_name in ("DisplayName", "displayLabel", "description", "m_Text"):
+            self.assertFalse(_is_serialized_key_field(["items", 0, disp_name]))
+
+        self.assertFalse(_contains_cjk("NpcActorId"))
+        self.assertFalse(_contains_cjk("???"))
+        self.assertTrue(_contains_cjk("\u6f22\u5b57"))
+        self.assertTrue(_contains_cjk("\ud55c\uae00"))
+
+    def test_managed_non_flow_calls_and_serialized_rule_precedence(self) -> None:
+        import unity_managed
+        from unity_objects import _classify_serialized_string, _display_field_reason
+
+        self.assertIn(("System.String", "IsNullOrWhiteSpace"), unity_managed._NON_FLOW_CALLS)
+        self.assertIn(("System.String", "IsNullOrEmpty"), unity_managed._NON_FLOW_CALLS)
+        self.assertTrue(unity_managed._NON_FLOW_CALLS.isdisjoint(unity_managed._IDENTIFIER_LOOKUP_CALLS))
+
+        flow_binding = {"display_consumers": [{"sink": {"member": "set_text"}}]}
+        self.assertEqual(
+            _display_field_reason(114, ["levels", 0, "displayLabel"], flow_binding, False),
+            "MANAGED_FIELD_DISPLAY_FLOW",
+        )
+        self.assertEqual(
+            _display_field_reason(114, ["levels", 0, "displayLabel"], None, False),
+            "SERIALIZED_DISPLAY_LABEL",
+        )
+        self.assertIsNone(_display_field_reason(114, ["levels", 0, "description"], None, False))
+        self.assertEqual(
+            _display_field_reason(114, ["levels", 0, "description"], flow_binding, False),
+            "MANAGED_FIELD_DISPLAY_FLOW",
+        )
+
+        script_desc = {"assembly": "Elringus.Naninovel.Runtime", "name": "Naninovel.Script"}
+        author_path = ["references", "RefIds", 0, "data", "AuthorId", "value"]
+        self.assertEqual(
+            _classify_serialized_string(114, author_path, "\u6f22\u5b57", None, False, script_desc),
+            ("display", "NANINOVEL_SCRIPT_INLINE_AUTHOR_NAME"),
+        )
+        self.assertEqual(
+            _classify_serialized_string(114, author_path, "HeroId", None, False, script_desc),
+            ("non_display", "NANINOVEL_SCRIPT_ACTOR_ID"),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

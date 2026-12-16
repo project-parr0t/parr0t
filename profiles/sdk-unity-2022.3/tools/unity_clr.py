@@ -386,10 +386,13 @@ class Image:
                 args.append(arg)
             if base.get('name') == 'System.Collections.Generic.List`1' and len(args) == 1:
                 return {'kind': 'list', 'element': args[0]}, pos
-            return {'kind': 'unsupported', 'generic': base, 'arguments': args}, pos
-        if et in (19, 30):
+            return {'kind': 'generic', 'generic': base, 'arguments': args}, pos
+        if et == 19:
             index, pos = compressed(data, pos)
-            return {'kind': 'unsupported', 'generic_parameter': index}, pos
+            return {'kind': 'generic_parameter', 'index': index}, pos
+        if et == 30:
+            index, pos = compressed(data, pos)
+            return {'kind': 'unsupported', 'method_generic_parameter': index}, pos
         if et in (0x16, 0x18, 0x19, 0x1c):
             return {'kind': 'unsupported', 'element_type': et}, pos
         raise ManagedFormatError('CLR_SIGNATURE_UNSUPPORTED')

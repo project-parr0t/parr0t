@@ -55,7 +55,7 @@ def _candidate(path: Path, data_root: Path, game_root: Path) -> bool:
         return True
     if not _inside(path, data_root):
         return False
-    return path.suffix.lower() in {".assets", ".bundle", ".unity3d"} or path.name in {"globalgamemanagers", "data.unity3d", "unity default resources", "unity_builtin_extra"} or re.fullmatch(r"level\d+", path.name) is not None
+    return path.suffix.lower() in {".assets", ".bundle", ".unity3d"} or path.name in {"globalgamemanagers", "data.unity3d", "unity default resources", "unity_builtin_extra", "catalog.bin"} or re.fullmatch(r"level\d+", path.name) is not None
 
 
 def capture_source(game_root: Path, destination: Path) -> dict[str, Any]:
@@ -129,6 +129,7 @@ def _managed_inputs(root: Path, digests: dict[str, str]) -> dict[str, tuple[Path
 
 def scan_snapshot(snapshot: Path, manifest: dict[str, Any], cache_path: Path, output: Path, *, method: str) -> dict[str, Any]:
     """Private worker API: never reads the counterpart's inventories or analyses."""
+    from unity_addressables import scan_catalog_bin
     from unity_managed import ManagedPeers, scan_assembly
     from unity_native import scan_native
     from unity_objects import bind_script_references, scan_serialized
@@ -161,7 +162,7 @@ def scan_snapshot(snapshot: Path, manifest: dict[str, Any], cache_path: Path, ou
         for record in files:
             file, digest = record["file"], record["sha256"]
             path = snapshot / file
-            if path.name != "app.info" and file not in peer_inputs:
+            if path.name not in {"app.info", "catalog.bin"} and file not in peer_inputs:
                 serialized.append(record)
                 continue
             cached_managed = file in peer_inputs and cache.reusable(method, file, digest, managed_implementation)
@@ -172,6 +173,8 @@ def scan_snapshot(snapshot: Path, manifest: dict[str, Any], cache_path: Path, ou
                 cache_key = implementation
                 if path.name == "app.info":
                     result = scan_native(path, file, method=method)
+                elif path.name == "catalog.bin":
+                    result = scan_catalog_bin(path, file, method=method)
                 else:
                     resources = scan_native(path, file, method=method)
                     raw = path.read_bytes()
@@ -265,15 +268,25 @@ def build_payload(request_path: Path, output_root: Path) -> dict[str, Any]:
         if not _inside(path, work) or not path.is_file():
             raise ValueError("SDK_PACK_INPUT_BINDING_INVALID")
         return path
+    reviewed_file = input_path("reviewed_path")
+    parr0t_workspace = (work / "game-l10n.json").is_file() or (work / ".game-l10n").is_dir()
+    if parr0t_workspace:
+        from game_l10n.tooling import _require_pack_input_binding, record_verified_pack_artifact
+        _require_pack_input_binding(work, reviewed_file)
     segments = read_segments(input_path("segments_path"))
     rows = [{"id": row.id, "source": row.source, "order": index, "metadata": row.metadata} for index, row in enumerate(segments)]
-    translations, statuses = _validated_translations(rows, _load_reviewed(input_path("reviewed_path")))
+    translations, statuses = _validated_translations(
+        rows,
+        _load_reviewed(reviewed_file),
+        workspace=work if parr0t_workspace else None,
+        reviewed_path=reviewed_file,
+    )
     manifest = json.loads(input_path("source_manifest_path").read_text(encoding="utf-8"))
     expected = {relative_file(row["file"]): row["sha256"] for row in manifest["files"]}
     groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for segment in rows:
         metadata = segment["metadata"]
-        if metadata.get("display_projection_required"):
+        if metadata.get("display_projection_required") and translations[segment["id"]] != segment["source"]:
             raise ValueError("SDK_DISPLAY_PROJECTION_REQUIRED")
         file = relative_file(metadata["file"])
         if file not in expected:
@@ -284,11 +297,23 @@ def build_payload(request_path: Path, output_root: Path) -> dict[str, Any]:
                 # Unity's startup identity. There is no independent display slot.
                 raise ValueError('SDK_STARTUP_IDENTITY_WRITE_FORBIDDEN')
             groups[file].append({"kind": metadata["unity_kind"], "file": file, "location": metadata["location"], "source": segment["source"], "target": translations[segment["id"]]})
+    def workspace_font_path(raw_path: Any) -> Path:
+        if not isinstance(raw_path, str) or not raw_path:
+            raise ValueError("SDK_FONT_PATH_OUTSIDE_WORKSPACE")
+        raw = Path(raw_path)
+        candidate = raw if raw.is_absolute() else (work / raw)
+        resolved = candidate.resolve()
+        if candidate.is_symlink() or not _inside(resolved, work) or not resolved.is_file():
+            raise ValueError("SDK_FONT_PATH_OUTSIDE_WORKSPACE")
+        return resolved
+
     tmp_fallbacks_by_file: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for item in request.get("tmp_dynamic_fallbacks", ()):
+        workspace_font_path(item.get("font_path"))
         tmp_fallbacks_by_file[relative_file(item["file"])].append(item)
     legacy_fonts_by_file: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for item in request.get("legacy_font_replacements", ()):
+        workspace_font_path(item.get("font_path"))
         legacy_fonts_by_file[relative_file(item["file"])].append(item)
     target_files = sorted(set(groups) | set(tmp_fallbacks_by_file) | set(legacy_fonts_by_file))
     output_root.mkdir(parents=True)
@@ -298,6 +323,7 @@ def build_payload(request_path: Path, output_root: Path) -> dict[str, Any]:
     static_atlases = []
     legacy_replacements = []
     managed_peers = None
+    bundle_updates: dict[str, bytes] = {}
     for file in target_files:
         replacements = groups.get(file, [])
         source = (game_root / file).resolve()
@@ -331,7 +357,7 @@ def build_payload(request_path: Path, output_root: Path) -> dict[str, Any]:
             from unity_tmp import _font, apply_dynamic_tmp_fallback, check_font_weight_compatibility, replace_embedded_font_data
             from unity_tmp_wire import Container
             for spec in tmp_fallbacks_by_file.get(file, ()):
-                fpath = Path(spec["font_path"]).resolve()
+                fpath = workspace_font_path(spec.get("font_path"))
                 fbytes = fpath.read_bytes()
                 if hashlib.sha256(fbytes).hexdigest() != spec["expected_sha256"]:
                     raise ValueError("SDK_FONT_DIGEST_MISMATCH")
@@ -374,7 +400,7 @@ def build_payload(request_path: Path, output_root: Path) -> dict[str, Any]:
                     "verified": True,
                 })
             for spec in legacy_fonts_by_file.get(file, ()):
-                fpath = Path(spec["font_path"]).resolve()
+                fpath = workspace_font_path(spec.get("font_path"))
                 fbytes = fpath.read_bytes()
                 if hashlib.sha256(fbytes).hexdigest() != spec["expected_sha256"]:
                     raise ValueError("SDK_FONT_DIGEST_MISMATCH")
@@ -387,10 +413,30 @@ def build_payload(request_path: Path, output_root: Path) -> dict[str, Any]:
                 )
                 font_actions.append({"kind": "legacy_font_replacement", "file": file, "font_key": spec["font_key"]})
                 legacy_replacements.append({"file": file, "font_key": spec["font_key"], "verified": True})
+        if file.lower().endswith(".bundle"):
+            bundle_updates[file] = rebuilt
         target = output_root / "payload" / file
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(rebuilt)
         files.append({"file": file, "source_sha256": expected[file], "payload_sha256": hashlib.sha256(rebuilt).hexdigest(), "replacements": len(replacements)})
+    if bundle_updates:
+        from unity_addressables import rehash_catalog_bin
+        catalog_files = [item for item in sorted(expected) if Path(item).name == "catalog.bin"]
+        if len(catalog_files) > 1:
+            raise ValueError("SDK_ADDRESSABLES_CATALOG_AMBIGUOUS")
+        if catalog_files:
+            cat_file = catalog_files[0]
+            cat_source = (game_root / cat_file).resolve()
+            if not _inside(cat_source, game_root) or cat_source.is_symlink():
+                raise ValueError("SDK_PACK_SOURCE_CHANGED")
+            cat_original = cat_source.read_bytes()
+            if hashlib.sha256(cat_original).hexdigest() != expected[cat_file]:
+                raise ValueError("SDK_PACK_SOURCE_CHANGED")
+            cat_rebuilt, updated = rehash_catalog_bin(cat_original, bundle_updates)
+            cat_target = output_root / "payload" / cat_file
+            cat_target.parent.mkdir(parents=True, exist_ok=True)
+            cat_target.write_bytes(cat_rebuilt)
+            files.append({"file": cat_file, "source_sha256": expected[cat_file], "payload_sha256": hashlib.sha256(cat_rebuilt).hexdigest(), "replacements": len(updated)})
     font_verification = {
         "dynamic_fallback_verified": bool(dynamic_fallbacks) and all(entry["verified"] for entry in dynamic_fallbacks),
         "static_atlas_verified": bool(static_atlases) and all(entry["verified"] for entry in static_atlases),
@@ -409,6 +455,13 @@ def build_payload(request_path: Path, output_root: Path) -> dict[str, Any]:
         "runtime_verified": False,
     }
     (output_root / "pack-report.json").write_text(encoded(report) + "\n", encoding="utf-8")
+    if parr0t_workspace:
+        record_verified_pack_artifact(
+            input_path=reviewed_file,
+            output_path=output_root,
+            work_dir=work,
+            verifier_fingerprint=scanner_fingerprint("pack", {"files": files, "font_actions": font_actions}),
+        )
     return {
         "status": "payload_ready",
         "files": len(files),

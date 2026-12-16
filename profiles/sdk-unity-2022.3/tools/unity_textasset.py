@@ -400,8 +400,59 @@ def _load_reviewed(path: Path) -> list[dict[str, Any]]:
     return value
 
 
+def _require_accepted_unreviewed_authorization(
+    workspace: Path | None,
+    accepted_ids: list[str],
+    *,
+    reviewed_path: Path | None = None,
+) -> None:
+    if workspace is None:
+        raise ValueError("ACCEPTED_UNREVIEWED_AUTHORIZATION_REQUIRED")
+    from game_l10n.coverage import require_inventory_attestation
+    from game_l10n.errors import GameL10nError
+    from game_l10n.failure_queue import load_failure_queue
+    from game_l10n.tooling import (
+        require_incomplete_artifact,
+        user_accepted_delivery_authorized,
+    )
+
+    completion_path = workspace / ".game-l10n" / "completion-attestation.json"
+    try:
+        completion = json.loads(completion_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError("ACCEPTED_UNREVIEWED_ATTESTATION_MISSING") from exc
+    if not user_accepted_delivery_authorized(completion):
+        raise ValueError("ACCEPTED_UNREVIEWED_DELIVERY_NOT_AUTHORIZED")
+    if completion.get("user_accepted_delivery_count") != len(accepted_ids):
+        raise ValueError("ACCEPTED_UNREVIEWED_COUNT_MISMATCH")
+    inv_state_path = workspace / ".game-l10n" / "inventory-attestation.json"
+    config_path = workspace / "game-l10n.json"
+    try:
+        inv_state = json.loads(inv_state_path.read_text(encoding="utf-8"))
+        primary_path = Path(inv_state["primary_path"])
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+        inventory = require_inventory_attestation(workspace, primary_path, config=config)
+    except (GameL10nError, OSError, ValueError, TypeError, KeyError) as exc:
+        raise ValueError("ACCEPTED_UNREVIEWED_INVENTORY_UNVERIFIED") from exc
+    require_incomplete_artifact(workspace, inventory, result_path=reviewed_path)
+    queue = load_failure_queue(workspace, inventory["primary_fingerprint"])
+    if queue.get("entries"):
+        raise ValueError("ACCEPTED_UNREVIEWED_FAILURE_QUEUE_PENDING")
+    terminal_accepted = {
+        entry["target_id"]
+        for entry in queue.get("terminal_entries", [])
+        if entry.get("resolution") == "accepted_unreviewed"
+    }
+    if terminal_accepted != set(accepted_ids):
+        raise ValueError("ACCEPTED_UNREVIEWED_FAILURE_QUEUE_MISMATCH")
+
+
 def _validated_translations(
-    segments: list[dict[str, Any]], reviewed: list[dict[str, Any]]
+    segments: list[dict[str, Any]],
+    reviewed: list[dict[str, Any]],
+    *,
+    workspace: Path | None = None,
+    reviewed_path: Path | None = None,
 ) -> tuple[dict[str, str], dict[str, int]]:
     segment_ids = [str(row.get("id")) for row in segments]
     reviewed_ids = [str(row.get("segment_id") or row.get("id")) for row in reviewed]
@@ -416,13 +467,14 @@ def _validated_translations(
     by_id = {str(row["id"]): row for row in segments}
     translations: dict[str, str] = {}
     statuses: collections.Counter[str] = collections.Counter()
+    accepted_ids: list[str] = []
     for record in reviewed:
         segment_id = str(record.get("segment_id") or record.get("id"))
         segment = by_id[segment_id]
         if str(record.get("source")) != str(segment.get("source")):
             raise ValueError("REVIEWED_SOURCE_MISMATCH")
         status = str(record.get("status"))
-        if status not in {"reviewed", "source_preserved"}:
+        if status not in {"reviewed", "accepted_unreviewed", "source_preserved"}:
             raise ValueError("REVIEWED_STATUS_INVALID")
         text = record.get("text")
         if not isinstance(text, str):
@@ -431,8 +483,12 @@ def _validated_translations(
             raise ValueError("SOURCE_PRESERVED_NOT_EXACT")
         if _token_mismatch(str(segment["source"]), text):
             raise ValueError("PLACEHOLDER_CONTROL_MISMATCH")
+        if status == "accepted_unreviewed":
+            accepted_ids.append(segment_id)
         translations[segment_id] = text
         statuses[status] += 1
+    if accepted_ids:
+        _require_accepted_unreviewed_authorization(workspace, accepted_ids, reviewed_path=reviewed_path)
     return translations, dict(statuses)
 
 
@@ -483,10 +539,11 @@ def build_payload(request_path: Path, output_root: Path) -> dict[str, Any]:
     segments = _load_segments(
         _workspace_path(workspace, str(request.get("segments_path", "")))
     )
-    reviewed = _load_reviewed(
-        _workspace_path(workspace, str(request.get("reviewed_path", "")))
+    reviewed_path = _workspace_path(workspace, str(request.get("reviewed_path", "")))
+    reviewed = _load_reviewed(reviewed_path)
+    translations, statuses = _validated_translations(
+        segments, reviewed, workspace=workspace, reviewed_path=reviewed_path
     )
-    translations, statuses = _validated_translations(segments, reviewed)
     bundle_relative, target_asset, expected_pairs = _common_metadata(segments)
     requested_relative = str(
         request.get("source_bundle_relative") or bundle_relative

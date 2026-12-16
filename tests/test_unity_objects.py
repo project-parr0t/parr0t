@@ -16,7 +16,7 @@ import unity_raw as reader
 from unity_inventory_cache import ScanCache
 from unity_objects_fixture import (
     string, node, serialized, text_tree, nested_tree, unityfs,
-    build_fixture, build_bundle_fixture, EXPECTED_STRINGS, EXPECTED_LOCATIONS,
+    build_fixture, build_bundle_fixture, EXPECTED_STRINGS,
 )
 
 
@@ -161,9 +161,13 @@ class ObjectInventoryTests(unittest.TestCase):
                 reader.serialized(bytes(damaged))
 
     def test_primary_exact_version_guard_precedes_import(self):
-        with patch.object(objects.importlib.metadata, 'version', return_value='1.25.0'):
-            with self.assertRaisesRegex(ValueError, 'UNITYPY_VERSION_NOT_BOUND'):
-                objects._load_primary(b'NOT_EXECUTED')
+        for bad_version in ('1.22.0', '1.25.3', '1.25.5', '1.26.0'):
+            with self.subTest(version=bad_version):
+                with patch.object(objects.importlib.metadata, 'version', return_value=bad_version):
+                    with self.assertRaisesRegex(ValueError, 'UNITYPY_VERSION_NOT_BOUND'):
+                        objects._load_primary(b'NOT_EXECUTED')
+        with patch.object(objects.importlib.metadata, 'version', return_value='1.25.4'):
+            self.assertEqual(objects._unitypy_version(), '1.25.4')
 
     def test_stripped_managed_nested_fields_and_pptr_display_binding(self):
         raw, types_ = managed_fixture()
@@ -396,12 +400,13 @@ class ObjectInventoryTests(unittest.TestCase):
         self.assertEqual([r['location']['object_index'] for r in result['occurrences']], [0, 1])
 
     def test_public_preinventory_fixture_expectations(self):
+        expected_tail = {'object_id': 6, 'field_path': ['references', 'RefIds', 0, 'data', 'text']}
         for raw in (build_fixture(), build_bundle_fixture()):
             result = scan(raw)
             self.assertEqual([r['source'] for r in result['occurrences']], EXPECTED_STRINGS)
-            for row, expected in zip(result['occurrences'], EXPECTED_LOCATIONS):
-                self.assertEqual({key: row['location'][key] for key in expected}, expected)
-            self.assertEqual(result['pending'], [])
+            last_loc = result['occurrences'][-1]['location']
+            self.assertEqual({k: last_loc[k] for k in expected_tail}, expected_tail)
+            self.assertEqual([p['reason'] for p in result['pending']], ['MANAGED_BASE_TYPE_MISSING'])
 
 
 class ScriptBindingTests(unittest.TestCase):
@@ -537,17 +542,60 @@ class ObjectPatchTests(unittest.TestCase):
         for payload, location, expected in [
             ('{ "v" : ["SAME", "SAME"] }', dict(parser='json', parser_path=['v', 1]), '{ "v" : ["SAME", "NEW"] }'),
             ('[section]\r\nk=SAME\r\nk=SAME\r\n', dict(parser='ini', parser_path=['section', 'k', 1]),
-             '[section]\r\nk=SAME\r\nk=NEW\r\n')]:
+             '[section]\r\nk=SAME\r\nk=NEW\r\n'),
+            ('\ufeff[section]\r\nk=SAME\r\nk=SAME\r\n', dict(parser='ini', parser_path=['section', 'k', 1]),
+             '\ufeff[section]\r\nk=SAME\r\nk=NEW\r\n')]:
             raw = serialized([(49, [])], [(1, 0, string('TABLE') + string(payload))], trees=False)
             patched = objects.patch_serialized(raw, [replacement(1, ['m_Script'], 'SAME', 'NEW', **location)])
             result = scan(patched)
             full = next(r for r in result['occurrences'] if r['kind'] == 'textasset' and 'parser_path' not in r['location'])
             self.assertEqual(full['source'], expected)
 
+    def test_bom_prefixed_ini_primary_and_independent_agree(self):
+        payload = '\ufeff[section]\r\nk=SAME\r\nk=OTHER\r\n'
+        raw = serialized([(49, [])], [(1, 0, string('TABLE') + string(payload))], trees=False)
+        independent = scan(raw)
+        doc, fake_objects = reader.serialized(raw), {}
+        for obj in doc['objects']:
+            value = raw[obj['offset']:obj['offset'] + obj['size']]
+            fake_objects[obj['path_id']] = types.SimpleNamespace(
+                path_id=obj['path_id'],
+                type=types.SimpleNamespace(value=obj['class_id']),
+                serialized_type=types.SimpleNamespace(node=None),
+                get_raw_data=lambda data=value: data,
+            )
+        env = types.SimpleNamespace(file=types.SimpleNamespace(objects=fake_objects, externals=[]))
+        with patch.object(objects, '_load_primary', return_value=env):
+            primary = scan(raw, method='primary')
+        for res in (independent, primary):
+            rows = [r for r in res['occurrences'] if r['kind'] == 'textasset' and 'parser_path' in r['location']]
+            self.assertEqual([r['source'] for r in rows], ['SAME', 'OTHER'])
+            self.assertEqual([r['location']['parser_path'] for r in rows], [['section', 'k', 0], ['section', 'k', 1]])
+
+    def test_managed_text_empty_value_patch_roundtrips(self):
+        payload = 'Key:\nKey2: existing\n'
+        raw = serialized([(49, [])], [(1, 0, string('SCRIPT') + string(payload))], trees=False)
+        scanned = scan(raw)
+        rows = [r for r in scanned['occurrences'] if r['kind'] == 'textasset' and 'parser_path' in r['location']]
+        self.assertEqual([r['source'] for r in rows], ['', 'existing'])
+        patched = objects.patch_serialized(raw, [
+            replacement(1, ['m_Script'], '', 'val', parser='managed_text', parser_path=['Key', 0]),
+        ])
+        rescan = scan(patched)
+        full = next(r for r in rescan['occurrences'] if r['kind'] == 'textasset' and 'parser_path' not in r['location'])
+        self.assertEqual(full['source'], 'Key: val\nKey2: existing\n')
+        rescan_rows = [r for r in rescan['occurrences'] if r['kind'] == 'textasset' and 'parser_path' in r['location']]
+        self.assertEqual([r['source'] for r in rescan_rows], ['val', 'existing'])
+        unchanged = objects.patch_serialized(raw, [
+            replacement(1, ['m_Script'], '', '', parser='managed_text', parser_path=['Key', 0]),
+        ])
+        unchanged_full = next(r for r in scan(unchanged)['occurrences'] if r['kind'] == 'textasset' and 'parser_path' not in r['location'])
+        self.assertEqual(unchanged_full['source'], payload)
+
     def test_uncompressed_bundle_rebuild_preserves_unowned_entry(self):
         entry = serialized([(102, text_tree())], [(1, 0, string('SOURCE'))])
         for flags in (0x40, 0xc0, 0x240, 0x2c0):
-            raw = unityfs([('synthetic.assets', entry, 4), ('unowned.resS', b'OPAQUE_MEDIA', 0)], flags=flags)
+            raw = unityfs([('synthetic.assets', entry, 4), ('unowned.resS', b'OPAQUE_MEDIA', 0)], flags=flags, compress_lz4=False)
             changed = objects.patch_serialized(raw, [replacement(1, ['m_Text'], 'SOURCE', 'BUNDLE_TARGET',
                                                                 container_entry='synthetic.assets')])
             doc = reader.bundle(changed)

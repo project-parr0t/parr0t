@@ -339,7 +339,14 @@ def _types(image, pending):
 
 
 def _unsupported(desc):
-    return desc.get('kind') == 'unsupported' or ('element' in desc and _unsupported(desc['element']))
+    kind = desc.get('kind')
+    if kind == 'unsupported':
+        return True
+    if kind == 'generic':
+        return _unsupported(desc.get('generic', {})) or any(_unsupported(arg) for arg in desc.get('arguments', ()))
+    if 'element' in desc and _unsupported(desc['element']):
+        return True
+    return False
 
 
 def _method_data(image, pending):

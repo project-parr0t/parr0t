@@ -61,7 +61,7 @@ def physical_binding(row: dict[str, Any]) -> dict[str, Any]:
         binding.update(container_entry=str(location.get("container_entry", "")), object_id=_integer(location["object_id"]), field_path=_path(location["field_path"]))
         parser = location.get("parser")
         if parser is not None:
-            if parser not in {"json", "ini", "csv", "tsv"}:
+            if parser not in {"json", "ini", "csv", "tsv", "managed_text"}:
                 raise ValueError("INVENTORY_TABLE_PARSER_INVALID")
             binding.update(parser=parser, parser_path=_path(location["parser_path"], allow_empty=True))
             if "entry_index" in location:
@@ -76,6 +76,8 @@ def physical_binding(row: dict[str, Any]) -> dict[str, Any]:
         binding.update(resource_path=_path(location["resource_path"]), entry_index=_integer(location["entry_index"]))
     elif kind == "app_info":
         binding["line_index"] = _integer(location["line_index"])
+    elif kind == "addressables_bundle":
+        binding.update(location_offset=_integer(location["location_offset"]), options_offset=_integer(location["options_offset"]))
     else:
         raise ValueError("INVENTORY_KIND_UNSUPPORTED")
     return binding
@@ -99,6 +101,8 @@ def source_order(row: dict[str, Any]) -> tuple[int, int, int, str]:
         return 3, location.get("use_rva", location["rva"]), 0, ""
     if kind == "native_resource":
         return 3, 0, location["entry_index"], encoded(location["resource_path"])
+    if kind == "addressables_bundle":
+        return 5, location["location_offset"], location["options_offset"], ""
     return 4, location["line_index"], 0, ""
 
 

@@ -36,7 +36,7 @@ class UnityMediaTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name) / 'Synthetic_Data'
+        self.root = Path(temporary.name).resolve() / 'Synthetic_Data'
         self.root.mkdir()
 
     def bind(self, name, raw):

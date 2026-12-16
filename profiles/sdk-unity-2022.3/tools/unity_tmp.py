@@ -1,4 +1,4 @@
-"""Offline TextMeshPro coverage and static font application for Unity 2022.3.
+"""Offline TextMeshPro coverage and static/dynamic font application for Unity 2022.3.
 
 Only serialized renderer/font routes are proven. No global TMP settings, rich
 text font switches, runtime glyph generation, or shader execution are inferred.
@@ -545,8 +545,9 @@ def _font_changes(font, asset, page, texture, material, fallbacks):
             changes[(field,)] = _scalar('B', 0)
     if 'm_AtlasTextureIndex' in value:
         changes[('m_AtlasTextureIndex',)] = _scalar('i', 0)
-    if 'm_AtlasTexture' in value:
-        changes[('m_AtlasTexture',)] = pptr(texture), 12
+    for legacy_field in ('m_AtlasTexture', 'atlas'):
+        if legacy_field in value:
+            changes[(legacy_field,)] = pptr(texture), 12
     first, *other = [field for field in _FALLBACK_FIELDS if field in value]
     changes[(first,)] = _table([pptr(pid) for pid in fallbacks])
     for field in other:
@@ -976,6 +977,7 @@ def apply_dynamic_tmp_fallback(
         texture_key, 28,
         _texture_changes(texture, blank_page, clear_stream=True, name=f'{label} Atlas', set_readable=True),
     )
+    # Preserve atlas dimensions on material for TMP dynamic SDF sampling while keeping 1x1 blank atlas texture.
     mat_atlas_changes = _material_changes(
         material, StaticTmpPage(atlas_size, atlas_size, b'', ()), padding, new_tex_id, name=f'{label} Material',
     )

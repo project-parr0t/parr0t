@@ -208,13 +208,15 @@ def serialized(raw):
                 while end < len(nodes) and nodes[end]['level'] > node['level']:
                     end += 1
                 node['end'] = end
+        klass = ns = asm = None
         if trees:
             if reference:
-                c.z(); c.z(); c.z()
+                klass, ns, asm = c.z(), c.z(), c.z()
             else:
                 for _ in range(c.count(4)):
                     c.num('<i')
-        return dict(class_id=cid, script_index=script_index, nodes=nodes)
+        return dict(class_id=cid, script_index=script_index, nodes=nodes,
+                    klass=klass, ns=ns, asm=asm)
 
     types = [read_type() for _ in range(c.count(23))]
     objects, ids = [], set()
@@ -239,8 +241,7 @@ def serialized(raw):
         c.z()
         guid, kind, path = c.take(16).hex(), c.num('<i'), c.z()
         externals.append(dict(guid=guid, kind=kind, path=path))
-    for _ in range(c.count(23)):
-        read_type(True)
+    ref_types = [read_type(True) for _ in range(c.count(23))]
     c.z()  # User information is opaque, but its terminator must be present.
     if c.pos != c.end:
         raise FormatError('METADATA_END_MISMATCH')
@@ -250,17 +251,26 @@ def serialized(raw):
             raise FormatError('OBJECT_REGIONS_OVERLAP')
         cursor = obj['offset'] + obj['size']
     return dict(version=version, platform=platform, types=types, objects=objects,
-                externals=externals, scripts=scripts, data_offset=data_offset)
+                externals=externals, scripts=scripts, ref_types=ref_types,
+                data_offset=data_offset)
 
 
-def tree_object(raw, obj, typ):
+def tree_object(raw, obj, typ, *, ref_types=None):
     """Independent metadata-directed field walk, strictly bounded to one object."""
     c = Cursor(raw, obj['offset'], obj['offset'] + obj['size'])
     nodes, strings, refs = typ['nodes'], [], []
     if not nodes:
         raise FormatError('TYPE_TREE_MISSING')
+    ref_map = {}
+    for rt in ref_types or ():
+        if rt.get('klass') is None:
+            continue
+        rkey = (rt['klass'], rt.get('ns') or '', rt.get('asm') or '')
+        if rkey in ref_map and ref_map[rkey] != rt['nodes']:
+            raise FormatError('REF_TYPE_AMBIGUOUS')
+        ref_map[rkey] = rt['nodes']
 
-    def walk(index, path, depth=0, defer_alignment=False):
+    def walk(nodes, index, path, depth=0, defer_alignment=False, has_registry=False):
         if depth > 128:
             raise FormatError('TYPE_TREE_RECURSION_LIMIT')
         node = nodes[index]
@@ -273,6 +283,8 @@ def tree_object(raw, obj, typ):
         elif ty == 'TypelessData':
             count = c.num('<i')
             value = c.take(count)
+        elif ty == 'ReferencedObjectData':
+            raise FormatError('REFERENCED_OBJECT_DATA_UNBOUND')
         elif node['flags'] & 1 or ty == 'Array':
             count = c.num('<i')
             if count < 0 or count > c.end - c.pos or index + 2 >= end:
@@ -281,28 +293,55 @@ def tree_object(raw, obj, typ):
             if size_node['name'] != 'size' or nodes[element]['end'] != end:
                 raise FormatError('ARRAY_LAYOUT_INVALID')
             aligned_elements = bool(nodes[element]['meta'] & 0x4000)
-            value = [walk(element, path + [i], depth + 1, aligned_elements) for i in range(count)]
+            value = [walk(nodes, element, path + [i], depth + 1, aligned_elements, has_registry) for i in range(count)]
             if aligned_elements:
                 c.align()
         elif ty in FORMATS:
             value = c.num('<' + FORMATS[ty])
         elif index + 1 < end:
-            value, child = {}, index + 1
-            while child < end:
-                field = nodes[child]['name']
-                if field in value:
-                    raise FormatError('FIELD_BINDING_AMBIGUOUS')
-                # Array is a wire-layout wrapper, not a public field component.
-                child_path = path if nodes[child]['type'] == 'Array' else path + [field]
-                value[field] = walk(child, child_path, depth + 1)
-                child = nodes[child]['end']
-            if ty.startswith('PPtr<'):
-                if set(value) != {'m_FileID', 'm_PathID'} or c.pos - start != 12:
-                    raise FormatError('PPTR_LAYOUT_INVALID')
-                refs.append(dict(field_path=path, file_id=value['m_FileID'],
-                                 path_id=value['m_PathID'], target_type=ty[5:-1], offset=start))
-            elif len(value) == 1 and 'Array' in value:
-                value = value['Array']
+            if ty == 'ReferencedObject':
+                value, child = {}, index + 1
+                while child < end:
+                    field = nodes[child]['name']
+                    if field in value:
+                        raise FormatError('FIELD_BINDING_AMBIGUOUS')
+                    if nodes[child]['type'] == 'ReferencedObjectData':
+                        rtype = value.get('type') or {}
+                        rkey = (rtype.get('class', ''), rtype.get('ns', ''), rtype.get('asm', ''))
+                        if rkey[0]:
+                            if rkey not in ref_map:
+                                raise FormatError('REF_TYPE_MISSING')
+                            value[field] = walk(ref_map[rkey], 0, path + [field], depth + 1, False, has_registry)
+                        else:
+                            value[field] = None
+                    else:
+                        child_path = path if nodes[child]['type'] == 'Array' else path + [field]
+                        value[field] = walk(nodes, child, child_path, depth + 1, False, has_registry)
+                    child = nodes[child]['end']
+            else:
+                value, child = {}, index + 1
+                while child < end:
+                    field = nodes[child]['name']
+                    if field in value:
+                        raise FormatError('FIELD_BINDING_AMBIGUOUS')
+                    if nodes[child]['type'] == 'ManagedReferencesRegistry':
+                        if has_registry:
+                            child = nodes[child]['end']
+                            continue
+                        child_reg = True
+                    else:
+                        child_reg = has_registry
+                    # Array is a wire-layout wrapper, not a public field component.
+                    child_path = path if nodes[child]['type'] == 'Array' else path + [field]
+                    value[field] = walk(nodes, child, child_path, depth + 1, False, child_reg)
+                    child = nodes[child]['end']
+                if ty.startswith('PPtr<'):
+                    if set(value) != {'m_FileID', 'm_PathID'} or c.pos - start != 12:
+                        raise FormatError('PPTR_LAYOUT_INVALID')
+                    refs.append(dict(field_path=path, file_id=value['m_FileID'],
+                                     path_id=value['m_PathID'], target_type=ty[5:-1], offset=start))
+                elif len(value) == 1 and 'Array' in value:
+                    value = value['Array']
         elif node['size'] >= 0:
             value = c.take(node['size'])
         else:
@@ -311,14 +350,55 @@ def tree_object(raw, obj, typ):
             c.align()
         return value
 
-    value = walk(0, [])
+    value = walk(nodes, 0, [])
     if c.pos != c.end:
         raise FormatError('OBJECT_END_MISMATCH')
     return dict(value=value, strings=strings, references=refs)
 
 
+def _type_key(descriptor):
+    if not isinstance(descriptor, dict):
+        return None
+    kind = descriptor.get('kind')
+    if kind == 'named':
+        return ('named', descriptor.get('assembly'), descriptor.get('name'))
+    if kind == 'generic':
+        return ('generic', _type_key(descriptor.get('generic')),
+                tuple(_type_key(arg) for arg in descriptor.get('arguments', ())))
+    if kind in ('array', 'list'):
+        return (kind, _type_key(descriptor.get('element')))
+    return (kind, descriptor.get('name'), descriptor.get('index'))
+
+
+def substitute_generic(desc, type_args, depth=0):
+    if not isinstance(desc, dict) or depth > 64:
+        return desc
+    kind = desc.get('kind')
+    if kind == 'generic_parameter':
+        index = desc.get('index')
+        if isinstance(index, int) and 0 <= index < len(type_args):
+            return type_args[index]
+        return {'kind': 'unsupported', 'generic_parameter': index}
+    if kind in ('array', 'list') and 'element' in desc:
+        return {**desc, 'element': substitute_generic(desc['element'], type_args, depth + 1)}
+    if kind == 'generic':
+        return {
+            **desc,
+            'generic': substitute_generic(desc.get('generic'), type_args, depth + 1),
+            'arguments': [substitute_generic(arg, type_args, depth + 1) for arg in desc.get('arguments', ())],
+        }
+    return desc
+
+
 def lookup_type(types, descriptor):
-    if not isinstance(descriptor, dict) or descriptor.get('kind') != 'named':
+    if not isinstance(descriptor, dict):
+        raise FormatError('MANAGED_DESCRIPTOR_UNSUPPORTED')
+    kind = descriptor.get('kind')
+    if kind == 'generic':
+        descriptor = descriptor.get('generic')
+        if not isinstance(descriptor, dict) or descriptor.get('kind') != 'named':
+            raise FormatError('MANAGED_DESCRIPTOR_UNSUPPORTED')
+    elif kind != 'named':
         raise FormatError('MANAGED_DESCRIPTOR_UNSUPPORTED')
     key = descriptor.get('assembly', '') + '::' + descriptor.get('name', '')
     if key not in types:
@@ -340,46 +420,59 @@ def _is_non_serializable_field_type(types, desc):
     typ = types.get((inner.get('assembly') or '') + '::' + name)
     if not isinstance(typ, dict):
         return False
-    return typ.get('serializable') is False and not typ.get('enum') and not is_object_type(types, inner)
+    return typ.get('serializable') is False and not typ.get('enum') and not is_object_type(types, desc)
 
 
 def managed_fields(types, descriptor, seen=()):
-    name = descriptor.get('name')
+    kind = descriptor.get('kind') if isinstance(descriptor, dict) else None
+    if kind not in ('named', 'generic'):
+        raise FormatError('MANAGED_DESCRIPTOR_UNSUPPORTED')
+    name = (descriptor.get('generic') or {}).get('name') if kind == 'generic' else descriptor.get('name')
     if name in NATIVE_BASES:
         return []
     if name in NATIVE_LAYOUTS:
         return NATIVE_LAYOUTS[name]
     if name in UNSUPPORTED_NATIVE_LAYOUTS:
         raise FormatError('NATIVE_MANAGED_LAYOUT_UNSUPPORTED')
-    key = (descriptor.get('assembly'), name)
+    key = _type_key(descriptor)
     if key in seen or len(seen) > 64:
         raise FormatError('MANAGED_INHERITANCE_CYCLE')
     typ = lookup_type(types, descriptor)
-    fields = managed_fields(types, typ['base'], seen + (key,)) if typ.get('base') else []
+    type_args = descriptor.get('arguments', ()) if kind == 'generic' else ()
+    base = substitute_generic(typ['base'], type_args) if typ.get('base') else None
+    fields = managed_fields(types, base, seen + (key,)) if base else []
     fields = list(fields)
     for field in typ.get('fields', []):
         if field.get('serialized') and not field.get('static'):
             if any(previous['name'] == field['name'] for previous in fields):
                 raise FormatError('FIELD_BINDING_AMBIGUOUS')
-            if _is_non_serializable_field_type(types, field['type']):
+            resolved_type = substitute_generic(field['type'], type_args) if type_args else field['type']
+            if _is_non_serializable_field_type(types, resolved_type):
                 continue
+            if type_args:
+                field = {**field, 'type': resolved_type}
             fields.append(field)
     return fields
 
 
 def is_object_type(types, descriptor, seen=()):
-    name = descriptor.get('name')
+    kind = descriptor.get('kind') if isinstance(descriptor, dict) else None
+    if kind not in ('named', 'generic'):
+        return False
+    name = (descriptor.get('generic') or {}).get('name') if kind == 'generic' else descriptor.get('name')
     if name in NATIVE_LAYOUTS or name in UNSUPPORTED_NATIVE_LAYOUTS:
         return False
     if name == 'UnityEngine.Object':
         return True
     if name in NATIVE_BASES - {'UnityEngine.Object'}:
         return name.startswith('UnityEngine.')
-    key = (descriptor.get('assembly'), name)
-    if key in seen:
+    key = _type_key(descriptor)
+    if key in seen or len(seen) > 64:
         raise FormatError('MANAGED_INHERITANCE_CYCLE')
     typ = lookup_type(types, descriptor)
-    return bool(typ.get('base') and is_object_type(types, typ['base'], seen + (key,)))
+    type_args = descriptor.get('arguments', ()) if kind == 'generic' else ()
+    base = substitute_generic(typ['base'], type_args) if typ.get('base') else None
+    return bool(base and is_object_type(types, base, seen + (key,)))
 
 
 _UNKNOWN_MANAGED_LAYOUT = frozenset({
@@ -414,11 +507,16 @@ def _complete_managed_fields(fields, read, strings, refs, *, allow_prefix):
 def managed_object(raw, obj, types, descriptor, fields_offset, *, allow_prefix=False):
     c = Cursor(raw, fields_offset, obj['offset'] + obj['size'])
     strings, refs = [], []
+    saw_serialize_ref = False
 
     def read(desc, path, packed=False, depth=0):
+        nonlocal saw_serialize_ref
         if depth > 64 or not isinstance(desc, dict):
             raise FormatError('MANAGED_DESCRIPTOR_UNSUPPORTED')
         kind, start = desc.get('kind'), c.pos
+        if kind == 'unsupported' and desc.get('reason') == 'serialize_reference':
+            saw_serialize_ref = True
+            return {'rid': c.num('<q')}
         if kind == 'string':
             value, at, content_end, end = c.string()
             strings.append(dict(field_path=path, source=value, offset=at,
@@ -441,14 +539,14 @@ def managed_object(raw, obj, types, descriptor, fields_offset, *, allow_prefix=F
             if c.num('<i') == 0:
                 return {}
             c.pos = start
-        if kind == 'pptr' or (kind == 'named' and is_object_type(types, desc)):
+        if kind == 'pptr' or (kind in ('named', 'generic') and is_object_type(types, desc)):
             fid, pid = c.num('<i'), c.num('<q')
             refs.append(dict(field_path=path, file_id=fid, path_id=pid,
                              target_type=desc.get('name'), offset=start))
             return dict(m_FileID=fid, m_PathID=pid)
-        if kind == 'named':
-            name = desc.get('name')
-            if name not in NATIVE_LAYOUTS and name not in UNSUPPORTED_NATIVE_LAYOUTS:
+        if kind in ('named', 'generic'):
+            name = (desc.get('generic') or {}).get('name') if kind == 'generic' else desc.get('name')
+            if kind == 'named' and name not in NATIVE_LAYOUTS and name not in UNSUPPORTED_NATIVE_LAYOUTS:
                 typ = lookup_type(types, desc)
                 if typ.get('enum'):
                     return c.num('<i')
@@ -463,6 +561,38 @@ def managed_object(raw, obj, types, descriptor, fields_offset, *, allow_prefix=F
 
     result, pending_field = _complete_managed_fields(
         managed_fields(types, descriptor), read, strings, refs, allow_prefix=allow_prefix)
+    if pending_field is None and saw_serialize_ref and c.pos < c.end:
+        version = c.num('<i')
+        if version == 2:
+            ref_count = c.num('<i')
+            if ref_count < 0 or ref_count > c.end - c.pos:
+                raise FormatError('MANAGED_ARRAY_BOUNDS_INVALID')
+            ref_rows = []
+            for idx in range(ref_count):
+                rid = c.num('<q')
+                cls_name, _, _, _ = c.string()
+                ns_name, _, _, _ = c.string()
+                asm_name, _, _, _ = c.string()
+                entry_data = None
+                if cls_name:
+                    asm_short = asm_name[:-4] if asm_name.lower().endswith('.dll') else asm_name
+                    full_name = f'{ns_name}.{cls_name}' if ns_name else cls_name
+                    ref_desc = {'kind': 'named', 'name': full_name, 'assembly': asm_short}
+                    count_s, count_r = len(strings), len(refs)
+                    try:
+                        entry_data = read(ref_desc, ['references', 'RefIds', idx, 'data'], depth=1)
+                    except FormatError as exc:
+                        if not allow_prefix or str(exc) not in _UNKNOWN_MANAGED_LAYOUT:
+                            raise
+                        del strings[count_s:]
+                        del refs[count_r:]
+                        pending_field = 'references'
+                        break
+                ref_rows.append({'rid': rid, 'class': cls_name, 'ns': ns_name, 'asm': asm_name, 'data': entry_data})
+            else:
+                result['references'] = {'version': version, 'RefIds': ref_rows}
+        else:
+            pending_field = 'references'
     if pending_field is None and c.pos != c.end:
         raise FormatError('MANAGED_OBJECT_END_MISMATCH')
     return dict(value=result, strings=strings, references=refs, pending_field=pending_field)

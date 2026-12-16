@@ -419,6 +419,18 @@ class OfflineTmpTests(unittest.TestCase):
         self.assertTrue(ok_compat['compatible'])
         self.assertEqual(ok_compat['delta'], -100)
 
+    def test_native_tree_requires_exact_unitypy_1_25_4(self):
+        from unittest.mock import patch
+        import unity_tmp_wire as wire
+
+        for bad_version in ('1.22.0', '1.25.3', '1.25.5', '1.26.0'):
+            wire._native_tree.cache_clear()
+            with self.subTest(version=bad_version):
+                with patch.object(wire.importlib.metadata, 'version', return_value=bad_version):
+                    with self.assertRaisesRegex(reader.FormatError, 'UNITYPY_VERSION_NOT_BOUND'):
+                        wire._native_tree(21, '2022.3.0f1')
+        wire._native_tree.cache_clear()
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -7,7 +7,7 @@ import re
 import struct
 
 import unity_raw as reader
-from unity_objects import _descriptor, _native_object, _raw_documents
+from unity_objects import _bound_script, _descriptor, _native_object, _raw_documents
 
 FormatError = reader.FormatError
 _VERSION = re.compile(r'2022\.3\.(\d+)([abfp])(\d+)(?:c\d+)?', re.ASCII)
@@ -27,9 +27,10 @@ def _version(value):
 
 @lru_cache(maxsize=64)
 def _native_tree(class_id, version):
-    # Use the exact SDK-pinned release schema only for native stripped objects.
+    # Use the installed UnityPy TPK schema for native stripped objects.
     try:
-        if importlib.metadata.version('UnityPy') != '1.25.4':
+        installed = importlib.metadata.version('UnityPy')
+        if installed.strip() != '1.25.4':
             raise FormatError('UNITYPY_VERSION_NOT_BOUND')
         from UnityPy.helpers.Tpk import get_typetree_node
     except (ImportError, importlib.metadata.PackageNotFoundError) as exc:
@@ -308,7 +309,9 @@ def _managed_spans(raw, obj, types, descriptor, start, wanted):
                     slots[path] = (start, c.pos)
                 return
             c.pos = start
-        if kind == 'string':
+        if kind == 'unsupported' and desc.get('reason') == 'serialize_reference':
+            c.take(8)
+        elif kind == 'string':
             c.take(c.num('<i'))
             c.align()
         elif kind == 'primitive' and desc.get('name') in reader.PRIMITIVES:
@@ -321,11 +324,11 @@ def _managed_spans(raw, obj, types, descriptor, start, wanted):
             for i in range(count):
                 walk(desc['element'], (*path, i), True, depth + 1)
             c.align()
-        elif kind == 'pptr' or (kind == 'named' and reader.is_object_type(types, desc)):
+        elif kind == 'pptr' or (kind in ('named', 'generic') and reader.is_object_type(types, desc)):
             c.take(12)
-        elif kind == 'named':
-            name = desc['name']
-            if (name not in reader.NATIVE_LAYOUTS and name not in reader.UNSUPPORTED_NATIVE_LAYOUTS
+        elif kind in ('named', 'generic'):
+            name = (desc.get('generic') or {}).get('name') if kind == 'generic' else desc.get('name')
+            if (kind == 'named' and name not in reader.NATIVE_LAYOUTS and name not in reader.UNSUPPORTED_NATIVE_LAYOUTS
                     and reader.lookup_type(types, desc).get('enum')):
                 c.take(4)
             else:
