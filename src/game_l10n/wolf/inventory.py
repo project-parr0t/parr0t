@@ -2,20 +2,26 @@ from __future__ import annotations
 
 import hashlib
 import json
-import re
 from pathlib import Path
 from typing import Any, Iterable
 
-from ..coverage import require_inventory_attestation
-from ..tooling import require_incomplete_artifact
+from ..coverage import COMPLETION_SCHEMA, require_inventory_attestation
+from ..errors import ToolExecutionError
+from ..language_policy import language_policy_digest, target_language_policy
+from ..tooling import _require_pack_input_binding, require_incomplete_artifact
 from .scope import (
-    VISIBLE_SCRIPT_COMMANDS, occurrence, scope_coverage, structured_role, target_metadata,
+    MES_RE as SPEAKER_RE,
+    SOURCE_RE as SOURCE_TEXT_RE,
+    has_source_text,
+    is_control_prefix,
+    is_excluded_json,
+    normalize_speaker,
+    occurrence,
+    parse_visible_payload,
+    scope_coverage,
+    structured_role,
+    target_metadata,
 )
-
-
-SOURCE_TEXT_RE = re.compile(r"[\u3040-\u30ff\u3400-\u9fff]")
-SPEAKER_RE = re.compile(r"^@mes(?:\s+(.*))?$")
-VISIBLE_PATTERNS = tuple((re.compile(pattern), kind) for pattern, kind in VISIBLE_SCRIPT_COMMANDS)
 
 
 def _atomic_json(path: Path, payload: dict[str, Any]) -> None:
@@ -36,8 +42,6 @@ def _stable_id(
     return hashlib.sha1(raw).hexdigest()[:16]
 
 
-
-
 def _primary_rows(batch_dir: Path) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     seen: set[str] = set()
@@ -54,6 +58,17 @@ def _primary_rows(batch_dir: Path) -> list[dict[str, Any]]:
             source = item.get("source")
             if not target_id or not isinstance(source, str) or target_id in seen:
                 raise ValueError(f"Invalid or duplicate WOLF batch target: {target_id!r}")
+            item_meta = item.get("metadata")
+            if (
+                not isinstance(item_meta, dict)
+                or not isinstance(item_meta.get("display_binding_id"), str)
+                or not item_meta["display_binding_id"].strip()
+                or not isinstance(item_meta.get("display_scope_evidence"), dict)
+            ):
+                raise ValueError(
+                    f"WOLF batch {batch_path.name} item {target_id!r} lacks display_scope_evidence; "
+                    "regenerate batches with prepare-batches"
+                )
             seen.add(target_id)
             context = item.get("context") if isinstance(item.get("context"), dict) else {}
             rows.append(
@@ -67,7 +82,7 @@ def _primary_rows(batch_dir: Path) -> list[dict[str, Any]]:
                     "metadata": {
                         "wolf_kind": str(item.get("kind", "")),
                         "refs": item.get("refs", []),
-                        **item.get("metadata", {}),
+                        **item_meta,
                     },
                 }
             )
@@ -75,19 +90,11 @@ def _primary_rows(batch_dir: Path) -> list[dict[str, Any]]:
 
 
 def _visible_payload(value: str) -> tuple[str, str, str, str] | None:
-    if not value or value.startswith(("#", "::", "\ufeff::")):
+    parsed = parse_visible_payload(value)
+    if parsed is None:
         return None
-    if not value.startswith("@"):
-        return "dialogue", value, "", ""
-    for pattern, kind in VISIBLE_PATTERNS:
-        match = pattern.match(value)
-        if match:
-            return kind, match.group(2), match.group(1), ""
-    if value.startswith("@sumo_actionlist ") and ",msg," in value:
-        prefix, tail = value.split(",msg,", 1)
-        body, separator, suffix = tail.partition(";")
-        return "sumo_message", body, prefix + ",msg,", separator + suffix if separator else ""
-    return None
+    kind, prefix, body, suffix = parsed
+    return kind, body, prefix, suffix
 
 
 def _walk_nodes(
@@ -140,17 +147,20 @@ def _independent_rows(
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     records: dict[str, dict[str, Any]] = {}
     census: list[dict[str, Any]] = []
+    excluded_set = {
+        name.replace("\\", "/").lstrip("./") for name in excluded_json_names
+    }
     names_path = source_root / "names.json"
-    if names_path.is_file():
+    if names_path.is_file() and not is_excluded_json(names_path, source_root, excluded_set):
         payload = json.loads(names_path.read_text(encoding="utf-8-sig"))
         for index, node in enumerate(payload.get("names", [])):
             source = str(node.get("source", ""))
             ref = {"json": "names.json", "type": "name", "index": index}
             classification = ("unclassified" if node.get("safety") != "safe"
-                              else "display_candidate" if SOURCE_TEXT_RE.search(source)
+                              else "display_candidate" if has_source_text(source)
                               else "language_not_selected")
             census.append(occurrence(ref, source, "safe_name_dependency", classification))
-            if node.get("safety") == "safe" and SOURCE_TEXT_RE.search(source):
+            if node.get("safety") == "safe" and has_source_text(source):
                 _add(
                     records,
                     kind="name",
@@ -160,9 +170,8 @@ def _independent_rows(
                     ref=ref,
                 )
 
-    excluded = {"names.json", *excluded_json_names}
     for path in sorted(source_root.glob("*.json")):
-        if path.name in excluded:
+        if path.name == "names.json" or is_excluded_json(path, source_root, excluded_set):
             continue
         payload = json.loads(path.read_text(encoding="utf-8-sig"))
         relative = path.relative_to(source_root).as_posix()
@@ -172,9 +181,9 @@ def _independent_rows(
             role = structured_role(node_path)
             visible = _visible_payload(source) if role else None
             if visible is not None:
-                classification = ("display_candidate" if SOURCE_TEXT_RE.search(visible[1])
+                classification = ("display_candidate" if has_source_text(visible[1])
                                   else "language_not_selected")
-            elif role and (SPEAKER_RE.match(source) or not source or source.startswith(("#", "::", "\ufeff::"))):
+            elif role and (SPEAKER_RE.match(source) or is_control_prefix(source)):
                 classification = "control_only"
             else:
                 classification = "unclassified"
@@ -190,6 +199,8 @@ def _independent_rows(
     text_root = source_root / "text"
     if text_root.is_dir():
         for path in sorted(text_root.rglob("__strings.json")):
+            if is_excluded_json(path, source_root, excluded_set):
+                continue
             payload = json.loads(path.read_text(encoding="utf-8-sig"))
             relative = path.relative_to(source_root).as_posix()
             for file_index, file_entry in enumerate(payload.get("files", [])):
@@ -201,14 +212,14 @@ def _independent_rows(
                                "line_index": line_index}
                     speaker_match = SPEAKER_RE.match(source_line)
                     if speaker_match:
-                        speaker = (speaker_match.group(1) or "unknown").strip()
+                        speaker = normalize_speaker(speaker_match.group(1))
                         census.append(occurrence(raw_ref, source_line, "speaker_context", "control_only"))
                         continue
                     visible = _visible_payload(source_line)
                     if visible is not None:
-                        classification = ("display_candidate" if SOURCE_TEXT_RE.search(visible[1])
+                        classification = ("display_candidate" if has_source_text(visible[1])
                                           else "language_not_selected")
-                    elif not source_line or source_line.startswith(("#", "::", "\ufeff::")):
+                    elif is_control_prefix(source_line):
                         classification = "control_only"
                     else:
                         classification = "unclassified"
@@ -252,17 +263,17 @@ def write_inventory_pair(
     independent_path = independent_path.resolve()
     if primary_path == independent_path:
         raise ValueError("WOLF primary and independent inventories must use different files")
-    excluded_json_names = tuple(excluded_json_names)
+    excluded_list = [name.replace("\\", "/").lstrip("./") for name in excluded_json_names]
     manifest = json.loads((batch_dir / "manifest.json").read_text(encoding="utf-8-sig"))
     rows = _primary_rows(batch_dir)
-    independent_rows, independent_census = _independent_rows(source_root, excluded_json_names)
+    independent_rows, independent_census = _independent_rows(source_root, excluded_list)
     _atomic_json(
         primary_path,
         {
             "schema": "parr0t.source-inventory.v1",
             "method": "wolf-semantic-batch-collector",
             "implementation_fingerprint": "wolf-semantic-batch-collector-v3",
-            "coverage": scope_coverage(manifest["raw_occurrences"], len(rows), list(excluded_json_names)),
+            "coverage": scope_coverage(manifest["raw_occurrences"], len(rows), excluded_list),
             "raw_occurrences": manifest["raw_occurrences"],
             "segments": rows,
         },
@@ -273,7 +284,7 @@ def write_inventory_pair(
             "schema": "parr0t.source-inventory.v1",
             "method": "wolf-independent-json-shape-audit",
             "implementation_fingerprint": "wolf-independent-json-role-audit-v2",
-            "coverage": scope_coverage(independent_census, len(independent_rows), list(excluded_json_names)),
+            "coverage": scope_coverage(independent_census, len(independent_rows), excluded_list),
             "raw_occurrences": independent_census,
             "segments": independent_rows,
         },
@@ -286,13 +297,50 @@ def require_wolf_patch_gate(
 ) -> dict[str, Any]:
     inventory = require_inventory_attestation(work_dir, primary_path)
     queue_path = work_dir / ".game-l10n" / "failure-queue.json"
-    if not queue_path.is_file():
-        return inventory
-    queue = json.loads(queue_path.read_text(encoding="utf-8"))
-    if queue.get("schema") != "parr0t.failure-queue.v1":
-        raise ValueError("Failure queue schema is unsupported")
-    if queue.get("inventory_fingerprint") != inventory["primary_fingerprint"]:
-        raise ValueError("Failure queue is stale for the verified WOLF inventory")
-    if int(queue.get("blocking_count", 0)) > 0:
+    if queue_path.is_file():
+        queue = json.loads(queue_path.read_text(encoding="utf-8"))
+        if queue.get("schema") not in {"parr0t.failure-queue.v1", "parr0t.failure-queue.v2"}:
+            raise ValueError("Failure queue schema is unsupported")
+        if queue.get("inventory_fingerprint") != inventory["primary_fingerprint"]:
+            raise ValueError("Failure queue is stale for the verified WOLF inventory")
+        if int(queue.get("blocking_count", 0)) > 0 or int(queue.get("pending_count", 0)) > 0:
+            require_incomplete_artifact(work_dir, inventory, result_path=result_path)
+            return inventory
+
+    completion_path = work_dir / ".game-l10n" / "completion-attestation.json"
+    try:
+        completion = json.loads(completion_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ToolExecutionError("WOLF patch step requires a readable completion attestation") from exc
+    if (
+        not isinstance(completion, dict)
+        or completion.get("schema") != COMPLETION_SCHEMA
+        or completion.get("source_inventory", {}).get("fingerprint") != inventory["primary_fingerprint"]
+    ):
+        raise ToolExecutionError("WOLF completion attestation is missing or stale for the current inventory")
+
+    policy = target_language_policy(work_dir)
+    target_language = completion.get("target_language")
+    binding = target_language.get("binding") if isinstance(target_language, dict) else None
+    if (
+        not isinstance(target_language, dict)
+        or target_language.get("enforced") is not True
+        or target_language.get("complete") is not True
+        or not isinstance(binding, dict)
+        or binding.get("target_language") != policy["target_language"]
+        or binding.get("policy_revision") != policy["revision"]
+        or binding.get("policy_digest") != language_policy_digest(policy)
+    ):
+        raise ToolExecutionError(
+            "WOLF completion attestation is not bound to the current target-language policy"
+        )
+
+    complete = completion.get("target_completion") is True and (
+        completion.get("static_completion") is True
+        or completion.get("assurance_completion") is True
+    )
+    if not complete:
         require_incomplete_artifact(work_dir, inventory, result_path=result_path)
+    elif result_path is not None:
+        _require_pack_input_binding(work_dir, result_path)
     return inventory

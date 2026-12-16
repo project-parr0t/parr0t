@@ -8,10 +8,13 @@ from pathlib import Path
 from game_l10n.wolf.batches import (
     MANUAL_QUEUE_FORMAT,
     apply_batches,
+    controls,
     export_manual_queue,
+    import_reviewed_results,
     merge_manual_queue,
     prepare_batches,
 )
+from game_l10n.wolf.inventory import write_inventory_pair
 
 SYNTHETIC_SOURCE_NAME = "\u3042"
 SYNTHETIC_SOURCE_CONTROL = "\u3044\\c[1]"
@@ -219,6 +222,180 @@ class WolfBatchTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 apply_batches(batches, translated)
             self.assertEqual(json.loads(target.read_text(encoding="utf-8")), original)
+
+    def test_sumo_actionlist_lstrip_ascii_ui_controls_excluded_and_speaker_parity(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source"
+            text_dir = source / "text" / "sub"
+            text_dir.mkdir(parents=True)
+            (source / "names.json").write_text(
+                json.dumps({"names": [{"source": "EXCLUDED_NAME", "text": "EXCLUDED_NAME", "safety": "safe"}]}),
+                encoding="utf-8",
+            )
+            (text_dir / "__strings.json").write_text(
+                json.dumps(
+                    {
+                        "files": [
+                            {
+                                "file": "scene.txt",
+                                "lines": [
+                                    {"source": "  @mes   ", "text": "  @mes   "},
+                                    {"source": "  @putselect New Game", "text": "  @putselect New Game"},
+                                    {"source": "HP", "text": "HP"},
+                                    {"source": "YES", "text": "YES"},
+                                    {"source": "NO", "text": "NO"},
+                                    {"source": "---", "text": "---"},
+                                    {"source": "  #comment", "text": "  #comment"},
+                                    {
+                                        "source": "@sumo_actionlist 1,msg,Hello;World\\1\\|,9;",
+                                        "text": "@sumo_actionlist 1,msg,Hello;World\\1\\|,9;",
+                                    },
+                                ],
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            excluded_dir = source / "text" / "skip"
+            excluded_dir.mkdir(parents=True)
+            (excluded_dir / "__strings.json").write_text(
+                json.dumps({"files": [{"file": "skip.txt", "lines": [{"source": "SKIP_ME", "text": "SKIP_ME"}]}]}),
+                encoding="utf-8",
+            )
+            batches = root / "batches"
+            translated = root / "translated"
+            manifest = prepare_batches(
+                source,
+                batches,
+                translated_copy=translated,
+                excluded_json_names=["names.json", "text/skip/__strings.json"],
+            )
+            primary, independent = write_inventory_pair(
+                source,
+                batches,
+                root / "primary.json",
+                root / "independent.json",
+                excluded_json_names=["names.json", "text/skip/__strings.json"],
+            )
+            p_data = json.loads(primary.read_text(encoding="utf-8"))
+            i_data = json.loads(independent.read_text(encoding="utf-8"))
+            self.assertEqual([s["source"] for s in p_data["segments"]], [s["source"] for s in i_data["segments"]])
+            self.assertEqual([s["id"] for s in p_data["segments"]], [s["id"] for s in i_data["segments"]])
+            self.assertEqual(
+                [s["source"] for s in p_data["segments"]],
+                ["New Game", "HP", "YES", "NO", "Hello;World\\1\\|"],
+            )
+            self.assertTrue(all(s["speaker"] == "unknown" for s in p_data["segments"]))
+            self.assertEqual(controls("Hello;World\\1\\|"), ["\\1", "\\|"])
+            self.assertEqual(manifest["coverage"], p_data["coverage"])
+
+            # Apply translated @sumo_actionlist preserving suffix ,9; and leading whitespace.
+            batch_path = batches / "batch_0001.json"
+            batch = json.loads(batch_path.read_text(encoding="utf-8"))
+            for item in batch["items"]:
+                if item["kind"] == "sumo_message":
+                    item["target"] = "Alpha;Beta\\1\\|"
+                else:
+                    item["target"] = "T_" + item["source"]
+            batch_path.write_text(json.dumps(batch), encoding="utf-8")
+            apply_batches(batches, translated)
+            rebuilt = json.loads((text_dir.relative_to(source) and (translated / "text" / "sub" / "__strings.json")).read_text(encoding="utf-8"))
+            lines = rebuilt["files"][0]["lines"]
+            self.assertEqual(lines[1]["text"], "  @putselect T_New Game")
+            self.assertEqual(lines[7]["text"], "@sumo_actionlist 1,msg,Alpha;Beta\\1\\|,9;")
+
+    def test_jsonl_empty_source_preserved_surrogates_encoding_and_path_containment(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            translated = root / "translated"
+            translated.mkdir()
+            (translated / "doc.json").write_text(
+                json.dumps({"scenes": [{"lines": [{"source": "", "text": ""}]}]}),
+                encoding="utf-8",
+            )
+            batches = root / "batches"
+            batches.mkdir()
+            batch_path = batches / "batch_0001.json"
+            batch_path.write_text(
+                json.dumps(
+                    {
+                        "format": "wolf-rpg-agent-batch-v2",
+                        "items": [
+                            {
+                                "id": "empty-1",
+                                "source": "",
+                                "target": "",
+                                "refs": [
+                                    {"json": "doc.json", "type": "structured", "path": ["scenes", 0, "lines", 0]}
+                                ],
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            jsonl_path = root / "reviewed.jsonl"
+            jsonl_path.write_text(
+                json.dumps({"id": "empty-1", "source": "", "status": "source_preserved", "text": ""}) + "\n",
+                encoding="utf-8",
+            )
+            summary = import_reviewed_results(jsonl_path, batches)
+            self.assertEqual(summary["source_preserved"], 1)
+            report = apply_batches(batches, translated)
+            self.assertEqual(report["applied_occurrences"], 1)
+
+            # Lone surrogate and encoding incompatibility must be caught cleanly.
+            bad_jsonl = root / "surrogate.jsonl"
+            bad_jsonl.write_text(
+                '{"id":"empty-1","source":"","status":"reviewed","text":"\\ud800"}\n',
+                encoding="utf-8",
+            )
+            bad_sum = import_reviewed_results(bad_jsonl, batches)
+            self.assertEqual(bad_sum["source_preserved_invalid"], 1)
+
+            # Path traversal in ref["json"] and entry["batch"] must fail cleanly.
+            batch_path.write_text(
+                json.dumps(
+                    {
+                        "format": "wolf-rpg-agent-batch-v2",
+                        "items": [
+                            {
+                                "id": "esc",
+                                "source": "A",
+                                "target": "B",
+                                "refs": [{"json": "../escape.json", "type": "structured", "path": ["x"]}],
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                apply_batches(batches, translated)
+
+            batch_path.write_text(
+                json.dumps(
+                    {
+                        "format": "wolf-rpg-agent-batch-v2",
+                        "items": [{"id": "m1", "source": "A", "target": "", "manual": True, "refs": []}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            queue = root / "queue.json"
+            queue.write_text(
+                json.dumps(
+                    {
+                        "format": MANUAL_QUEUE_FORMAT,
+                        "items": [{"batch": "../bad.json", "id": "m1", "source": "A", "target": "B"}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                merge_manual_queue(queue, batches)
 
 
 if __name__ == "__main__":

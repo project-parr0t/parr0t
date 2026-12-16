@@ -120,6 +120,81 @@ class WolfRuntimeTests(unittest.TestCase):
             with self.assertRaises(WolfIntegrityError):
                 validate_text_script_commands(original, localized)
 
+    def test_jimaku_mono_txt_sumo_cp932_unescape_and_nested_protection(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            original = root / "original"
+            localized = root / "localized"
+            original.mkdir()
+            localized.mkdir()
+            (original / "scene.txt").write_bytes(
+                (
+                    "@jimaku \u3042 \u3044\n"
+                    "@mono_txt \u3046 \u3048\n"
+                    "@sumo_actionlist 1,msg,Hello;World,12;\n"
+                ).encode("cp932")
+            )
+            (localized / "scene.txt").write_text(
+                "@jimaku TARGET ONE TWO\n"
+                "@mono_txt TARGET MONO\n"
+                "@sumo_actionlist 1,msg,Target;With;Semicolons,12;\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(validate_text_script_commands(original, localized), (3, 3))
+
+            (localized / "scene.txt").write_text(
+                "@jimaku TARGET ONE TWO\n"
+                "@mono_txt TARGET MONO\n"
+                "@sumo_actionlist 1,msg,Target;With;Semicolons,99;\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(WolfIntegrityError):
+                validate_text_script_commands(original, localized)
+
+            # WScript unescaping, omitted page->1, @putselect, CommonEventByName/Database, nested JSON.
+            map_script = root / "Map001.mps.wscript"
+            map_script.write_text(
+                'event 1 {\n'
+                '  page 1 {\n'
+                '    if CSelf[0] == "key\\"1\\\\2" {\n'
+                '      CommonEventByName("EV_NAME")\n'
+                '      v = Database("Visible", "DB_FIELD", "DB_ROW", "DB_COL")\n'
+                '    }\n'
+                '  }\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            translated = root / "translated"
+            nested_dir = translated / "nested"
+            nested_dir.mkdir(parents=True)
+            map_json = nested_dir / "Map001.mps.json"
+            map_json.write_text(
+                json.dumps(
+                    {
+                        "scenes": [
+                            {
+                                "event": 1,
+                                "lines": [
+                                    {"source": '@putselect key"1\\2', "text": "@putselect TRANSLATED"},
+                                    {"source": "EV_NAME", "text": "TRANSLATED_EV"},
+                                    {"source": "DB_FIELD", "text": "TRANSLATED_FIELD"},
+                                    {"source": "Visible", "text": "TRANSLATED_VISIBLE"},
+                                ],
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            report = protect_runtime_identifiers(translated, {"Map001.mps": map_script})
+            self.assertEqual(report["restored_count"], 3)
+            reloaded = json.loads(map_json.read_text(encoding="utf-8"))
+            lines = reloaded["scenes"][0]["lines"]
+            self.assertEqual(lines[0]["text"], '@putselect key"1\\2')
+            self.assertEqual(lines[1]["text"], "EV_NAME")
+            self.assertEqual(lines[2]["text"], "DB_FIELD")
+            self.assertEqual(lines[3]["text"], "TRANSLATED_VISIBLE")
+
 
 if __name__ == "__main__":
     unittest.main()

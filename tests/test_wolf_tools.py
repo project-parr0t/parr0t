@@ -5,7 +5,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from game_l10n.wolf.tools import decompile_runtime_scripts, pack_pro_archives
+from game_l10n.errors import ToolExecutionError
+from game_l10n.wolf.tools import decompile_runtime_scripts, pack_pro_archives, run_checked
 
 
 class WolfToolTests(unittest.TestCase):
@@ -51,6 +52,21 @@ else:
             outputs = pack_pro_archives(command, built, key, root / "output")
             self.assertEqual([path.name for path in outputs], ["BasicData.wolf", "MapData.wolf", "Text_Script.wolf"])
             self.assertTrue(all(path.read_bytes().startswith(b"pro-key-source") for path in outputs))
+
+            # Path containment check in pack_pro_archives
+            with self.assertRaises(ValueError):
+                pack_pro_archives(command, built, key, root / "output", archive_names=("../escape",))
+
+            # run_checked handles CP932 bytes in stderr without UnicodeDecodeError
+            cp932_tool = root / "cp932_tool.py"
+            cp932_tool.write_text(
+                "import sys\n"
+                "sys.stderr.buffer.write('\\u30a8\\u30e9\\u30fc'.encode('cp932'))\n"
+                "raise SystemExit(2)\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ToolExecutionError, "\u30a8\u30e9\u30fc"):
+                run_checked([sys.executable, str(cp932_tool)])
 
 
 if __name__ == "__main__":

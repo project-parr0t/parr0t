@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import shutil
 from dataclasses import asdict
@@ -8,8 +9,12 @@ from pathlib import Path
 from typing import Any
 
 from ..coverage import save_inventory_attestation
+from ..errors import ToolExecutionError
+from ..extractor_preparation import require_extractor_preparation
 from ..privacy import is_within, require_external_workdir
-from ..workspace import load_config
+from ..store import stable_hash
+from ..tooling import _require_pack_input_binding, record_verified_pack_artifact
+from ..workspace import load_config, require_sdk_activation
 from .batches import (
     apply_batches,
     export_manual_queue,
@@ -22,11 +27,17 @@ from .runtime import audit_runtime_scripts, protect_runtime_identifiers
 from .tools import decompile_runtime_scripts, pack_pro_archives
 
 
+def _sdk_root() -> Path:
+    return Path(__file__).resolve().parents[3]
+
+
 def _workspace(args: argparse.Namespace) -> tuple[Path, dict[str, Any]]:
     work_dir = Path(args.workspace).resolve()
     config = load_config(work_dir)
-    sdk_root = Path(config["sdk_root"]).resolve()
+    sdk_root = Path(config.get("sdk_root") or _sdk_root()).resolve()
     require_external_workdir(work_dir, sdk_root)
+    activation = require_sdk_activation(work_dir, config, runtime_root=_sdk_root())
+    require_extractor_preparation(work_dir, config, activation)
     return work_dir, config
 
 
@@ -179,23 +190,59 @@ def cmd_audit_runtime(args: argparse.Namespace) -> int:
     return 0
 
 
+def _bound_pack_input_path(work_dir: Path, args: argparse.Namespace) -> Path:
+    reviewed_arg = getattr(args, "reviewed", None)
+    if reviewed_arg:
+        return _work_path(work_dir, reviewed_arg, must_exist=True)
+    completion_path = work_dir / ".game-l10n" / "completion-attestation.json"
+    try:
+        completion = json.loads(completion_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ToolExecutionError("Pack input requires a readable completion attestation") from exc
+    artifact = completion.get("result_artifact")
+    if not isinstance(artifact, dict) or not isinstance(artifact.get("path"), str):
+        raise ToolExecutionError("Completion attestation has no bound result artifact")
+    return _work_path(work_dir, artifact["path"], must_exist=True)
+
+
 def cmd_pack_pro(args: argparse.Namespace) -> int:
     work_dir, config = _workspace(args)
-    require_wolf_patch_gate(
-        work_dir, _work_path(work_dir, args.segments, must_exist=True)
-    )
+    primary = _work_path(work_dir, args.segments, must_exist=True)
+    result_path = _bound_pack_input_path(work_dir, args)
+    require_wolf_patch_gate(work_dir, primary, result_path=result_path)
+    _require_pack_input_binding(work_dir, result_path)
+    output_dir = _work_path(work_dir, args.output)
     results = pack_pro_archives(
         _tool_command(args.packer),
         _work_path(work_dir, args.built_data, must_exist=True),
         _source_path(work_dir, config, args.game_archive),
-        _work_path(work_dir, args.output),
+        output_dir,
+    )
+    verifier_fingerprint = stable_hash(
+        [
+            (path.name, hashlib.sha256(path.read_bytes()).hexdigest())
+            for path in sorted(results)
+        ]
+    )
+    record_verified_pack_artifact(
+        input_path=result_path,
+        output_path=output_dir,
+        work_dir=work_dir,
+        verifier_fingerprint=verifier_fingerprint,
     )
     print(json.dumps({"archives": [str(path) for path in results]}, ensure_ascii=False, indent=2))
     return 0
 
 
-def register_wolf_parser(subparsers: argparse._SubParsersAction) -> None:
-    wolf = subparsers.add_parser("wolf", help="WOLF RPG/WolfDawn extraction and integrity workflow")
+def register_wolf_parser(
+    subparsers: argparse._SubParsersAction, *, standalone: bool = False
+) -> None:
+    kwargs = {"prog": "python -m game_l10n.wolf"} if standalone else {}
+    wolf = subparsers.add_parser(
+        "wolf",
+        help="WOLF RPG/WolfDawn extraction and integrity workflow",
+        **kwargs,
+    )
     commands = wolf.add_subparsers(dest="wolf_command", required=True)
 
     prepare = commands.add_parser("prepare-batches", help="Create stable agent batches from extracted WOLF JSON")
@@ -271,4 +318,5 @@ def register_wolf_parser(subparsers: argparse._SubParsersAction) -> None:
     pack.add_argument("--game-archive", required=True, help="Original Data/Game.wolf used by the external packer")
     pack.add_argument("--output", required=True)
     pack.add_argument("--segments", default="inputs/wolf-primary.json")
+    pack.add_argument("--reviewed", help="Optional reviewed result artifact path (defaults to completion attestation binding)")
     pack.set_defaults(func=cmd_pack_pro)

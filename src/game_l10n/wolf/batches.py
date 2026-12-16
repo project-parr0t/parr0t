@@ -5,24 +5,29 @@ import json
 import re
 import shutil
 from collections import Counter
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Iterable
 
 from .scope import (
-    VISIBLE_SCRIPT_COMMANDS, occurrence, scope_coverage, structured_role, target_metadata,
+    CONTROL_RE,
+    MES_RE,
+    SOURCE_RE,
+    has_source_text,
+    is_control_prefix,
+    is_excluded_json,
+    normalize_speaker,
+    occurrence,
+    parse_visible_payload,
+    scope_coverage,
+    structured_role,
+    target_metadata,
 )
 
 
 BATCH_FORMAT = "wolf-rpg-agent-batch-v2"
 LEGACY_BATCH_FORMAT = "wolf-rpg-agent-batch-v1"
 MANUAL_QUEUE_FORMAT = "wolf-rpg-manual-translation-queue-v1"
-SOURCE_RE = re.compile(r"[\u3040-\u30ff\u3400-\u9fff]")
-CONTROL_RE = re.compile(
-    r"\\(?:[A-Za-z_]+(?:\[[^\]]*\])?|[><!\.\^\\])"
-    r"|<[A-Za-z][A-Za-z0-9_:+?=/\-]*>|@[0-9]+|\$[A-Za-z_][A-Za-z0-9_]*"
-)
-MES_RE = re.compile(r"^@mes(?:\s+(.*))?$")
-VISIBLE_COMMANDS = tuple((re.compile(pattern), kind) for pattern, kind in VISIBLE_SCRIPT_COMMANDS)
+SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
 
 
 def controls(text: str) -> list[str]:
@@ -30,7 +35,31 @@ def controls(text: str) -> list[str]:
 
 
 def _has_source_text(text: str) -> bool:
-    return bool(SOURCE_RE.search(text))
+    return has_source_text(text)
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f"{path.name}.tmp")
+    temporary.write_text(text, encoding="utf-8")
+    temporary.replace(path)
+
+
+def _safe_child_path(root: Path, relative: str, *, label: str) -> Path:
+    normalized = relative.replace("\\", "/")
+    pure = PurePosixPath(normalized)
+    if (
+        not normalized
+        or pure.is_absolute()
+        or ":" in normalized
+        or any(part in {"", ".", ".."} for part in pure.parts)
+    ):
+        raise ValueError(f"Unsafe {label} path: {relative!r}")
+    root_resolved = root.resolve()
+    target = (root_resolved / Path(*pure.parts)).resolve()
+    if target != root_resolved and root_resolved not in target.parents:
+        raise ValueError(f"{label} path escapes root directory: {relative!r}")
+    return target
 
 
 def _make_id(kind: str, speaker: str, source: str, ref: dict[str, Any]) -> str:
@@ -40,19 +69,7 @@ def _make_id(kind: str, speaker: str, source: str, ref: dict[str, Any]) -> str:
 
 
 def _visible_payload(source: str) -> tuple[str, str, str, str] | None:
-    if not source or source.startswith(("#", "::", "\ufeff::")):
-        return None
-    if not source.startswith("@"):
-        return "dialogue", "", source, ""
-    for pattern, kind in VISIBLE_COMMANDS:
-        match = pattern.match(source)
-        if match:
-            return kind, match.group(1), match.group(2), ""
-    if source.startswith("@sumo_actionlist ") and ",msg," in source:
-        prefix, rest = source.split(",msg,", 1)
-        payload, separator, suffix = rest.partition(";")
-        return "sumo_message", prefix + ",msg,", payload, separator + suffix if separator else ""
-    return None
+    return parse_visible_payload(source)
 
 
 def _walk_source_nodes(value: Any, path: tuple[Any, ...] = ()) -> Iterable[tuple[tuple[Any, ...], dict[str, Any]]]:
@@ -92,13 +109,14 @@ def _add_item(
     ref: dict[str, Any],
     role: str,
 ) -> None:
-    item_id = _make_id(kind, speaker, source, ref)
+    normalized_speaker = speaker or "unknown"
+    item_id = _make_id(kind, normalized_speaker, source, ref)
     if item_id in items:
         raise ValueError(f"Duplicate WOLF source location: {item_id}")
     items[item_id] = {
         "id": item_id,
         "kind": kind,
-        "speaker": speaker or "unknown",
+        "speaker": normalized_speaker,
         "source": source,
         "context": context,
         "metadata": target_metadata(source, ref, role),
@@ -121,13 +139,13 @@ def _collect_text_json(path: Path, root: Path, items: dict[str, dict[str, Any]],
                        "line_index": line_index}
             speaker_match = MES_RE.match(source)
             if speaker_match:
-                speaker = (speaker_match.group(1) or "unknown").strip()
+                speaker = normalize_speaker(speaker_match.group(1))
                 census.append(occurrence(raw_ref, source, "speaker_context", "control_only"))
                 continue
             payload = _visible_payload(source)
             classification = ("display_candidate" if payload and _has_source_text(payload[2])
                               else "language_not_selected" if payload
-                              else "control_only" if not source or source.startswith(("#", "::", "\ufeff::"))
+                              else "control_only" if is_control_prefix(source)
                               else "unclassified")
             census.append(occurrence(raw_ref, source, "text_script", classification))
             if not payload:
@@ -165,7 +183,7 @@ def _collect_structured_json(path: Path, root: Path, items: dict[str, dict[str, 
         payload = _visible_payload(source) if role else None
         classification = ("display_candidate" if payload and _has_source_text(payload[2])
                           else "language_not_selected" if payload
-                          else "control_only" if role and (MES_RE.match(source) or not source or source.startswith(("#", "::", "\ufeff::")))
+                          else "control_only" if role and (MES_RE.match(source) or is_control_prefix(source))
                           else "unclassified")
         census.append(occurrence(ref, source, role or "unsupported_structured", classification))
         if classification != "display_candidate":
@@ -235,16 +253,19 @@ def prepare_batches(
 
     items: dict[str, dict[str, Any]] = {}
     census: list[dict[str, Any]] = []
-    excluded_json_names = tuple(excluded_json_names)
-    _collect_names(source_root / "names.json", source_root, items, census)
-    excluded = {"names.json", *excluded_json_names}
+    excluded_list = [name.replace("\\", "/").lstrip("./") for name in excluded_json_names]
+    excluded_set = set(excluded_list)
+    names_path = source_root / "names.json"
+    if names_path.is_file() and not is_excluded_json(names_path, source_root, excluded_set):
+        _collect_names(names_path, source_root, items, census)
     for path in sorted(source_root.glob("*.json")):
-        if path.name not in excluded:
+        if path.name != "names.json" and not is_excluded_json(path, source_root, excluded_set):
             _collect_structured_json(path, source_root, items, census)
     text_root = source_root / "text"
     if text_root.exists():
         for path in sorted(text_root.rglob("__strings.json")):
-            _collect_text_json(path, source_root, items, census)
+            if not is_excluded_json(path, source_root, excluded_set):
+                _collect_text_json(path, source_root, items, census)
 
     ordered = list(items.values())
     batches: list[list[dict[str, Any]]] = []
@@ -269,7 +290,7 @@ def prepare_batches(
         "kind_counts": dict(Counter(item["kind"] for item in ordered)),
         "speaker_counts": dict(Counter(item["speaker"] for item in ordered)),
         "batches": [],
-        "coverage": scope_coverage(census, len(ordered), list(excluded_json_names)),
+        "coverage": scope_coverage(census, len(ordered), excluded_list),
         "raw_occurrences": census,
     }
     for index, batch in enumerate(batches, 1):
@@ -282,14 +303,16 @@ def prepare_batches(
             ),
             "items": batch,
         }
-        (output_dir / filename).write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        _atomic_write_text(
+            output_dir / filename,
+            json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
         )
         manifest["batches"].append(
             {"file": filename, "items": len(batch), "chars": sum(len(item["source"]) for item in batch)}
         )
-    (output_dir / "manifest.json").write_text(
-        json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    _atomic_write_text(
+        output_dir / "manifest.json",
+        json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
     )
     return manifest
 
@@ -301,8 +324,17 @@ def _get_at_path(root: Any, path: list[Any]) -> Any:
     return value
 
 
-def _validate_target(source: str, target: str) -> list[str]:
+def _validate_target(
+    source: str, target: str, *, target_encoding: str = "utf-8"
+) -> list[str]:
     errors: list[str] = []
+    if SURROGATE_RE.search(target):
+        errors.append("lone-unicode-surrogate")
+    else:
+        try:
+            target.encode(target_encoding)
+        except UnicodeEncodeError:
+            errors.append(f"encoding-incompatible:{target_encoding}")
     if controls(source) != controls(target):
         errors.append("control-code mismatch")
     if source.count("\n") != target.count("\n"):
@@ -310,13 +342,21 @@ def _validate_target(source: str, target: str) -> list[str]:
     return errors
 
 
+def _empty_target_allowed(item: dict[str, Any]) -> bool:
+    if item.get("empty_target_allowed") is True:
+        return True
+    return item.get("status") == "source_preserved" and str(item.get("source", "")) == ""
+
+
 def apply_batches(
     batch_dir: Path,
     translated_root: Path,
     *,
     allow_incomplete: bool = False,
+    target_encoding: str = "utf-8",
 ) -> dict[str, Any]:
     documents: dict[str, Any] = {}
+    resolved_paths: dict[str, Path] = {}
     changed_documents: set[str] = set()
     errors: list[dict[str, Any]] = []
     applied = 0
@@ -329,22 +369,32 @@ def apply_batches(
             continue
         for item in data.get("items", []):
             target = item.get("target", "")
-            if not target:
+            if not isinstance(target, str):
+                errors.append({"batch": batch_path.name, "id": item.get("id"), "error": "target must be a string"})
+                continue
+            if not target and not _empty_target_allowed(item):
                 if item.get("manual") is True:
                     manual_items += 1
                     manual_occurrences += len(item.get("refs", []))
                 elif not allow_incomplete:
                     errors.append({"batch": batch_path.name, "id": item.get("id"), "error": "empty target"})
                 continue
-            item_errors = _validate_target(str(item.get("source", "")), str(target))
+            item_errors = _validate_target(
+                str(item.get("source", "")), target, target_encoding=target_encoding
+            )
             if item_errors:
                 errors.append({"batch": batch_path.name, "id": item.get("id"), "errors": item_errors})
                 continue
             for ref in item.get("refs", []):
-                relative = str(ref["json"])
+                relative = str(ref.get("json", ""))
+                try:
+                    path = _safe_child_path(translated_root, relative, label="ref['json']")
+                except ValueError as exc:
+                    errors.append({"batch": batch_path.name, "id": item.get("id"), "error": str(exc)})
+                    continue
                 if relative not in documents:
-                    path = translated_root / Path(relative)
                     documents[relative] = json.loads(path.read_text(encoding="utf-8-sig"))
+                    resolved_paths[relative] = path
                 document = documents[relative]
                 if ref["type"] == "structured":
                     _get_at_path(document, ref["path"])["text"] = ref.get("prefix", "") + target + ref.get("suffix", "")
@@ -366,13 +416,17 @@ def apply_batches(
             "manual_occurrences": manual_occurrences,
             "errors": errors,
         }
-        (batch_dir / "apply_report.json").write_text(
-            json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        _atomic_write_text(
+            batch_dir / "apply_report.json",
+            json.dumps(report, ensure_ascii=False, indent=2) + "\n",
         )
         raise ValueError(f"Batch validation failed with {len(errors)} issue(s)")
     for relative in sorted(changed_documents):
-        path = translated_root / Path(relative)
-        path.write_text(json.dumps(documents[relative], ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        path = resolved_paths[relative]
+        _atomic_write_text(
+            path,
+            json.dumps(documents[relative], ensure_ascii=False, indent=2) + "\n",
+        )
     report = {
         "applied_occurrences": applied,
         "changed_documents": len(changed_documents),
@@ -380,17 +434,42 @@ def apply_batches(
         "manual_occurrences": manual_occurrences,
         "errors": errors,
     }
-    (batch_dir / "apply_report.json").write_text(
-        json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    _atomic_write_text(
+        batch_dir / "apply_report.json",
+        json.dumps(report, ensure_ascii=False, indent=2) + "\n",
     )
     return report
 
 
-def import_reviewed_results(reviewed_path: Path, batch_dir: Path) -> dict[str, Any]:
-    payload = json.loads(reviewed_path.read_text(encoding="utf-8-sig"))
-    rows = payload.get("results", []) if isinstance(payload, dict) else []
+def _load_reviewed_rows(reviewed_path: Path) -> list[dict[str, Any]]:
+    raw_text = reviewed_path.read_text(encoding="utf-8-sig")
+    if reviewed_path.suffix.casefold() == ".jsonl":
+        rows = [json.loads(line) for line in raw_text.splitlines() if line.strip()]
+    else:
+        payload = json.loads(raw_text)
+        if isinstance(payload, list):
+            rows = payload
+        elif isinstance(payload, dict):
+            for key in ("results", "segments"):
+                if isinstance(payload.get(key), list):
+                    rows = payload[key]
+                    break
+            else:
+                raise ValueError("Reviewed WOLF result artifact must contain a results list")
+        else:
+            raise ValueError("Reviewed WOLF result artifact must contain a results list")
     if not isinstance(rows, list):
         raise ValueError("Reviewed WOLF result artifact must contain a results list")
+    return rows
+
+
+def import_reviewed_results(
+    reviewed_path: Path,
+    batch_dir: Path,
+    *,
+    target_encoding: str = "utf-8",
+) -> dict[str, Any]:
+    rows = _load_reviewed_rows(reviewed_path)
     reviewed: dict[str, dict[str, Any]] = {}
     for row in rows:
         if not isinstance(row, dict):
@@ -421,11 +500,14 @@ def import_reviewed_results(reviewed_path: Path, batch_dir: Path) -> dict[str, A
     source_preserved_invalid = 0
     accepted_unreviewed = 0
     resolved: dict[str, str] = {}
+    resolved_statuses: dict[str, str] = {}
+    empty_allowed_ids: set[str] = set()
     for target_id, item in items.items():
         source = str(item.get("source", ""))
         row = reviewed.get(target_id)
         if row is None:
             resolved[target_id] = source
+            resolved_statuses[target_id] = "source_preserved"
             source_preserved += 1
             source_preserved_missing += 1
             continue
@@ -439,29 +521,42 @@ def import_reviewed_results(reviewed_path: Path, batch_dir: Path) -> dict[str, A
             if target != source:
                 raise ValueError(f"Source-preserved WOLF target changed source text: {target_id}")
             resolved[target_id] = source
+            resolved_statuses[target_id] = "source_preserved"
+            if source == "":
+                empty_allowed_ids.add(target_id)
             source_preserved += 1
             continue
-        if not isinstance(target, str) or not target:
+        empty_allowed = row.get("empty_target_allowed") is True or item.get("empty_target_allowed") is True
+        if not isinstance(target, str) or (not target and not empty_allowed):
             target = source
+            resolved_statuses[target_id] = "source_preserved"
             source_preserved += 1
             source_preserved_invalid += 1
         else:
-            errors = _validate_target(source, target)
+            errors = _validate_target(source, target, target_encoding=target_encoding)
             if errors:
                 target = source
+                resolved_statuses[target_id] = "source_preserved"
                 source_preserved += 1
                 source_preserved_invalid += 1
-            elif status == "accepted_unreviewed":
-                accepted_unreviewed += 1
+            else:
+                resolved_statuses[target_id] = status
+                if empty_allowed and target == "":
+                    empty_allowed_ids.add(target_id)
+                if status == "accepted_unreviewed":
+                    accepted_unreviewed += 1
         resolved[target_id] = target
 
     for target_id, item in items.items():
         item["target"] = resolved[target_id]
+        item["status"] = resolved_statuses[target_id]
+        if target_id in empty_allowed_ids:
+            item["empty_target_allowed"] = True
         item.pop("manual", None)
     for path, document in documents.items():
-        path.write_text(
+        _atomic_write_text(
+            path,
             json.dumps(document, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
         )
     return {
         "imported": len(items),
@@ -505,8 +600,10 @@ def export_manual_queue(
         "item_count": len(items),
         "items": items,
     }
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text(json.dumps(queue, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    _atomic_write_text(
+        output_path,
+        json.dumps(queue, ensure_ascii=False, indent=2) + "\n",
+    )
     if sample_path is not None:
         sample_item = {
             "batch": "batch_0000.json",
@@ -518,16 +615,26 @@ def export_manual_queue(
             "target": "TARGET_FIXTURE_TEXT",
         }
         sample = {**queue, "item_count": 1, "items": [sample_item]}
-        sample_path.parent.mkdir(parents=True, exist_ok=True)
-        sample_path.write_text(json.dumps(sample, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        _atomic_write_text(
+            sample_path,
+            json.dumps(sample, ensure_ascii=False, indent=2) + "\n",
+        )
     return queue
 
 
-def merge_manual_queue(queue_path: Path, batch_dir: Path, *, report_path: Path | None = None) -> dict[str, Any]:
+def merge_manual_queue(
+    queue_path: Path,
+    batch_dir: Path,
+    *,
+    report_path: Path | None = None,
+    target_encoding: str = "utf-8",
+) -> dict[str, Any]:
     queue = json.loads(queue_path.read_text(encoding="utf-8-sig"))
     if queue.get("format") != MANUAL_QUEUE_FORMAT:
         raise ValueError("Unsupported manual translation queue format")
+    batch_dir_resolved = batch_dir.resolve()
     loaded: dict[str, dict[str, Any]] = {}
+    loaded_paths: dict[str, Path] = {}
     indexes: dict[str, dict[str, dict[str, Any]]] = {}
     candidates: list[tuple[str, dict[str, Any], str]] = []
     errors: list[dict[str, Any]] = []
@@ -540,12 +647,22 @@ def merge_manual_queue(queue_path: Path, batch_dir: Path, *, report_path: Path |
             continue
         if not target:
             continue
+        try:
+            batch_path = _safe_child_path(batch_dir_resolved, batch_name, label="entry['batch']")
+        except ValueError as exc:
+            errors.append({"batch": batch_name, "id": item_id, "error": str(exc)})
+            continue
+        if batch_path.parent != batch_dir_resolved or not (
+            batch_path.name.startswith("batch_") and batch_path.name.endswith(".json")
+        ):
+            errors.append({"batch": batch_name, "id": item_id, "error": "invalid batch filename"})
+            continue
         if batch_name not in loaded:
-            batch_path = batch_dir / batch_name
             if not batch_path.is_file():
                 errors.append({"batch": batch_name, "id": item_id, "error": "batch file not found"})
                 continue
             loaded[batch_name] = json.loads(batch_path.read_text(encoding="utf-8-sig"))
+            loaded_paths[batch_name] = batch_path
             indexes[batch_name] = {item["id"]: item for item in loaded[batch_name].get("items", [])}
         original = indexes[batch_name].get(item_id)
         if original is None:
@@ -555,7 +672,9 @@ def merge_manual_queue(queue_path: Path, batch_dir: Path, *, report_path: Path |
         elif entry.get("source") != original.get("source"):
             errors.append({"batch": batch_name, "id": item_id, "error": "source changed"})
         else:
-            item_errors = _validate_target(original["source"], target)
+            item_errors = _validate_target(
+                original["source"], target, target_encoding=target_encoding
+            )
             if item_errors:
                 errors.append({"batch": batch_name, "id": item_id, "errors": item_errors})
             else:
@@ -563,7 +682,10 @@ def merge_manual_queue(queue_path: Path, batch_dir: Path, *, report_path: Path |
     report_path = report_path or queue_path.with_name("manual_merge_report.json")
     if errors:
         report = {"merged": 0, "remaining_manual": None, "errors": errors}
-        report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        _atomic_write_text(
+            report_path,
+            json.dumps(report, ensure_ascii=False, indent=2) + "\n",
+        )
         raise ValueError(f"Manual queue validation failed with {len(errors)} issue(s)")
     changed: set[str] = set()
     for batch_name, original, target in candidates:
@@ -571,13 +693,17 @@ def merge_manual_queue(queue_path: Path, batch_dir: Path, *, report_path: Path |
         original.pop("manual", None)
         changed.add(batch_name)
     for batch_name in sorted(changed):
-        (batch_dir / batch_name).write_text(
-            json.dumps(loaded[batch_name], ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        _atomic_write_text(
+            loaded_paths[batch_name],
+            json.dumps(loaded[batch_name], ensure_ascii=False, indent=2) + "\n",
         )
     remaining = 0
     for batch_path in sorted(batch_dir.glob("batch_*.json")):
         data = loaded.get(batch_path.name) or json.loads(batch_path.read_text(encoding="utf-8-sig"))
         remaining += sum(item.get("manual") is True for item in data.get("items", []))
     report = {"merged": len(candidates), "changed_batches": sorted(changed), "remaining_manual": remaining, "errors": []}
-    report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    _atomic_write_text(
+        report_path,
+        json.dumps(report, ensure_ascii=False, indent=2) + "\n",
+    )
     return report

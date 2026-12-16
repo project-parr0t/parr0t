@@ -4,20 +4,105 @@ import argparse
 import hashlib
 import io
 import json
+import subprocess
+import sys
 import tempfile
 import unittest
-from pathlib import Path
 from contextlib import redirect_stdout
+from pathlib import Path
 from unittest.mock import patch
 
-from game_l10n.coverage import completion_attestation, save_inventory_attestation, verify_inventory_pair
-from game_l10n.errors import ToolExecutionError
+from game_l10n.control_plane import establish_control_plane_entry
+from game_l10n.coverage import (
+    completion_attestation,
+    save_inventory_attestation,
+    validate_inventory_display_scope,
+    verify_inventory_pair,
+)
+from game_l10n.data_plane_task import prepare_data_plane_task
+from game_l10n.errors import ConfigurationError, ToolExecutionError
+from game_l10n.extractor_preparation import PURPOSE, check_extractor_preparation
 from game_l10n.formats import write_results
 from game_l10n.language_policy import language_binding
 from game_l10n.models import Segment, TranslationResult
+from game_l10n.provider_policy import CONTROL_OBSERVATION_POLICY
 from game_l10n.wolf import cli
 from game_l10n.wolf.batches import import_reviewed_results, prepare_batches
 from game_l10n.wolf.inventory import require_wolf_patch_gate, write_inventory_pair
+from game_l10n.workspace import record_sdk_activation
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _head_commit() -> str:
+    return subprocess.check_output(
+        ["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD"],
+        text=True,
+    ).strip()
+
+
+def _install_ready_extractor_preparation(root: Path, config: dict, activation: dict) -> None:
+    requirements = {
+        "required_capabilities": ["ordered-strings", "unicode"],
+        "required_formats": ["wolf-json-v1"],
+        "source_metadata": {"engine": "wolf", "version": "pro", "format_signatures": ["wolf-json"]},
+    }
+    config["extractor_requirements"] = requirements
+    (root / "game-l10n.json").write_text(json.dumps(config), encoding="utf-8")
+
+    runner = root / "tools" / "prep_check.py"
+    runner.parent.mkdir(parents=True, exist_ok=True)
+    runner.write_text(
+        "import argparse, json\n"
+        "from pathlib import Path\n"
+        "p = argparse.ArgumentParser()\n"
+        "p.add_argument('--preparation-request', required=True)\n"
+        "p.add_argument('--preparation-result', required=True)\n"
+        "a = p.parse_args()\n"
+        "r = json.loads(Path(a.preparation_request).read_text(encoding='utf-8'))\n"
+        "c = r['check']['cases'][0]\n"
+        "Path(c['actual_path']).parent.mkdir(parents=True, exist_ok=True)\n"
+        "Path(c['actual_path']).write_text(Path(c['expected_path']).read_text(encoding='utf-8'), encoding='utf-8')\n"
+        "Path(a.preparation_result).write_text(json.dumps({'schema': 'parr0t.extractor-preparation-check.v1', 'request_id': r['request_id'], 'cases': r['check']['cases']}), encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    fixture_dir = root / "fixtures"
+    fixture_dir.mkdir(exist_ok=True)
+    (fixture_dir / "in.json").write_text('{"text":"ok"}', encoding="utf-8")
+    (fixture_dir / "expected.json").write_text('["ok"]', encoding="utf-8")
+    profile = {
+        "schema": "parr0t.extractor-preparation-profile.v1",
+        **requirements,
+        "extractor_paths": ["tools/prep_check.py"],
+        "checks": [
+            {
+                "id": "wolf-unicode",
+                "format": "wolf-json-v1",
+                "capabilities": ["ordered-strings", "unicode"],
+                "runner": "tools/prep_check.py",
+                "arguments": [],
+                "cases": [
+                    {
+                        "id": "case-1",
+                        "input_path": "fixtures/in.json",
+                        "expected_path": "fixtures/expected.json",
+                        "actual_path": ".game-l10n/preparation-output/actual.json",
+                    }
+                ],
+            }
+        ],
+    }
+    (root / "tools" / "extractor-preparation.json").write_text(json.dumps(profile), encoding="utf-8")
+    establish_control_plane_entry(root)
+    relay = prepare_data_plane_task(
+        root,
+        root / ".game-l10n" / "data-plane" / "extractor_preparation",
+        worker_role="source_probe",
+        purpose=PURPOSE,
+        config=config,
+        sdk_activation=activation,
+    )
+    check_extractor_preparation(root, root / relay["relay_path"])
 
 
 class WolfInventoryTests(unittest.TestCase):
@@ -82,12 +167,39 @@ class WolfInventoryTests(unittest.TestCase):
         independent = root / "inputs" / "wolf-independent.json"
         write_inventory_pair(source, batches, primary, independent)
         inventory = save_inventory_attestation(root, primary, independent)
+        head = _head_commit()
+        target_identity = {"engine": "wolf-rpg", "version": "pro", "branch": "sdk-wolf-rpg-pro"}
         config = {
-            "sdk_root": str(root.parent / "synthetic-sdk"),
+            "sdk_root": str(REPO_ROOT),
+            "game_roots": [str(source)],
+            "provider_preset": "custom",
+            "control_plane": CONTROL_OBSERVATION_POLICY,
             "project": {"source_language": "ja", "target_language": "ko"},
             "failure_queue": {"allow_incomplete_artifact": True},
+            "sdk_selection": {
+                "schema": "parr0t.sdk-selection.v1",
+                "status": "selected",
+                "inventory_fingerprint": "inv-fp",
+                "decision": {
+                    "mode": "extend",
+                    "branch": "sdk-wolf-rpg-pro",
+                    "target": target_identity,
+                    "inventory_fingerprint": "inv-fp",
+                },
+                "candidates": [
+                    {
+                        "branch": "sdk-wolf-rpg-pro",
+                        "commit": head,
+                        "content_fingerprint": "synthetic",
+                    }
+                ],
+                "evaluations": {"sdk-wolf-rpg-pro": {"result": "usable"}},
+            },
         }
         (root / "game-l10n.json").write_text(json.dumps(config), encoding="utf-8")
+        activation = record_sdk_activation(root, runtime_root=REPO_ROOT)
+        _install_ready_extractor_preparation(root, config, activation)
+
         segments = [
             Segment(row["id"], row["source"], metadata={"blocking_on_failure": True})
             for row in json.loads(primary.read_text(encoding="utf-8"))["segments"]
@@ -116,11 +228,14 @@ class WolfInventoryTests(unittest.TestCase):
         )
         (root / ".game-l10n" / "failure-queue.json").write_text(
             json.dumps({
-                "schema": "parr0t.failure-queue.v1",
+                "schema": "parr0t.failure-queue.v2",
                 "inventory_fingerprint": inventory["primary_fingerprint"],
                 "blocking_count": len(segments),
-                "entries": [
-                    {"target_id": segment.id, "blocking": True} for segment in segments
+                "pending_count": 0,
+                "entries": [],
+                "terminal_entries": [
+                    {"target_id": segment.id, "blocking": True, "resolution": "source_preserved"}
+                    for segment in segments
                 ],
             }),
             encoding="utf-8",
@@ -160,6 +275,8 @@ class WolfInventoryTests(unittest.TestCase):
             save_inventory_attestation(root, primary, independent)
 
             inventory = json.loads(primary.read_text(encoding="utf-8"))
+            validate_inventory_display_scope(inventory, required=True, required_text_source=True)
+            self.assertEqual(inventory["coverage"]["text_source"]["route"], "display_extraction")
             reviewed = root / "reviewed.json"
             reviewed.write_text(
                 json.dumps(
@@ -284,16 +401,25 @@ class WolfInventoryTests(unittest.TestCase):
             applied = self._consume(root, "apply_batches")
             self.assertEqual(applied["applied_occurrences"], 3)
             self.assertEqual(applied["errors"], [])
+
+            def fake_pack(cmd, built, archive, out_dir):
+                out_dir.mkdir(parents=True, exist_ok=True)
+                dest = out_dir / "BasicData.wolf"
+                dest.write_bytes(b"packed")
+                return [dest]
+
             # Only the external-tool boundary is replaced; no packer executes.
             with (
                 patch.object(cli, "_tool_command", return_value=["synthetic-packer"]),
-                patch.object(cli, "pack_pro_archives", return_value=[]) as packer,
+                patch.object(cli, "pack_pro_archives", side_effect=fake_pack) as packer,
             ):
                 self._consume(root, "pack_pro")
                 packer.assert_called_once_with(
                     ["synthetic-packer"], root / "built-data", root / "Game.wolf",
                     root / "replacement-archives",
                 )
+            tool_state = json.loads((root / ".game-l10n" / "tool-state.json").read_text(encoding="utf-8"))
+            self.assertEqual(tool_state["pack"]["output_path"], str((root / "replacement-archives").resolve()))
 
             self.assertFalse(completion["target_completion"])
             self.assertFalse(completion["static_completion"])
@@ -376,21 +502,85 @@ class WolfInventoryTests(unittest.TestCase):
                         root, root / "inputs" / "wolf-primary.json", result_path=reviewed
                     )
 
-    def test_queue_zero_and_missing_queue_need_no_incomplete_authorization(self) -> None:
+    def test_queue_zero_and_missing_queue_still_enforce_completion_and_language_policy(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             self._incomplete_workspace(root)
-            (root / ".game-l10n" / "completion-attestation.json").unlink()
-            (root / "game-l10n.json").unlink()
+            config = json.loads((root / "game-l10n.json").read_text(encoding="utf-8"))
+            primary = root / "inputs" / "wolf-primary.json"
+            inv = json.loads(primary.read_text(encoding="utf-8"))
+            inv_state = json.loads((root / ".game-l10n" / "inventory-attestation.json").read_text(encoding="utf-8"))
+            segments = [Segment(row["id"], row["source"]) for row in inv["segments"]]
+            complete_rows = [
+                TranslationResult(
+                    segment_id=s.id,
+                    source=s.source,
+                    text="\ud55c\uad6d\uc5b4",
+                    status="reviewed",
+                )
+                for s in segments
+            ]
+            reviewed = root / "reviewed.json"
+            write_results(reviewed, complete_rows)
+            completion = completion_attestation(
+                segments, complete_rows, inventory_segments=segments, inventory=inv_state,
+                runtime={}, review_required=False, target_language="ko",
+                language_binding=language_binding(root, config),
+            )
+            completion["result_artifact"] = {
+                "path": str(reviewed.resolve()),
+                "size": reviewed.stat().st_size,
+                "sha256": hashlib.sha256(reviewed.read_bytes()).hexdigest(),
+            }
+            comp_path = root / ".game-l10n" / "completion-attestation.json"
+            comp_path.write_text(json.dumps(completion), encoding="utf-8")
+
             queue_path = root / ".game-l10n" / "failure-queue.json"
             queue = json.loads(queue_path.read_text(encoding="utf-8"))
             queue["blocking_count"] = 0
             queue["entries"] = []
+            queue["terminal_entries"] = []
             queue_path.write_text(json.dumps(queue), encoding="utf-8")
-            primary = root / "inputs" / "wolf-primary.json"
             self.assertTrue(require_wolf_patch_gate(root, primary)["static_complete"])
             queue_path.unlink()
             self.assertTrue(require_wolf_patch_gate(root, primary)["static_complete"])
+
+            # Removing completion-attestation.json must NOT bypass checks when queue is absent.
+            comp_path.unlink()
+            with self.assertRaises(ToolExecutionError):
+                require_wolf_patch_gate(root, primary)
+
+    def test_workspace_enforces_sdk_activation_and_extractor_preparation(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self._incomplete_workspace(root)
+            (root / ".game-l10n" / "sdk-activation.json").unlink()
+            with self.assertRaises(ConfigurationError):
+                self._consume(root, "import_reviewed")
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self._incomplete_workspace(root)
+            (root / ".game-l10n" / "extractor-preparation.json").unlink()
+            with self.assertRaises(ConfigurationError):
+                self._consume(root, "import_reviewed")
+
+    def test_legacy_v1_batch_without_display_scope_evidence_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = self._source_tree(root)
+            batches = root / "batches"
+            prepare_batches(source, batches)
+            batch_path = batches / "batch_0001.json"
+            data = json.loads(batch_path.read_text(encoding="utf-8"))
+            data["format"] = "wolf-rpg-agent-batch-v1"
+            for item in data["items"]:
+                item.pop("metadata", None)
+            batch_path.write_text(json.dumps(data), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "lacks display_scope_evidence"):
+                write_inventory_pair(
+                    source, batches, root / "primary.json", root / "independent.json"
+                )
 
 
 if __name__ == "__main__":

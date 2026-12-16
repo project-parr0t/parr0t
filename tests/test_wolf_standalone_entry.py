@@ -10,4 +10,5 @@ class StandaloneEntryTests(unittest.TestCase):
         environment["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src") + os.pathsep + environment.get("PYTHONPATH", "")
         result = subprocess.run([sys.executable, "-m", "game_l10n.wolf", "--help"], env=environment, text=True, capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("usage:", result.stdout)
+        self.assertIn("usage: python -m game_l10n.wolf ", result.stdout)
+        self.assertNotIn("wolf wolf", result.stdout)
