@@ -1181,7 +1181,7 @@ def _read_adapter_ledger(bundle: Path, manifest: dict[str, Any]) -> dict[str, An
         return None
     try:
         state = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(state, dict) or set(state) - {"translation_continuation"} != {
+        if not isinstance(state, dict) or set(state) - {"translation_continuation", "auth_blocked_routes"} != {
             "schema", "exchange_id", "request_sha256", "route_plan", "plan_sha256",
             "inherited_outcomes", "next_event", "events", "active_event",
         }:
@@ -1193,6 +1193,12 @@ def _read_adapter_ledger(bundle: Path, manifest: dict[str, Any]) -> dict[str, An
             raise ValueError
         models = {item["provider"]: item["model"] for item in plan}
         if len(models) != len(plan) or _validated_route_plan(models) != plan:
+            raise ValueError
+        blocked_routes = state.get("auth_blocked_routes")
+        if blocked_routes is not None and (
+            not isinstance(blocked_routes, list)
+            or any(not isinstance(route_name, str) or route_name not in models for route_name in blocked_routes)
+        ):
             raise ValueError
         if state.get("translation_continuation") is not None:
             _validated_translation_continuation(state["translation_continuation"])
@@ -1296,7 +1302,11 @@ def _bind_adapter_plan(
 
 
 def _validate_adapter_outcome(
-    row: dict[str, Any], state: dict[str, Any], *, success: bool,
+    row: dict[str, Any],
+    state: dict[str, Any],
+    *,
+    success: bool,
+    auth_blocked_routes: set[str] | frozenset[str] = frozenset(),
 ) -> None:
     kind = "success" if success else "failure"
     locked = state["inherited_outcomes"][kind].get(row["target_id"])
@@ -1309,6 +1319,13 @@ def _validate_adapter_outcome(
     lineage = row.get("attempt_lineage")
     if not isinstance(lineage, list):
         raise TranslationExchangeError("E_FALLBACK_ADAPTER_RESULT_BINDING_INVALID")
+    if not isinstance(row, dict):
+        pass
+    effective_blocked: set[str] | frozenset[str] = (
+        set(state.get("auth_blocked_routes") or ())
+        if auth_blocked_routes is None
+        else set(auth_blocked_routes) | set(state.get("auth_blocked_routes") or ())
+    )
     position = -1
     order = {item["provider"]: index for index, item in enumerate(state["route_plan"])}
     for item in lineage:
@@ -1330,7 +1347,13 @@ def _validate_adapter_outcome(
             or item.get("retryable") is not None and type(item["retryable"]) is not bool
             or not isinstance(item.get("provider_fingerprint", ""), str)
             or order[item["provider"]] < position
-            or order[item["provider"]] > position + 1
+            or (
+                order[item["provider"]] > position + 1
+                and any(
+                    state["route_plan"][skipped_idx]["provider"] not in effective_blocked
+                    for skipped_idx in range(position + 1, order[item["provider"]])
+                )
+            )
         ):
             raise TranslationExchangeError("E_FALLBACK_ADAPTER_RESULT_BINDING_INVALID")
         position = order[item["provider"]]
@@ -1359,7 +1382,11 @@ def _validate_adapter_outcome(
 
 
 def _result_adapter_binding(
-    result: TranslationResult, state: dict[str, Any], *, success: bool,
+    result: TranslationResult,
+    state: dict[str, Any],
+    *,
+    success: bool,
+    auth_blocked_routes: set[str] | frozenset[str] = frozenset(),
 ) -> tuple[str, str, list[dict[str, Any]]]:
     lineage = []
     for record in result.attempts:
@@ -1384,7 +1411,9 @@ def _result_adapter_binding(
         "failure_code": next((record.issue_code for record in reversed(result.attempts)
                               if record.issue_code in FAILURE_CODES), ""),
     }
-    _validate_adapter_outcome(probe, state, success=success)
+    _validate_adapter_outcome(
+        probe, state, success=success, auth_blocked_routes=auth_blocked_routes,
+    )
     return actual_route, actual_model, lineage
 
 
@@ -1445,6 +1474,13 @@ def seal_translation_exchange(work_dir: Path, bundle: Path, *, write_outputs: bo
         allowed_keys={"target_id", "status", "failure_code", "route", "attempt", "source_sha256", "context_sha256", "retryable"},
         optional_keys={"model", "attempt_lineage"},
     )
+    auth_blocked_routes: set[str] = set((adapter_ledger or {}).get("auth_blocked_routes") or ())
+    for row in [*success_rows, *failure_rows]:
+        if row.get("failure_code") == FailureCode.AUTHENTICATION_ERROR.value and isinstance(row.get("route"), str):
+            auth_blocked_routes.add(row["route"])
+        for item in row.get("attempt_lineage") or ():
+            if isinstance(item, dict) and item.get("issue_code") == FailureCode.AUTHENTICATION_ERROR.value and isinstance(item.get("provider"), str):
+                auth_blocked_routes.add(item["provider"])
     resolved: set[str] = set()
     for row in success_rows:
         target_id = row["target_id"]
@@ -1463,7 +1499,9 @@ def seal_translation_exchange(work_dir: Path, bundle: Path, *, write_outputs: bo
         if row["source_sha256"] != request["source_sha256"] or row["context_sha256"] != request["context_sha256"]:
             raise TranslationExchangeError("Success row is not bound to the current source and context")
         if adapter_ledger is not None:
-            _validate_adapter_outcome(row, adapter_ledger, success=True)
+            _validate_adapter_outcome(
+                row, adapter_ledger, success=True, auth_blocked_routes=auth_blocked_routes,
+            )
         policy = manifest.get("content_source_policy")
         provenance = row.get("content_provenance")
         if policy is not None:
@@ -1503,7 +1541,9 @@ def seal_translation_exchange(work_dir: Path, bundle: Path, *, write_outputs: bo
         if row["source_sha256"] != request["source_sha256"] or row["context_sha256"] != request["context_sha256"]:
             raise TranslationExchangeError("Failure row is not bound to the current source and context")
         if adapter_ledger is not None:
-            _validate_adapter_outcome(row, adapter_ledger, success=False)
+            _validate_adapter_outcome(
+                row, adapter_ledger, success=False, auth_blocked_routes=auth_blocked_routes,
+            )
         resolved.add(target_id)
 
     pending = len(requests) - len(resolved)
@@ -1722,6 +1762,15 @@ def process_translation_exchange(
         ) for row in failure_rows
     )
     success_ids = {row["target_id"] for row in success_rows}
+    auth_blocked_routes: set[str] = set(
+        (adapter_ledger or {}).get("auth_blocked_routes") or ()
+    )
+    for row in prior_failures.values():
+        if row.get("failure_code") == FailureCode.AUTHENTICATION_ERROR.value and isinstance(row.get("route"), str):
+            auth_blocked_routes.add(row["route"])
+        for item in row.get("attempt_lineage") or ():
+            if isinstance(item, dict) and item.get("issue_code") == FailureCode.AUTHENTICATION_ERROR.value and isinstance(item.get("provider"), str):
+                auth_blocked_routes.add(item["provider"])
     pending_rows = [
         row
         for row in request_rows
@@ -1859,6 +1908,10 @@ def process_translation_exchange(
         validated: dict[str, tuple[bool, str, str, list[dict[str, Any]], dict[str, Any] | None]] = {}
         wave_errors: list[TranslationExchangeError] = []
         for result in results:
+            for record in result.attempts:
+                if record.issue_code == FailureCode.AUTHENTICATION_ERROR.value and record.provider:
+                    auth_blocked_routes.add(record.provider)
+        for result in results:
             try:
                 valid = result.status in {"translated", "reviewed", "accepted_unreviewed"} and _valid_success_text(
                     requests_by_id[result.segment_id], result.text
@@ -1871,7 +1924,16 @@ def process_translation_exchange(
                     # its previous failure row, or leave it unstarted.
                     authentication_unstarted += 1
                     continue
-                binding = _result_adapter_binding(result, adapter_ledger, success=valid) if adapter_ledger is not None else (route, model, [])
+                binding = (
+                    _result_adapter_binding(
+                        result,
+                        adapter_ledger,
+                        success=valid,
+                        auth_blocked_routes=auth_blocked_routes,
+                    )
+                    if adapter_ledger is not None
+                    else (route, model, [])
+                )
                 actual_route, actual_model, lineage = binding
                 if resuming and result.segment_id in prior_failures:
                     original = [
@@ -1993,6 +2055,11 @@ def process_translation_exchange(
                 (result.segment_id, _sha256(_canonical(success_by_id[result.segment_id])))
                 for result in results if result.segment_id in success_by_id
             )
+            if auth_blocked_routes:
+                plan_routes = {item["provider"] for item in adapter_ledger["route_plan"]}
+                blocked_in_plan = sorted(auth_blocked_routes & plan_routes)
+                if blocked_in_plan:
+                    adapter_ledger["auth_blocked_routes"] = blocked_in_plan
             _atomic_json(bundle / ADAPTER_LEDGER_NAME, adapter_ledger)
         if wave_errors:
             raise wave_errors[0]

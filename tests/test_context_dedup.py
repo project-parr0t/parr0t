@@ -475,6 +475,11 @@ class ContextDedupTests(unittest.TestCase):
         plan_zero = build_context_dedup_plan([c1, c2, db1, db2], window=0)
         self.assertEqual(plan_zero["deduplicated_records"], 0)
 
+        no_scene = Segment("ns1", "SYNTHETIC CHOICE", speaker="", scene="", metadata={"kind": "choice", "file": "M1.json"})
+        has_scene = Segment("hs1", "SYNTHETIC CHOICE", speaker="", scene="Map099", metadata={"kind": "choice", "file": "M2.json"})
+        scene_plan = build_context_dedup_plan([no_scene, has_scene], window=2)
+        self.assertEqual(scene_plan["deduplicated_records"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1416,6 +1416,83 @@ class NeonHostTests(unittest.TestCase):
         self.assertEqual(_structural_equiv_key(db1, "translation"), _structural_equiv_key(db2, "translation"))
         self.assertNotEqual(_structural_equiv_key(db1, "translation"), _structural_equiv_key(db_desc, "translation"))
 
+    def test_confirmation_isolation_span_validation_and_failed_context_slot_exit(self) -> None:
+        from game_l10n.native_host import NEON_OPENCODEX_PROTOCOL, configure_native_host
+        from game_l10n.neon_host import (
+            OpenCodexNativeHost,
+            _is_confirmation_batch,
+            _structural_equiv_key,
+        )
+
+        r_gen1 = {
+            "target_id": "t1",
+            "segment": {"id": "t1", "source": "SYNTHETIC", "scene": "SceneA", "metadata": {"_parr0t_candidate": {"text": "CAND", "generation": 1}}},
+        }
+        r_gen2 = {
+            "target_id": "t2",
+            "segment": {"id": "t2", "source": "SYNTHETIC", "scene": "SceneA", "metadata": {"_parr0t_candidate": {"text": "CAND", "generation": 2}}},
+        }
+        r_scene_b = {
+            "target_id": "t3",
+            "segment": {"id": "t3", "source": "SYNTHETIC", "scene": "SceneB", "metadata": {"_parr0t_candidate": {"text": "CAND", "generation": 1}}},
+        }
+        self.assertFalse(_is_confirmation_batch("review", [r_gen1, r_gen2]))
+        self.assertTrue(_is_confirmation_batch("review", [r_gen2]))
+        self.assertNotEqual(_structural_equiv_key(r_gen1, "review"), _structural_equiv_key(r_gen2, "review"))
+        self.assertNotEqual(_structural_equiv_key(r_gen1, "translation"), _structural_equiv_key(r_scene_b, "translation"))
+
+        profile = configure_native_host(self.workspace, "neon-fix", self.endpoint, protocol=NEON_OPENCODEX_PROTOCOL, max_workers=2)
+        host = OpenCodexNativeHost(self.workspace, json.loads((self.workspace / profile["profile"]).read_text(encoding="utf-8")))
+        converted = host._convert_batch_rows(
+            [r_gen1],
+            {
+                "rows": [
+                    {
+                        "target_id": "t1",
+                        "verdict": "rewrite",
+                        "issues": ["fluency"],
+                        "findings": [{"issue": "fluency", "candidate_span": "ABSENT_SPAN", "instruction": "Fix wording."}],
+                    }
+                ]
+            },
+            pass_kind="review",
+            findings_required=True,
+            provider="native-strong-review",
+            exact_model="synthetic/m",
+        )
+        self.assertEqual(converted, {})
+
+        task_path = self.workspace / ".game-l10n" / "data-plane" / "context_analyzer" / "task.json"
+        task_path.parent.mkdir(parents=True, exist_ok=True)
+        task_path.write_text(json.dumps({"worker_role": "context_analyzer", "task_id": "t-fail"}), encoding="utf-8")
+
+        def fail_slot(self_host, task_item, *args, **kwargs):
+            return (
+                {
+                    "task_key": task_item["task_key"],
+                    "worker_id": "neon-ctx-fail",
+                    "model": "opencodex/gpt-6-luna:high",
+                    "observed_model": "opencodex/gpt-6-luna:high",
+                    "status": "failed",
+                },
+                0,
+                0.0,
+            )
+
+        with patch.object(OpenCodexNativeHost, "_run_context_slot", new=fail_slot):
+            reply = host.wave(
+                "req-fail-ctx-1",
+                {
+                    "model": "opencodex/gpt-6-luna:high",
+                    "tasks": [
+                        {"task_key": "worker-1", "task": ".game-l10n/data-plane/context_analyzer/task.json", "slot": 1, "finalizer": False},
+                    ],
+                },
+                reconcile=False,
+            )
+        self.assertEqual(reply["status"], "completed")
+        self.assertEqual(reply["workers"][0]["status"], "failed")
+
 
 if __name__ == "__main__":
     unittest.main()

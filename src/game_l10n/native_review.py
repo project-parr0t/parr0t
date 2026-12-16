@@ -1833,6 +1833,9 @@ def _propagate_approved_by_source(
     unambig_sp = {k: max(v, key=_approved_conflict_rank) for k, v in by_sp.items() if len({r.text for r in v}) == 1}
     unambig_file = {k: max(v, key=_approved_conflict_rank) for k, v in by_file.items() if len({r.text for r in v}) == 1}
 
+    has_target_scoped_glossary = any(
+        getattr(entry, "target_ids", ()) for entry in (integrity.get("glossary") or ())
+    )
     validation_cache: dict[tuple[Any, ...], bool] = {}
     origin_fingerprints: dict[str, str] = {}
     source_sha_cache: dict[str, str] = {}
@@ -1864,11 +1867,22 @@ def _propagate_approved_by_source(
                     or best_by_src[segment.source])
         if seed is None or not seed.text.strip() or seed.text == segment.source:
             continue
+        src_auth = meta.get("source_language_authority")
+        loc_auth = meta.get("localization_authority")
         cache_key = (
             segment.source,
             seed.text,
             meta.get("text_type"),
             tuple(meta.get("terminology_concept_ids") or ()),
+            meta.get("ui_max_chars"),
+            meta.get("ui_slot_role"),
+            meta.get("ui_fixed_target_prefix"),
+            meta.get("ui_fixed_target_suffix"),
+            meta.get("target_language_exception"),
+            meta.get("target_language_exception_evidence_sha256"),
+            stable_hash(src_auth) if "source_language_authority" in meta else None,
+            stable_hash(loc_auth) if "localization_authority" in meta else None,
+            segment.id if has_target_scoped_glossary else None,
         )
         valid = validation_cache.get(cache_key)
         if valid is None:
@@ -2460,7 +2474,7 @@ def _delivery_native_checkpoints(work_dir, issues):
     paths = [*(work_dir / ".game-l10n/native/relay").glob("*-wave-*.json"),
              *(work_dir / ".game-l10n/native/review-splits").glob("*/chain.json")]
     for path in paths:
-        if path.name.endswith(("-receipt.json", "-launch.json")):
+        if path.name.endswith(("-receipt.json", "-launch.json", "-worker-contract.json")):
             continue
         try:
             if path.resolve() != path:
@@ -3826,7 +3840,8 @@ def _pending_segment(segment: Segment, result: TranslationResult) -> Segment:
         "errors": result.errors,
         "metadata": {key: result.metadata[key] for key in (
             "review_tier", "review_category", "strong_review_reasons", "rewrite_issues", "rewrite_findings",
-            "target_language_risk", _SAME_MODEL_FALLBACK, _JAPANESE_REOPEN, _PACKAGED_DRAFT_REVIEW,
+            "target_language_risk", "native_confirmation_pending", _SAME_MODEL_FALLBACK,
+            _JAPANESE_REOPEN, _PACKAGED_DRAFT_REVIEW,
             _LANGUAGE_REPAIR, _HELD_APPROVAL_CONFIRMATION,
         ) if key in result.metadata},
     }

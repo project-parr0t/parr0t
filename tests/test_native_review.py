@@ -3164,3 +3164,64 @@ class NativeReviewTests(unittest.TestCase):
             route_models={primary: models[primary]},
         )
         self.assertEqual([s.id for s in single_route.get(primary, [])], ["refused-rw"])
+
+    def test_propagate_approved_by_source_checks_per_target_ui_constraints_and_pending_confirmation(self):
+        from hashlib import sha256
+        from game_l10n.models import Segment, TranslationResult
+        from game_l10n.native_review import _pending_segment, _propagate_approved_by_source
+        from game_l10n.store import stable_hash
+
+        src = "OK"
+        src_sha = sha256(src.encode("utf-8")).hexdigest()
+        seed_seg = Segment(
+            "seed",
+            src,
+            metadata={
+                "display_binding_id": "seed",
+                "storage_role": "display_value",
+                "display_scope_evidence": {"kind": "positive_display_binding", "source_sha256": src_sha},
+            },
+        )
+        unconstrained = Segment(
+            "u1",
+            src,
+            metadata={
+                "display_binding_id": "u1",
+                "storage_role": "display_value",
+                "display_scope_evidence": {"kind": "positive_display_binding", "source_sha256": src_sha},
+            },
+        )
+        tight = Segment(
+            "u2",
+            src,
+            metadata={
+                "display_binding_id": "u2",
+                "storage_role": "display_value",
+                "ui_max_chars": 2,
+                "display_scope_evidence": {"kind": "positive_display_binding", "source_sha256": src_sha},
+            },
+        )
+        seed_res = TranslationResult(
+            "seed",
+            src,
+            "\ud655\uc778\ud569\ub2c8\ub2e4",
+            "reviewed",
+            candidate_generation=2,
+            candidate_digest=stable_hash("\ud655\uc778\ud569\ub2c8\ub2e4"),
+        )
+        propagated = _propagate_approved_by_source(
+            {"seed": seed_seg, "u1": unconstrained, "u2": tight},
+            {"seed": seed_res},
+            set(),
+            engine_controls=None,
+            target_language="ko",
+            integrity={"glossary": [], "extra_patterns": [], "max_length_ratio": 4.0},
+        )
+        self.assertIn("u1", propagated)
+        self.assertNotIn("u2", propagated)
+
+        seed_res.metadata["native_confirmation_pending"] = True
+        pending_seg = _pending_segment(unconstrained, seed_res)
+        self.assertTrue(
+            pending_seg.metadata["_parr0t_review_state"]["metadata"].get("native_confirmation_pending")
+        )

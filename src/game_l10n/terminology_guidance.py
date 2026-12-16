@@ -275,6 +275,31 @@ def load_rewrite_finding_filters(work_dir: Path) -> dict[str, dict[str, Any]]:
     return filters if isinstance(filters, dict) else {}
 
 
+def matching_rewrite_finding_filter(filt: Any, candidate_meta: Any) -> dict[str, Any] | None:
+    """Return compact rewrite filter only if its candidate generation/digest match the current candidate."""
+    if not isinstance(filt, dict) or filt.get("filter_verdict") not in {
+        "partial_filter_valid_only",
+        "false_rewrite_keep_candidate",
+    }:
+        return None
+    filt_gen = filt.get("candidate_generation")
+    filt_dig = filt.get("candidate_digest")
+    if filt_gen is not None or filt_dig:
+        if not isinstance(candidate_meta, dict):
+            return None
+        if filt_gen is not None and candidate_meta.get("generation") != filt_gen:
+            return None
+        if filt_dig and str(candidate_meta.get("digest") or "") != str(filt_dig):
+            return None
+    return {
+        "filter_verdict": filt["filter_verdict"],
+        "keep_valid_findings": filt.get("keep_valid_findings") or [],
+        "drop_ungrounded_findings": filt.get("drop_ungrounded_findings") or [],
+        "drop_reasons": filt.get("drop_reasons") or [],
+        "guidance_note_ko": filt.get("guidance_note_ko") or "",
+    }
+
+
 def match_guidance_for_segment(
     segment: Segment,
     *,
@@ -1639,18 +1664,12 @@ def build_subagent_worker_contract(
             if matched:
                 entry_g.update(matched)
             if pass_kind == "rewrite":
-                filt = rw_filters.get(row["target_id"])
-                if isinstance(filt, dict) and filt.get("filter_verdict") in {
-                    "partial_filter_valid_only",
-                    "false_rewrite_keep_candidate",
-                }:
-                    entry_g["rewrite_guidance_filter"] = {
-                        "filter_verdict": filt["filter_verdict"],
-                        "keep_valid_findings": filt.get("keep_valid_findings") or [],
-                        "drop_ungrounded_findings": filt.get("drop_ungrounded_findings") or [],
-                        "drop_reasons": filt.get("drop_reasons") or [],
-                        "guidance_note_ko": filt.get("guidance_note_ko") or "",
-                    }
+                matched_filt = matching_rewrite_finding_filter(
+                    rw_filters.get(row["target_id"]),
+                    seg.metadata.get("_parr0t_candidate"),
+                )
+                if matched_filt is not None:
+                    entry_g["rewrite_guidance_filter"] = matched_filt
             if entry_g:
                 task_map[row["target_id"]] = entry_g
         if task_map:

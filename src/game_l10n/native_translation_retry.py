@@ -934,7 +934,9 @@ def load_native_translation_retry_cohort_successes(
             elif kind in {"approved_route_extension", "worker_output_contract_repair", "worker_output_shard_repair"}:
                 fields.add("target_ids")
                 targets = event.get("target_ids")
-                if kind == "worker_output_shard_repair":
+                if kind == "worker_output_shard_repair" or (
+                    kind == "worker_output_contract_repair" and "max_records" in event
+                ):
                     fields.add("max_records")
                     if type(event.get("max_records")) is not int or event["max_records"] < 1:
                         raise NativeTranslationRetryError("Native retry historical shard bound is invalid")

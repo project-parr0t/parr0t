@@ -359,6 +359,11 @@ export default function createNativeRelayLifecycle({ workspace, relayPath, execu
         mkdirSync(path.dirname(plan.file), { recursive: true });
         try {
           const prior = readFileSync(plan.file);
+          const priorRecord = JSON.parse(prior.toString("utf8"));
+          requireRecord(priorRecord, bound, plan.task);
+          if (priorRecord.state !== "failed" || priorRecord.worker_id !== null) {
+            throw new Error("worker binding already admitted; never replay it");
+          }
           renameSync(plan.file, `${plan.file}.failed-${sha256(prior)}`);
         } catch (error) { if (error.code !== "ENOENT") throw error; }
         writeFileSync(plan.file, JSON.stringify({ schema: SCHEMA, relay_sha256: bound.fingerprint,

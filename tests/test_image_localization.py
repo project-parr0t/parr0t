@@ -618,6 +618,22 @@ class ImageLocalizationTests(unittest.TestCase):
                     changed.write_bytes(original)
                 self.assertEqual(public_image_localization_state(work)["status"], "localization_required")
 
+    def test_corrupt_or_nondict_scope_and_attestation_do_not_crash(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            work, _, _ = self._fixture(Path(directory))
+            record_image_localization_policy(work, requested=True, user_requested=True)
+            scope_path = work / ".game-l10n/image-ui-scope-attestation.json"
+            scope_path.parent.mkdir(parents=True, exist_ok=True)
+            scope_path.write_text("[]", encoding="utf-8")
+            self.assertEqual(public_image_localization_state(work)["status"], "scope_required")
+            scope_path.write_bytes(b"\xff\xfe\xfd")
+            self.assertEqual(public_image_localization_state(work)["status"], "scope_required")
+
+    def test_cli_imports_image_cohort_revision_purpose(self) -> None:
+        from game_l10n import cli, data_plane_task
+
+        self.assertEqual(cli.IMAGE_COHORT_REVISION_PURPOSE, data_plane_task.IMAGE_COHORT_REVISION_PURPOSE)
+
 
 if __name__ == "__main__":
     unittest.main()
