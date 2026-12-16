@@ -26,6 +26,7 @@ const LOCAL_TOOLS = new Set(["read", "write", "edit", "grep", "glob", "lsp", "as
 const EXEC_VERBS = {
   "record-native-launch": { values: ["--workspace", "--relay", "--event", "--task", "--worker-id", "--model", "--observed-model", "--failure-code"], flags: [] },
   "record-data-plane-relay-event": { values: ["--workspace", "--relay", "--event", "--slot"], flags: [] },
+  "record-data-plane-failure": { values: ["--workspace", "--relay", "--failure-code"], flags: [] },
   "seal-data-plane-task": { values: ["--workspace", "--relay"], flags: ["--worker-ended"] },
   "seal-native-wave-relay": { values: ["--workspace", "--dispatch", "--ended-task"], flags: ["--relay-ended"] },
 };
@@ -278,6 +279,7 @@ function semanticReadTarget(value, cwd, workspace, relay) {
     }
     for (const binding of relay.metadata.task_bindings) {
       if (typeof binding.task === "string") exact.push(resolvedLocal(binding.task, workspace));
+      if (typeof binding.worker_view?.file === "string") exact.push(resolvedLocal(binding.worker_view.file, workspace));
     }
   } else {
     for (const [key, artifact] of Object.entries(relay.privateContract)) {
@@ -584,13 +586,18 @@ export default function isolationGuard(pi) {
     try {
       const bound = relayFromPrompt(`PARR0T_OMP_RELAY=${relay.path}`, workspace);
       if (ctx.agent.depth === 1) {
-        return path.relative(workspace, bound.native
-          ? bound.path.replace(/\.json$/, "-receipt.json")
-          : path.join(path.dirname(bound.path), "receipt.json")).split(path.sep).join("/");
+        if (bound.native) {
+          return path.relative(workspace, bound.path.replace(/\.json$/, "-receipt.json")).split(path.sep).join("/");
+        }
+        const relayDir = path.dirname(bound.path);
+        const stageDir = path.basename(path.dirname(relayDir)) === "launch-revisions"
+          ? path.dirname(path.dirname(relayDir))
+          : relayDir;
+        return path.relative(workspace, path.join(stageDir, "receipt.json")).split(path.sep).join("/");
       }
       if (bound.native) return "worker_ended";
       const envelope = bound.metadata.expected_envelope;
-      if (typeof envelope !== "string" || !/^(?:[A-Za-z0-9._-]+\/)*control-envelope\.g\d+\.attempt-\d+\.json$/.test(envelope)
+      if (typeof envelope !== "string" || !/^(?:[A-Za-z0-9._-]+\/)*control-envelope\.g\d+\.attempt-\d+(?:\.revision-\d+)?\.json$/.test(envelope)
           || path.dirname(resolvedLocal(envelope, workspace)) !== path.dirname(bound.path)) return "E_NATIVE_MESSAGE_ISOLATION_REQUIRED";
       return envelope;
     } catch { return "E_NATIVE_MESSAGE_ISOLATION_REQUIRED"; }

@@ -365,7 +365,7 @@ def native_resume_status(work_dir: Path, *, manifest_path: Path | None = None) -
                 )
         if relay_dir.exists():
             for path in sorted(relay_dir.iterdir()):
-                if not path.match("*-wave-*.json") or path.name.endswith(("-receipt.json", "-launch.json")):
+                if not path.match("*-wave-*.json") or path.name.endswith(("-receipt.json", "-launch.json", "-worker-contract.json")):
                     continue
                 if selected_prefixes is not None and path.name.split("-wave-", 1)[0] not in selected_prefixes:
                     continue

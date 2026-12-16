@@ -67,7 +67,7 @@ def content_violations(relative: Path, text: str) -> list[str]:
 
 def tracked_files() -> list[Path]:
     completed = subprocess.run(
-        ["git", "ls-files", "-co", "--exclude-standard"],
+        ["git", "ls-files", "-co", "--exclude-standard", "-z"],
         cwd=ROOT,
         text=True,
         encoding="utf-8",
@@ -75,7 +75,7 @@ def tracked_files() -> list[Path]:
         shell=False,
     )
     if completed.returncode == 0:
-        return [ROOT / line for line in completed.stdout.splitlines() if line]
+        return [ROOT / line for line in completed.stdout.split("\0") if line]
     return [path for path in ROOT.rglob("*") if path.is_file() and ".git" not in path.parts]
 
 

@@ -160,7 +160,7 @@ CONFIG_TEMPLATE: dict[str, Any] = {
         "native_shard_policy_version": 5,
         "native_shard_records": 64,
         "native_shard_min_records": 8,
-        "native_shard_material_tokens": 8000,
+        "native_shard_material_tokens": 24_000,
         "native_review_shard_records": 256,
         "native_review_shard_min_records": 64,
         "native_review_shard_material_tokens": 65_536,
@@ -1721,10 +1721,17 @@ def verify_sdk_promotion_commit(
         changed_paths = sorted(set(git(
             "diff-tree", "--no-commit-id", "--name-only", "--no-renames", "-z", "-r", resolved,
         ).split("\0")) - {""})
+        if not changed_paths:
+            raise ConfigurationError("E_SDK_PROMOTION_COMMIT: promotion commit is empty")
+        branch_diff = set(git(
+            "diff", "--name-only", "--no-renames", "-z", base, resolved, "--",
+        ).split("\0")) - {""}
+        changed_paths = sorted(set(changed_paths) | branch_diff)
     if not changed_paths and not working_tree:
         raise ConfigurationError("E_SDK_PROMOTION_COMMIT: promotion commit is empty")
     main_paths = set(git("ls-tree", "-r", "--name-only", "-z", base).split("\0")) - {""}
-    core_paths = sorted(set(changed_paths) & main_paths)
+    main_paths_folded = {path.casefold() for path in main_paths}
+    core_paths = sorted(path for path in changed_paths if path.casefold() in main_paths_folded)
     if core_paths:
         raise ConfigurationError(
             "E_SDK_PROMOTION_CORE_PATH: promotion changes main-owned paths: "
