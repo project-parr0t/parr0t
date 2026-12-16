@@ -360,6 +360,26 @@ class PanelStreamIsolationAndSseTests(unittest.TestCase):
                     upstream.shutdown()
                     upstream.server_close()
 
+    def test_active_worker_sanitization_and_tail_append_small_limit(self) -> None:
+        from game_l10n.panel_stream import _sanitize_active_worker, _tail_append, write_active_workers_snapshot
+
+        sanitized = _sanitize_active_worker({
+            "worker_id": "w-1",
+            "task_key": "raw prose should be dropped!",
+            "role": "BAD ROLE!",
+            "model": "bad model whitespace",
+            "status": "INVALID STATUS",
+        })
+        self.assertIsNotNone(sanitized)
+        self.assertEqual((sanitized["task_key"], sanitized["role"], sanitized["model"], sanitized["status"]), ("", "worker", "", "running"))
+        self.assertEqual(_tail_append("abcde" * 3, "fghij" * 3, 12), "")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = self._make_workspace(Path(tmp))
+            write_active_workers_snapshot(work, workers=[sanitized], host_max_workers=2, host_id="secret path")
+            saved = json.loads((work / ".game-l10n/native/active-workers.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved["host"], "unknown")
+
 
 if __name__ == "__main__":
     unittest.main()

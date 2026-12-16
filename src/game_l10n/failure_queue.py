@@ -147,6 +147,8 @@ def update_failure_queue(
             entry["continuation_authorized"] = prior.get("continuation_authorized", entry["retryable"])
         _continuation_state(entry, (continuation_status or {}).get(result.segment_id), paused=paused)
         (terminal_entries if terminal else entries).append(entry)
+    if not entries and not terminal_entries:
+        paused = False
     all_entries = [*entries, *terminal_entries]
     state = {
         "schema": FAILURE_QUEUE_SCHEMA,

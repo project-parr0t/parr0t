@@ -563,6 +563,59 @@ class TerminologyGuidanceTests(unittest.TestCase):
         self.assertEqual(loaded["seg-preref"]["filter_verdict"], "refused")
         self.assertEqual(loaded["seg-preref"]["candidate_generation"], 2)
 
+    def test_stale_rewrite_filter_is_ignored_and_subagent_sidecar_keeps_resume_valid(self) -> None:
+        from game_l10n.native_broker import run_native_broker
+        from game_l10n.native_pass import native_control_step, prepare_native_tasks
+        from game_l10n.native_resume import native_resume_status
+        from game_l10n.terminology_guidance import matching_rewrite_finding_filter
+
+        filt = {
+            "filter_verdict": "false_rewrite_keep_candidate",
+            "keep_valid_findings": [],
+            "drop_ungrounded_findings": ["x"],
+            "drop_reasons": ["false"],
+            "guidance_note_ko": "keep",
+            "candidate_generation": 1,
+            "candidate_digest": "d1",
+        }
+        self.assertIsNotNone(matching_rewrite_finding_filter(filt, {"generation": 1, "digest": "d1"}))
+        self.assertIsNone(matching_rewrite_finding_filter(filt, {"generation": 2, "digest": "d2"}))
+
+        configure_native_host(self.workspace, "fixture-host", "http://127.0.0.1:10100")
+        configure_native_runtime(
+            self.workspace,
+            "fixture-host",
+            {},
+            transport="native-host-api",
+            role_models={"translation": "antigravity/neon-subagent"},
+            user_requested_models=True,
+        )
+        seg = Segment(id="sub-1", source="SYNTHETIC")
+        src_file = self.workspace / "sub-src.jsonl"
+        src_file.write_text(json.dumps(asdict(seg)) + "\n", encoding="utf-8")
+        out_dir = self.workspace / "batches/subagent-resume"
+        prepare_native_tasks(
+            self.workspace,
+            src_file,
+            [seg],
+            out_dir,
+            pass_kind="translation",
+            route_binding={"provider": "native-translation", "model": "antigravity/neon-subagent", "attempt": 1},
+        )
+        step = native_control_step(
+            self.workspace,
+            out_dir / "manifest.json",
+            self.workspace / "batches/subagent-resume-results",
+            require_relay_receipt=True,
+            require_runtime=True,
+        )
+        with patch("game_l10n.neon_host.OpenCodexNativeHost.wave", side_effect=AssertionError("must not call OpenCodex")):
+            broker_res = run_native_broker(self.workspace, self.workspace / step["relay"]["dispatch"], poll_seconds=0)
+        self.assertNotIn("relay/", broker_res["worker_contract_path"])
+        self.assertIn("tasks/", broker_res["worker_contract_path"])
+        resume = native_resume_status(self.workspace)
+        self.assertNotEqual(resume["status"], "invalid")
+
 
 if __name__ == "__main__":
     unittest.main()

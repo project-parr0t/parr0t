@@ -1151,5 +1151,59 @@ class TranslationExchangeTests(unittest.TestCase):
                 )
             self.assertFalse((root / "exchange 1").exists())
 
+    def test_multi_route_fallback_allows_skipping_auth_blocked_primary_route(self) -> None:
+        from game_l10n.models import ProjectContext
+        from game_l10n.orchestrator import LocalizationOrchestrator, OrchestratorConfig
+        from game_l10n.providers import ProviderRegistry, ScriptedProvider
+        from game_l10n.errors import ProviderFailure
+
+        def reject(**_):
+            raise ProviderFailure("authentication_error", retryable=False)
+
+        def accept(**_):
+            return {"status": "success", "text": "TARGET_OK"}
+
+        class ModelProvider(ScriptedProvider):
+            def __init__(self, name: str, handler, model_id: str) -> None:
+                super().__init__(name, handler)
+                self._model_id = model_id
+
+            def fingerprint(self):
+                return {**super().fingerprint(), "model": self._model_id}
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            targets = [Segment(f"m-{i}", f"SYNTHETIC_{i}") for i in range(4)]
+            bundle = root / "exchange"
+            prepare_translation_exchange(
+                root, targets, bundle, exchange_id="multi-auth", mode="fallback",
+                source_queue="translation_fallback_pending",
+            )
+            blocked = ModelProvider("r0-blocked", reject, "fixture/blocked")
+            healthy = ModelProvider("r1-healthy", accept, "fixture/healthy")
+            engine = LocalizationOrchestrator(
+                registry=ProviderRegistry({blocked.name: blocked, healthy.name: healthy}),
+                config=OrchestratorConfig(
+                    [blocked.name, healthy.name],
+                    [],
+                    require_review=False,
+                    max_workers=2,
+                    use_style_memory=False,
+                    defer_fallbacks_until_primary_complete=True,
+                ),
+                project=ProjectContext("SYNTHETIC", "ja", "ko"),
+                work_dir=root,
+            )
+            res = process_translation_exchange(
+                root,
+                bundle,
+                engine.translate_many,
+                route=blocked.name,
+                route_models={blocked.name: "fixture/blocked", healthy.name: "fixture/healthy"},
+                wave_size=4,
+            )
+            self.assertEqual(res["success_count"], 4)
+            self.assertEqual(res["failure_count"], 0)
+
 if __name__ == "__main__":
     unittest.main()

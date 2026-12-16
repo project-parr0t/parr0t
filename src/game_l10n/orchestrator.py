@@ -54,7 +54,7 @@ from .review_policy import (
     REVIEW_SETTING_FIELDS, review_call_limit,
     review_worker_limit, validate_review_limits, validate_review_settings,
 )
-from .validators import preflight_constraint_issues, validate_integrity
+from .validators import empty_target_allowed, preflight_constraint_issues, validate_integrity
 
 
 class _ProviderAuthenticationBlocked(Exception):
@@ -343,6 +343,7 @@ class LocalizationOrchestrator:
             self.glossary,
             extra_patterns=self.config.extra_protected_patterns,
             max_length_ratio=self.config.max_length_ratio,
+            default_source_language=self.project.source_language,
         )
         language_risk = target_language_review_reasons(
             candidate, self.project.target_language, segment.metadata
@@ -371,6 +372,7 @@ class LocalizationOrchestrator:
             self.glossary,
             extra_patterns=self.config.extra_protected_patterns,
             max_length_ratio=self.config.max_length_ratio,
+            default_source_language=self.project.source_language,
         ) and not target_language_review_reasons(
             result.text, self.project.target_language, segment.metadata
         )
@@ -885,6 +887,7 @@ class LocalizationOrchestrator:
                 self.glossary,
                 extra_patterns=self.config.extra_protected_patterns,
                 max_length_ratio=self.config.max_length_ratio,
+                default_source_language=self.project.source_language,
             )
             language_risk = target_language_review_reasons(
                 envelope.text, self.project.target_language, segment.metadata
@@ -1194,6 +1197,7 @@ class LocalizationOrchestrator:
                 self.glossary,
                 extra_patterns=self.config.extra_protected_patterns,
                 max_length_ratio=self.config.max_length_ratio,
+                default_source_language=self.project.source_language,
             )
             if not integrity:
                 return rewrite
@@ -1255,6 +1259,7 @@ class LocalizationOrchestrator:
                     self.glossary,
                     extra_patterns=self.config.extra_protected_patterns,
                     max_length_ratio=self.config.max_length_ratio,
+                    default_source_language=self.project.source_language,
                 )
                 if integrity:
                     result.metadata.pop("continuation_review", None)
@@ -1301,7 +1306,8 @@ class LocalizationOrchestrator:
                     raw=verdict.raw,
                 )
             if round_index + 1 >= max_rounds or (
-                limit is not None and len(self._route_attempts(result, provider.name, "review")) >= limit
+                limit is not None
+                and self._semantic_attempts_used(self._route_attempts(result, provider.name, "review")) >= limit
             ):
                 self._record(
                     result,
@@ -1464,7 +1470,7 @@ class LocalizationOrchestrator:
                 candidate,
                 anchors,
             )
-            if review is not None and review.text:
+            if review is not None and review.text is not None and (review.text or empty_target_allowed(segment)):
                 candidate = review.text
                 self._set_candidate(result, candidate)
             if review is None or review.decision in {
@@ -1501,7 +1507,8 @@ class LocalizationOrchestrator:
                     and cached.candidate_digest == stable_hash(cached.text)
                     and not validate_integrity(segment, cached.text, self.glossary,
                         extra_patterns=self.config.extra_protected_patterns,
-                        max_length_ratio=self.config.max_length_ratio)):
+                        max_length_ratio=self.config.max_length_ratio,
+                        default_source_language=self.project.source_language)):
                 pending_result = cached
             if cached is not None and not self._cached_result_is_usable(
                 segment, cached
@@ -1602,6 +1609,7 @@ class LocalizationOrchestrator:
             self.glossary,
             extra_patterns=self.config.extra_protected_patterns,
             max_length_ratio=self.config.max_length_ratio,
+            default_source_language=self.project.source_language,
         )
         if integrity:
             self._record(
@@ -2153,7 +2161,7 @@ class LocalizationOrchestrator:
                     review = self._review_with_refusal_retry(
                         result, reviewer, segment, candidates[index], review_anchors
                     )
-                    if review is not None and review.text:
+                    if review is not None and review.text is not None and (review.text or empty_target_allowed(segment)):
                         candidates[index] = review.text
                         self._set_candidate(result, review.text)
                     if review is None or review.decision in {
@@ -2608,6 +2616,7 @@ class LocalizationOrchestrator:
             segment, result.text, self.glossary,
             extra_patterns=self.config.extra_protected_patterns,
             max_length_ratio=self.config.max_length_ratio,
+            default_source_language=self.project.source_language,
         )
         state = result.metadata.get("continuation_review", {})
         state_bound = (
@@ -2754,6 +2763,7 @@ class LocalizationOrchestrator:
                         segment, result.text, self.glossary,
                         extra_patterns=self.config.extra_protected_patterns,
                         max_length_ratio=self.config.max_length_ratio,
+                        default_source_language=self.project.source_language,
                     )
                     issues = rewrite_issue_codes(
                         state.get("issues", []), integrity=integrity,
@@ -2781,6 +2791,7 @@ class LocalizationOrchestrator:
                                 segment, verdict.text, self.glossary,
                                 extra_patterns=self.config.extra_protected_patterns,
                                 max_length_ratio=self.config.max_length_ratio,
+                                default_source_language=self.project.source_language,
                             ):
                                 result.metadata.pop("continuation_review", None)
                             else:
