@@ -8,28 +8,28 @@
   "files": [
     {
       "path": "pack.py",
-      "bytes": 5806,
-      "sha256": "151324415e966ab9b7ff58d8f4003d5fd3af44892329f6e90e14d85c836d2889"
+      "bytes": 14222,
+      "sha256": "f6bd7670dc4883c4a99b595aedc3187b13fe57d2a793596ca5e45516954bf642"
     },
     {
       "path": "README.md",
-      "bytes": 1667,
-      "sha256": "e61a151c8d7962e71d2319c65e993e40571dc78b9c9ab6402262715b15988a15"
+      "bytes": 2010,
+      "sha256": "93bcf4edfe1c53ca2687b113b08e3b83e7d11d21c22ef2e6c34a96f566340120"
     },
     {
       "path": "selftest.py",
-      "bytes": 1751,
-      "sha256": "42a80f56cb3e41088b996f6d9966c6259ad7beb73937da4afa3c3d24c9df7bb4"
+      "bytes": 6488,
+      "sha256": "46b2d6b748ac099db3510963823692bc703e8b2d0b151e3246c7cd94d2893975"
     },
     {
       "path": "unpack.py",
-      "bytes": 4256,
-      "sha256": "b9a34ea06349f88e59eac2b539c50791d4a0f5824fff40f07c76416f92399d85"
+      "bytes": 4974,
+      "sha256": "2280cd138f5ceee03ec8561b9f5d7cdcc29f777773455bfb6b154b0c4a7a05b1"
     },
     {
       "path": "unreal_profile.py",
-      "bytes": 11605,
-      "sha256": "eb3cdd46b32a9b13da113114174692e36f101843fe64786a19f523061c7c4d1e"
+      "bytes": 17917,
+      "sha256": "76a7e61d3f7b9fc3f1406bf4df482491fdf6eec02a0e5648ed9e3348466d2ed2"
     },
     {
       "path": "vendor/pylocres/__init__.py",
@@ -38,8 +38,8 @@
     },
     {
       "path": "vendor/pylocres/city_hash.py",
-      "bytes": 9831,
-      "sha256": "708c6b5ebc34a5b04bbc7730c8a51a6e395746b2823a832f55dc2b077b6aaab4"
+      "bytes": 9586,
+      "sha256": "0f7747bf36c42c8a676575df021c4cdb15f5dba2a094a895173778b0d5667b7c"
     },
     {
       "path": "vendor/pylocres/crc_hash.py",
@@ -48,8 +48,8 @@
     },
     {
       "path": "vendor/pylocres/file_io.py",
-      "bytes": 13816,
-      "sha256": "805eb9171a2ab982802b68f91b0442bb59932d9ac005ab3dd56df163b1da0183"
+      "bytes": 13703,
+      "sha256": "add67f74b074f53ea65b9345bfe29caf08357ed9bc31b80609b64f655eb79906"
     },
     {
       "path": "vendor/pylocres/LICENSE.md",
@@ -58,13 +58,13 @@
     },
     {
       "path": "vendor/pylocres/locmeta.py",
-      "bytes": 2177,
-      "sha256": "2f25e8fd7616ba129c171192420185d112c9df7b773008581e3244266c785d85"
+      "bytes": 2658,
+      "sha256": "ea568a439a9bb698c5fe1bcbd926fd03cf559645d8d8518517baa36f10de794e"
     },
     {
       "path": "vendor/pylocres/locres.py",
-      "bytes": 8955,
-      "sha256": "547732c619e5e1fe3807d767df3dffc6145a729276342c700945641f33b67932"
+      "bytes": 9373,
+      "sha256": "5c16eb9c17d1915cf717ce932b6e89b0a4ef697c5f525e5baa42501d388e1f16"
     }
   ]
 }

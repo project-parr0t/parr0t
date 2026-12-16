@@ -216,21 +216,19 @@ class Reader:
 
     def string(self, length=None):
         if length is None:
+            if self.pos + 4 > self.size:
+                raise EOFError("Attempt to read string length beyond the end of the file.")
             length = self.int32()
 
         if length > 0:
-            s = self._view[self.pos : self.pos + length]
-            self.pos += length
-            return bytes(s).decode("ascii", errors="replace").rstrip("\0")
+            raw = self.read(length)
+            return raw.decode("latin-1").rstrip("\0")
         elif length < 0:
-            # string = self.read(length * -2).decode("utf-16le", errors="replace")
             size = length * -2
-            s = self._view[self.pos : self.pos + size]
-            self.pos += size
-            return bytes(s).decode("utf-16le", errors="replace").rstrip("\0")
+            raw = self.read(size)
+            return raw.decode("utf-16le", errors="replace").rstrip("\0")
         else:
             return ""
-        return string.rstrip("\0")
 
     def list(self, func, length=None):
         if length is None:

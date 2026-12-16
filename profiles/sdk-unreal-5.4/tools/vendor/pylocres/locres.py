@@ -52,6 +52,10 @@ class Namespace:
         return f"Namespace: [{self.name}]"
 
     def add(self, entry: Entry) -> None:
+        if entry.key in self.entrys:
+            raise ValueError(
+                f"Duplicate entry key in namespace {self.name!r}: {entry.key!r}"
+            )
         self.entrys[entry.key] = entry
 
     def remove(self, key: str) -> None:
@@ -85,6 +89,8 @@ class LocresFile:
 
     def add(self, entry: Namespace):
         """Add a namespace to the file"""
+        if entry.name in self.namespaces:
+            raise ValueError(f"Duplicate namespace in LocresFile: {entry.name!r}")
         self.namespaces[entry.name] = entry
 
     def remove(self, name: str):
@@ -105,13 +111,15 @@ class LocresFile:
         self._strings = []
 
         self.reader = Reader(file)
-        self._read_header()
+        try:
+            self._read_header()
 
-        if self.version >= LocresVersion.Compact:
-            self._read_strings()
+            if self.version >= LocresVersion.Compact:
+                self._read_strings()
 
-        self._read_keys()
-        self.reader.close()
+            self._read_keys()
+        finally:
+            self.reader.close()
 
     def _read_header(self):
         if self.reader.read(16) == LOCRES_MAGIC:
@@ -127,7 +135,7 @@ class LocresFile:
         for i in range(string_count):
             string = self.reader.string()
             if self.version >= LocresVersion.Optimized:
-                string_count = self.reader.uint32()
+                _ref_count = self.reader.uint32()
             self._strings.append(string)
 
     def _read_keys(self):
@@ -146,8 +154,11 @@ class LocresFile:
             if self.version >= LocresVersion.Optimized:
                 namespace_key_hash = self.reader.uint32()
 
-            namespace = Namespace(self.reader.string())
-            self.add(namespace)
+            ns_name = self.reader.string()
+            namespace = self.namespaces.get(ns_name)
+            if namespace is None:
+                namespace = Namespace(ns_name)
+                self.add(namespace)
             key_count = self.reader.uint32()
 
             for j in range(key_count):
@@ -169,48 +180,38 @@ class LocresFile:
                     namespace.add(entry)
 
     def to_binary(self):
-        super().__init__()
-
         self.writer = Writer()
-
-        self._write_header()
-        self._make_string_dict()
-        if self.version == LocresVersion.Legacy:
-            self._save_legacy()
-            data = self.writer.getvalue()
+        try:
+            self._write_header()
+            self._make_string_dict()
+            if self.version == LocresVersion.Legacy:
+                self._save_legacy()
+                return self.writer.getvalue()
+            self._write_keys()
+            self._write_text()
+            return self.writer.getvalue()
+        finally:
             self.writer.close()
-
-            return data
-        self._write_keys()
-        self._write_text()
-
-        data = self.writer.getvalue()
-        self.writer.close()
-
-        return data
 
     def write(self, path: str | Path):
         """Write the contents of the LocresFile to a .locres file.
 
         :param path: The path to the .locres file to write to
         """
-        super().__init__()
-
         if isinstance(path, Path):
             path = str(path)
 
         self.writer = Writer(path)
-
-        self._write_header()
-        self._make_string_dict()
-        if self.version == LocresVersion.Legacy:
-            self._save_legacy()
+        try:
+            self._write_header()
+            self._make_string_dict()
+            if self.version == LocresVersion.Legacy:
+                self._save_legacy()
+                return
+            self._write_keys()
+            self._write_text()
+        finally:
             self.writer.close()
-            return
-        self._write_keys()
-        self._write_text()
-
-        self.writer.close()
 
     def _write_header(self):
         if self.version >= LocresVersion.Compact:

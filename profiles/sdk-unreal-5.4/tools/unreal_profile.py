@@ -13,8 +13,23 @@ from typing import Any, Iterable
 
 SUPPORTED_ENGINE_VERSION = "5.4"
 TOOLS_ROOT = Path(__file__).resolve().parent
-WORKSPACE = Path(os.environ.get("GAME_L10N_WORKDIR", TOOLS_ROOT.parent)).resolve()
+SDK_PROFILE_ROOT = TOOLS_ROOT.parent.resolve()
 VENDOR_ROOT = TOOLS_ROOT / "vendor"
+_ENGINE_VERSION_ASCII_RE = re.compile(rb"\+\+UE5\+Release-(\d+\.\d+)")
+_ENGINE_VERSION_UTF16_RE = re.compile(
+    rb"\+\x00\+\x00U\x00E\x005\x00\+\x00R\x00e\x00l\x00e\x00a\x00s\x00e\x00-\x00"
+    rb"((?:\d\x00)+\.\x00(?:\d\x00)+)"
+)
+
+
+def get_workspace() -> Path:
+    configured = os.environ.get("GAME_L10N_WORKDIR", "").strip()
+    if not configured:
+        raise RuntimeError("workspace_not_configured")
+    resolved = Path(configured).resolve()
+    if resolved == SDK_PROFILE_ROOT or SDK_PROFILE_ROOT in resolved.parents:
+        raise RuntimeError("workspace_inside_sdk_profile")
+    return resolved
 
 
 def add_vendor_path() -> None:
@@ -56,9 +71,14 @@ def require_external_tool(env_name: str, executable: str) -> Path:
 
 def run_logged(command: list[str], log_path: Path) -> str:
     log_path.parent.mkdir(parents=True, exist_ok=True)
+    cwd = (
+        get_workspace()
+        if os.environ.get("GAME_L10N_WORKDIR", "").strip()
+        else log_path.resolve().parent
+    )
     completed = subprocess.run(
         command,
-        cwd=WORKSPACE,
+        cwd=cwd,
         check=False,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
@@ -90,18 +110,31 @@ def _select_candidate(paths: list[Path], env_name: str, error_name: str) -> Path
 
 def find_game_layout(game_root: Path) -> dict[str, Any]:
     manifests = sorted(game_root.glob("Manifest_UFSFiles_*.txt"))
-    shipping = sorted(game_root.glob("*/Binaries/Win64/*-Win64-Shipping.exe"))
-    if len(manifests) != 1 or len(shipping) != 1:
+    if os.environ.get("GAME_L10N_UNREAL_MANIFEST"):
+        manifests = [
+            _select_candidate(manifests, "GAME_L10N_UNREAL_MANIFEST", "manifest")
+        ]
+    shipping = sorted(
+        path
+        for path in game_root.glob("*/Binaries/Win64/*-Win64-Shipping.exe")
+        if path.name.casefold() != "crashreportclient-win64-shipping.exe"
+        and path.parents[2].name.casefold() != "engine"
+    )
+    if not shipping:
         raise RuntimeError("unsupported_game_layout")
-    project_root = shipping[0].parents[2]
+    shipping_exe = _select_candidate(
+        shipping, "GAME_L10N_UNREAL_EXE", "shipping_exe"
+    )
+    project_root = shipping_exe.parents[2]
     paks_root = project_root / "Content" / "Paks"
     utocs = sorted(
         path for path in paks_root.glob("*.utoc") if path.name.casefold() != "global.utoc"
     )
     paks = sorted(paks_root.glob("*.pak"))
     return {
-        "manifest": manifests[0],
-        "shipping_exe": shipping[0],
+        "manifest": manifests[0] if manifests else None,
+        "manifests": manifests,
+        "shipping_exe": shipping_exe,
         "project_name": project_root.name,
         "paks_root": paks_root,
         "utoc": _select_candidate(utocs, "GAME_L10N_UNREAL_UTOC", "utoc"),
@@ -109,11 +142,39 @@ def find_game_layout(game_root: Path) -> dict[str, Any]:
     }
 
 
+def _scan_engine_version_buffer(
+    buffer: bytes, *, final: bool
+) -> str | None:
+    limit = len(buffer) if final else max(0, len(buffer) - 16)
+    for pattern, encoding in (
+        (_ENGINE_VERSION_ASCII_RE, "ascii"),
+        (_ENGINE_VERSION_UTF16_RE, "utf-16le"),
+    ):
+        for match in pattern.finditer(buffer):
+            if match.end() <= limit:
+                return match.group(1).decode(encoding)
+    return None
+
+
 def detect_engine_version(shipping_exe: Path) -> str:
-    match = re.search(rb"\+\+UE5\+Release-(\d+\.\d+)", shipping_exe.read_bytes())
-    if not match:
-        raise RuntimeError("engine_version_not_detected")
-    return match.group(1).decode("ascii")
+    chunk_size = 1024 * 1024
+    overlap = 128
+    tail = b""
+    with shipping_exe.open("rb") as handle:
+        while True:
+            chunk = handle.read(chunk_size)
+            if not chunk:
+                if tail:
+                    found = _scan_engine_version_buffer(tail, final=True)
+                    if found is not None:
+                        return found
+                break
+            buffer = tail + chunk
+            found = _scan_engine_version_buffer(buffer, final=False)
+            if found is not None:
+                return found
+            tail = buffer[-overlap:]
+    raise RuntimeError("engine_version_not_detected")
 
 
 def parse_manifest(path: Path) -> list[str]:
@@ -126,13 +187,32 @@ def parse_manifest(path: Path) -> list[str]:
     return values
 
 
+def parse_manifests(paths: Iterable[Path]) -> list[str]:
+    values: list[str] = []
+    seen: set[str] = set()
+    for path in paths:
+        for value in parse_manifest(path):
+            if value not in seen:
+                seen.add(value)
+                values.append(value)
+    return values
+
+
 def localization_paths(paths: list[str]) -> list[str]:
-    return sorted(
-        path
-        for path in paths
-        if "/content/localization/" in path.casefold()
-        and Path(path).suffix.casefold() in {".locres", ".locmeta"}
-    )
+    selected: list[str] = []
+    for path in paths:
+        normalized = path.replace("\\", "/").lstrip("/")
+        folded = normalized.casefold()
+        if "/content/localization/" not in folded:
+            continue
+        if (
+            folded.startswith("engine/content/localization/")
+            or "/engine/content/localization/" in folded
+        ):
+            continue
+        if PurePosixPath(normalized).suffix.casefold() in {".locres", ".locmeta"}:
+            selected.append(path)
+    return sorted(selected)
 
 
 def target_locale_exists(paths: list[str], locale: str) -> bool:
@@ -186,12 +266,12 @@ def load_locmeta(path: Path):
 
     value = LocmetaFile()
     value.read(str(path))
-    value.reader.close()
     return value
 
 
-def extract_segments(source_locres: Path, output_path: Path) -> tuple[int, dict[str, Any]]:
-    locres = load_locres(source_locres)
+def _build_segment_rows(
+    locres: Any, source_digest: str
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     seen: set[str] = set()
     order = 0
@@ -202,6 +282,10 @@ def extract_segments(source_locres: Path, output_path: Path) -> tuple[int, dict[
             if target_id in seen:
                 raise RuntimeError("stable_id_collision")
             seen.add(target_id)
+            source_sha256 = hashlib.sha256(entry.translation.encode("utf-8")).hexdigest()
+            evidence_fp = hashlib.sha256(
+                f"{source_digest}\0{namespace.name}\0{entry.key}".encode("utf-8")
+            ).hexdigest()
             rows.append(
                 {
                     "id": target_id,
@@ -215,12 +299,76 @@ def extract_segments(source_locres: Path, output_path: Path) -> tuple[int, dict[
                         "source_hash": entry.hash,
                         "source_order": order,
                         "locres_version": int(locres.version),
+                        "storage_role": "locale_value",
+                        "display_binding_id": f"ue-locres:{target_id}",
+                        "display_scope_evidence": {
+                            "kind": "locale_value",
+                            "binding_basis": "locale_catalog",
+                            "source_sha256": source_sha256,
+                            "evidence_fingerprint": evidence_fp,
+                        },
                     },
                 }
             )
-    return write_jsonl(output_path, rows), {
+    return rows, {
         "locres_version": int(locres.version),
         "namespace_count": len(locres),
+    }
+
+
+def extract_segments(source_locres: Path, output_path: Path) -> tuple[int, dict[str, Any]]:
+    locres = load_locres(source_locres)
+    source_digest = file_sha256(source_locres)
+    rows, metadata = _build_segment_rows(locres, source_digest)
+    return write_jsonl(output_path, rows), metadata
+
+
+def build_source_inventory(
+    source_locres: Path, *, source_digest: str | None = None
+) -> dict[str, Any]:
+    locres = load_locres(source_locres)
+    digest = source_digest or file_sha256(source_locres)
+    rows, _ = _build_segment_rows(locres, digest)
+    scope_fingerprint = hashlib.sha256(
+        json.dumps(
+            [row["id"] for row in rows],
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
+    return {
+        "schema": "parr0t.source-inventory.v1",
+        "method": "unreal-5.4-locres-catalog",
+        "implementation_fingerprint": "unreal-5.4-locres-catalog-v1",
+        "coverage": {
+            "declared_complete": False,
+            "exclusions": [
+                {
+                    "reason_code": "non_locres_user_visible_assets",
+                    "affects_user_visible_text": True,
+                },
+                {
+                    "reason_code": "runtime_generated_text",
+                    "affects_user_visible_text": True,
+                },
+            ],
+            "text_source": {
+                "route": "locale_data",
+                "locale_probe": "applicable",
+                "screen_review": "not_applicable",
+                "pending_display_count": 0,
+                "evidence_fingerprint": digest,
+            },
+            "display_scope": {
+                "schema": "parr0t.display-scope.v1",
+                "raw_occurrence_count": len(rows),
+                "display_candidate_count": len(rows),
+                "control_only_count": 0,
+                "unclassified_count": 0,
+                "evidence_fingerprint": scope_fingerprint,
+            },
+        },
+        "segments": rows,
     }
 
 
@@ -241,26 +389,48 @@ def load_reviewed_rows(path: Path) -> list[dict[str, Any]]:
     raise RuntimeError("unsupported_reviewed_payload")
 
 
-def apply_reviewed_results(locres: Any, reviewed_path: Path) -> tuple[int, int]:
+def apply_reviewed_results(
+    locres: Any,
+    reviewed_path: Path,
+    *,
+    allow_accepted_unreviewed: bool = False,
+    require_source: bool = False,
+) -> tuple[int, int]:
     entries = {
         stable_id(namespace.name, entry.key): entry
         for namespace in locres
         for entry in namespace
     }
+    original_sources = {
+        target_id: entry.translation for target_id, entry in entries.items()
+    }
     rows = load_reviewed_rows(reviewed_path)
     seen: set[str] = set()
     translated = 0
     preserved = 0
+    allowed_statuses = {"reviewed", "source_preserved"}
+    if allow_accepted_unreviewed:
+        allowed_statuses.add("accepted_unreviewed")
     for row in rows:
+        if not isinstance(row, dict):
+            raise RuntimeError("reviewed_row_invalid")
         target_id = str(row.get("id") or row.get("segment_id") or "")
         if not target_id or target_id in seen or target_id not in entries:
             raise RuntimeError("reviewed_id_invalid")
         status = str(row.get("status", ""))
-        if status not in {"reviewed", "source_preserved"}:
+        if status not in allowed_statuses:
             raise RuntimeError(f"reviewed_status_invalid:{status}")
+        expected_source = original_sources[target_id]
+        if "source" in row:
+            if not isinstance(row["source"], str) or row["source"] != expected_source:
+                raise RuntimeError("reviewed_source_mismatch")
+        elif require_source:
+            raise RuntimeError("reviewed_source_missing")
         text = row.get("text")
         if not isinstance(text, str):
             raise RuntimeError("reviewed_text_missing")
+        if status == "source_preserved" and text != expected_source:
+            raise RuntimeError("source_preserved_text_mismatch")
         entries[target_id].translation = text
         seen.add(target_id)
         if status == "source_preserved":
@@ -289,9 +459,12 @@ def classify_manifest_paths(paths: list[str], project_name: str) -> dict[str, li
     }
 
 
-def require_workspace_path(path: Path, field: str) -> Path:
+def require_workspace_path(
+    path: Path, field: str, *, workspace: Path | None = None
+) -> Path:
+    ws = get_workspace() if workspace is None else workspace.resolve()
     resolved = path.resolve()
-    if resolved != WORKSPACE and WORKSPACE not in resolved.parents:
+    if resolved != ws and ws not in resolved.parents:
         raise RuntimeError(f"{field}_outside_workspace")
     return resolved
 

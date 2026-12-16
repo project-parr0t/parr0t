@@ -8,13 +8,15 @@ from pathlib import Path
 
 from unreal_profile import (
     SUPPORTED_ENGINE_VERSION,
+    build_source_inventory,
     classify_manifest_paths,
     detect_engine_version,
     extract_segments,
     find_game_layout,
     localization_paths,
-    parse_manifest,
+    parse_manifests,
     require_external_tool,
+    require_workspace_path,
     run_logged,
     select_source_locres,
     target_locale_exists,
@@ -22,12 +24,26 @@ from unreal_profile import (
 )
 
 
+def _write_existing_locale_summary(output: Path, engine_version: str) -> int:
+    output.mkdir(parents=True, exist_ok=True)
+    summary = {
+        "schema": "parr0t.unreal-5.4.extract-summary/v1",
+        "engine": "unreal",
+        "engine_version": engine_version,
+        "target_locale_existing": True,
+        "static_complete": False,
+    }
+    write_json(output / "summary.json", summary)
+    print(json.dumps(summary, sort_keys=True))
+    return 3
+
+
 def main() -> int:
     if len(sys.argv) != 3:
         raise SystemExit("usage: unpack.py <game-root> <output-directory>")
 
     game_root = Path(sys.argv[1]).resolve()
-    output = Path(sys.argv[2]).resolve()
+    output = require_workspace_path(Path(sys.argv[2]).resolve(), "output")
     if not game_root.is_dir():
         raise RuntimeError("game_root_missing")
     if output == game_root or game_root in output.parents:
@@ -42,19 +58,10 @@ def main() -> int:
 
     source_locale = os.environ.get("GAME_L10N_SOURCE_LOCALE", "en")
     target_locale = os.environ.get("GAME_L10N_TARGET_LOCALE", "ko")
-    manifest_paths = parse_manifest(layout["manifest"])
-    if target_locale_exists(manifest_paths, target_locale):
-        output.mkdir(parents=True, exist_ok=True)
-        summary = {
-            "schema": "parr0t.unreal-5.4.extract-summary/v1",
-            "engine": "unreal",
-            "engine_version": engine_version,
-            "target_locale_existing": True,
-            "static_complete": False,
-        }
-        write_json(output / "summary.json", summary)
-        print(json.dumps(summary, sort_keys=True))
-        return 3
+    manifests = layout["manifests"]
+    manifest_paths = parse_manifests(manifests) if manifests else []
+    if manifest_paths and target_locale_exists(manifest_paths, target_locale):
+        return _write_existing_locale_summary(output, engine_version)
 
     output.mkdir(parents=True, exist_ok=True)
     logs = output / "logs"
@@ -74,6 +81,15 @@ def main() -> int:
         ],
         logs / "repak-unpack.log",
     )
+    if not manifest_paths:
+        manifest_paths = sorted(
+            path.relative_to(loose).as_posix()
+            for path in loose.rglob("*")
+            if path.is_file()
+        )
+        if target_locale_exists(manifest_paths, target_locale):
+            return _write_existing_locale_summary(output, engine_version)
+
     source_locres = select_source_locres(loose, source_locale)
     source_dir = output / "source-localization"
     source_dir.mkdir(parents=True, exist_ok=True)
@@ -85,6 +101,8 @@ def main() -> int:
     shutil.copy2(locmeta_candidates[0], source_dir / "source.locmeta")
 
     segment_count, locres_meta = extract_segments(source_copy, output / "segments.jsonl")
+    source_inventory = build_source_inventory(source_copy)
+    write_json(output / "source-inventory.json", source_inventory)
     classified = classify_manifest_paths(manifest_paths, layout["project_name"])
     write_json(output / "targets.json", classified)
     write_json(
