@@ -132,30 +132,72 @@ def put(d,p,v):
  for k in p[:-1]:d=d[k]
  d[p[-1]]=v
 
-def rewrite_registry_fields(o,n,repls):
- # Focused fallback for v1 managed-reference registry writer limitation.
- before=o.get_raw_data();original=read_complete_typetree(o,node=n);expected=copy.deepcopy(original);raw=before
- for r in repls:
-  assert get(expected,r['path'])==r['source'];put(expected,r['path'],r['text'])
-  if r['source']==r['text']:continue
-  old=r['source'].encode('utf-8');new=r['text'].encode('utf-8');needle=struct.pack(o.reader.endian+'i',len(old))+old
-  hits=[];start=0
-  while True:
-   pos=raw.find(needle,start)
-   if pos<0:break
-   hits.append(pos);start=pos+1
-  candidates=[]
-  for pos in hits:
-   end=pos+len(needle);aligned=(end+3)&~3
-   if raw[end:aligned]!=b'\0'*(aligned-end):continue
-   fresh=struct.pack(o.reader.endian+'i',len(new))+new;fresh+=b'\0'*((-(pos+len(fresh)))%4);trial=raw[:pos]+fresh+raw[aligned:]
-   class Proxy:
-    def __getattr__(self,k):return getattr(o,k)
-    def get_raw_data(self):return trial
-   try:checked=read_complete_typetree(Proxy(),node=n)
-   except Exception:continue
-   if checked==expected:candidates.append(trial)
-  candidates=list(dict.fromkeys(candidates))
-  if len(candidates)!=1:raise ValueError('registry_exact_field_roundtrip_not_unique:'+str((len(old),len(new),len(hits),len(candidates),r['source']==r['text'])))
-  raw=candidates[0]
- return raw
+def rewrite_registry_fields(o, n, repls):
+    # Focused fallback for v1 managed-reference registry writer limitation.
+    before = o.get_raw_data()
+    original = read_complete_typetree(o, node=n)
+    expected = copy.deepcopy(original)
+    raw = before
+    used = set()
+    used_asset_paths = set()
+    for r in repls:
+        path = r.get('path')
+        if not isinstance(path, list) or not path or any(type(k) not in (str, int) for k in path):
+            raise ValueError('schema_field_path_invalid')
+        key = tuple(path)
+        asset_key = (r.get('asset_path'), key)
+        if key in used or asset_key in used_asset_paths:
+            raise ValueError('schema_field_duplicate')
+        used.add(key)
+        used_asset_paths.add(asset_key)
+        try:
+            value = get(expected, path)
+        except (KeyError, IndexError, TypeError):
+            raise ValueError('schema_field_missing') from None
+        if not isinstance(value, str) or value != r.get('source') or not isinstance(r.get('text'), str):
+            raise ValueError('schema_field_source_mismatch')
+        put(expected, path, r['text'])
+        if r['source'] == r['text']:
+            continue
+        old = r['source'].encode('utf-8')
+        new = r['text'].encode('utf-8')
+        needle = struct.pack(o.reader.endian + 'i', len(old)) + old
+        hits = []
+        start = 0
+        while True:
+            pos = raw.find(needle, start)
+            if pos < 0:
+                break
+            hits.append(pos)
+            start = pos + 1
+        candidates = []
+        for pos in hits:
+            end = pos + len(needle)
+            aligned = (end + 3) & ~3
+            if raw[end:aligned] != b'\0' * (aligned - end):
+                continue
+            fresh = struct.pack(o.reader.endian + 'i', len(new)) + new
+            fresh += b'\0' * ((-(pos + len(fresh))) % 4)
+            trial = raw[:pos] + fresh + raw[aligned:]
+
+            class Proxy:
+                def __getattr__(self, k):
+                    return getattr(o, k)
+
+                def get_raw_data(self):
+                    return trial
+
+            try:
+                checked = read_complete_typetree(Proxy(), node=n)
+            except Exception:
+                continue
+            if checked == expected:
+                candidates.append(trial)
+        candidates = list(dict.fromkeys(candidates))
+        if len(candidates) != 1:
+            raise ValueError(
+                'registry_exact_field_roundtrip_not_unique:'
+                + str((len(old), len(new), len(hits), len(candidates), r['source'] == r['text']))
+            )
+        raw = candidates[0]
+    return raw

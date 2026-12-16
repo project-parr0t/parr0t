@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import ast
 import base64
 import copy
 import json
+import os
 import struct
+import subprocess
+import sys
 import tempfile
 import types
 import unittest
@@ -128,9 +132,24 @@ class UnitySerializationTests(unittest.TestCase):
 
     def test_registry_rewrite_wrong_source_rejected(self):
         obj = registry_object()
-        with self.assertRaises(AssertionError):
+        with self.assertRaisesRegex(ValueError, 'source_mismatch'):
             rewrite_registry_fields(obj, obj.node, [
                 {'path': ['m_Name'], 'source': 'SYNTHETIC_WRONG', 'text': 'SYNTHETIC_TARGET'}])
+
+    def test_registry_duplicate_paths_rejected(self):
+        obj = registry_object()
+        row = {'path': ['m_Name'], 'source': 'SYNTHETIC_SOURCE', 'text': 'SYNTHETIC_TARGET'}
+        with self.assertRaisesRegex(ValueError, 'duplicate'):
+            rewrite_registry_fields(obj, obj.node, [row, dict(row)])
+        with self.assertRaisesRegex(ValueError, 'duplicate'):
+            rewrite_registry_fields(
+                obj,
+                obj.node,
+                [
+                    {'asset_path': 'a.asset', **row},
+                    {'asset_path': 'b.asset', **row},
+                ],
+            )
 
     def test_plain_field_roundtrip_and_guard(self):
         tree = node('SyntheticRoot', 'Base', [string('message'), node('int', 'stable')])
@@ -190,6 +209,17 @@ class UnitySerializationTests(unittest.TestCase):
                 schema = ManagedSchemas('2021.1.0f1', [root], [root])
                 schema.verify_unchanged()
                 self.assertEqual(schema.generator.loaded, [b'SYNTHETIC_METADATA_INPUT'])
+                unnormalized = root / 'synthetic-sub' / '..'
+                (root / 'synthetic-sub').mkdir()
+                resolved_schema = ManagedSchemas('2021.1.0f1', [root], [unnormalized])
+                self.assertEqual(resolved_schema.generator.loaded, [b'SYNTHETIC_METADATA_INPUT'])
+                previous_cwd = Path.cwd()
+                try:
+                    os.chdir(root)
+                    relative_schema = ManagedSchemas('2021.1.0f1', [Path('.')], [Path('.')])
+                    self.assertEqual(relative_schema.generator.loaded, [b'SYNTHETIC_METADATA_INPUT'])
+                finally:
+                    os.chdir(previous_cwd)
                 source.write_bytes(b'SYNTHETIC_CHANGED_METADATA')
                 with self.assertRaisesRegex(ValueError, 'reference_changed'):
                     schema.verify_unchanged()
@@ -254,8 +284,109 @@ class UnityCatalogTests(unittest.TestCase):
 
     def test_missing_bundle_entry_rejected(self):
         bundle = synthetic_bundle(b'SYNTHETIC_SOURCE')
-        with self.assertRaises(AssertionError):
+        with self.assertRaisesRegex(ValueError, 'entry_not_unique'):
             patch_catalog(synthetic_catalog(bundle), 'absent.bundle', bundle)
+
+    def test_patch_catalog_bare_filename_backslash_and_bounds_guards(self):
+        before = synthetic_bundle(b'SYNTHETIC_SOURCE')
+        changed = synthetic_bundle(b'SYNTHETIC_CHANGED_LONGER')
+        doc = json.loads(synthetic_catalog(before))
+        doc['m_InternalIds'] = ['synthetic.bundle', r'{synthetic-root}\sub\untouched.bundle']
+        raw = json.dumps(doc, separators=(',', ':')).encode()
+        output, proof = patch_catalog(raw, r'\synthetic.bundle', changed)
+        self.assertEqual(proof['replacement']['m_BundleSize'], len(changed))
+        self.assertEqual(json.loads(output)['m_InternalIds'], doc['m_InternalIds'])
+
+        # Backslash in m_InternalIds and bundle_suffix matches cleanly.
+        doc_backslash = json.loads(synthetic_catalog(before))
+        doc_backslash['m_InternalIds'] = [r'{synthetic-root}\sub\synthetic.bundle', '{synthetic-root}/untouched.bundle']
+        raw_backslash = json.dumps(doc_backslash, separators=(',', ':')).encode()
+        _, proof_backslash = patch_catalog(raw_backslash, r'sub\synthetic.bundle', changed)
+        self.assertEqual(proof_backslash['replacement']['m_Crc'], crc(changed))
+
+        # Out-of-range r[0] (negative or >= len) does not wrap around to -1 or raise IndexError.
+        for bad_index in (-1, 99):
+            bad_doc = copy.deepcopy(doc)
+            bad_doc['m_InternalIds'] = ['synthetic.bundle', 'untouched.bundle']
+            bad_doc['m_EntryDataString'] = base64.b64encode(
+                struct.pack('<i', 2)
+                + struct.pack('<7i', 0, 0, -1, 0, 0, 0, 0)
+                + struct.pack('<7i', bad_index, 0, -1, 0, 0, 1, 0)
+            ).decode()
+            with self.assertRaisesRegex(ValueError, 'entry_not_unique'):
+                patch_catalog(json.dumps(bad_doc, separators=(',', ':')).encode(), 'untouched.bundle', changed)
+        # Unrelated row with out-of-range r[0] does not raise IndexError when patching valid entry.
+        mixed_doc = copy.deepcopy(doc)
+        mixed_doc['m_InternalIds'] = ['synthetic.bundle', 'untouched.bundle']
+        mixed_doc['m_EntryDataString'] = base64.b64encode(
+            struct.pack('<i', 2)
+            + struct.pack('<7i', 0, 0, -1, 0, 0, 0, 0)
+            + struct.pack('<7i', 99, 0, -1, 0, -1, 1, 0)
+        ).decode()
+        _, mixed_proof = patch_catalog(json.dumps(mixed_doc, separators=(',', ':')).encode(), 'synthetic.bundle', changed)
+        self.assertEqual(mixed_proof['replacement']['m_Crc'], crc(changed))
+
+        # Negative options offset fails cleanly with ValueError.
+        neg_offset = copy.deepcopy(doc)
+        neg_offset['m_EntryDataString'] = base64.b64encode(
+            struct.pack('<i', 2)
+            + struct.pack('<7i', 0, 0, -1, 0, -1, 0, 0)
+            + struct.pack('<7i', 1, 0, -1, 0, 0, 1, 0)
+        ).decode()
+        with self.assertRaisesRegex(ValueError, 'offset_invalid'):
+            patch_catalog(json.dumps(neg_offset, separators=(',', ':')).encode(), 'synthetic.bundle', changed)
+
+    def test_python_optimize_mode_preserves_integrity_guards(self):
+        root = Path(__file__).resolve().parents[1]
+        env = os.environ.copy()
+        env['PYTHONPATH'] = os.pathsep.join(
+            [str(root / 'src'), *(p for p in sys.path if p)]
+        )
+        script = (
+            "import json\n"
+            "from tests.test_unity_serialization import registry_object, synthetic_bundle, synthetic_catalog\n"
+            "from game_l10n.unity.catalog import block_data, patch_catalog\n"
+            "from game_l10n.unity.serialization import rewrite_registry_fields\n"
+            "bundle = synthetic_bundle(b'SYNTHETIC_SOURCE')\n"
+            "for fn in (\n"
+            "    lambda: block_data(b'BADSIG\\x00\\x00\\x00\\x075.x.x\\x002021.1.0f1\\x00'),\n"
+            "    lambda: patch_catalog(synthetic_catalog(bundle), 'absent.bundle', bundle),\n"
+            "    lambda: rewrite_registry_fields(registry_object(), registry_object().node, [\n"
+            "        {'path': ['m_Name'], 'source': 'WRONG', 'text': 'TARGET'}]),\n"
+            "):\n"
+            "    try:\n"
+            "        fn()\n"
+            "    except ValueError:\n"
+            "        pass\n"
+            "    else:\n"
+            "        raise SystemExit('expected ValueError under -O')\n"
+        )
+        completed = subprocess.run(
+            [sys.executable, '-O', '-c', script],
+            cwd=root,
+            env=env,
+            text=True,
+            capture_output=True,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr or completed.stdout)
+
+    def test_branch_files_have_no_bom_and_no_bare_asserts(self):
+        root = Path(__file__).resolve().parents[1]
+        for rel in (
+            'requirements-unity.txt',
+            'docs/engine-faq.md',
+            'docs/unity-2021.1.md',
+            'src/game_l10n/unity/__init__.py',
+            'src/game_l10n/unity/schema.py',
+            'src/game_l10n/unity/catalog.py',
+            'src/game_l10n/unity/serialization.py',
+        ):
+            raw = (root / rel).read_bytes()
+            self.assertFalse(raw.startswith(b'\xef\xbb\xbf'), f'UTF-8 BOM present in {rel}')
+        for rel in ('src/game_l10n/unity/catalog.py', 'src/game_l10n/unity/serialization.py'):
+            tree = ast.parse((root / rel).read_text(encoding='utf-8'), filename=rel)
+            asserts = [node.lineno for node in ast.walk(tree) if isinstance(node, ast.Assert)]
+            self.assertEqual(asserts, [], f'Unexpected assert statements in {rel}: {asserts}')
 
 
 if __name__ == '__main__':

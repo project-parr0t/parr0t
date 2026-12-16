@@ -90,10 +90,11 @@ class ManagedSchemas:
         self.version = tuple(map(int, re.findall(r'\d+', version)))
         self.cache = {}
         self.references = {}
+        resolved_allowed = [Path(p).resolve() for p in allowed_roots]
         seen = {}
         for directory in managed_roots:
             directory = Path(directory).resolve()
-            if not directory.is_dir() or not any(directory.is_relative_to(p) for p in allowed_roots):
+            if not directory.is_dir() or not any(directory.is_relative_to(p) for p in resolved_allowed):
                 raise ValueError('schema_reference_root_invalid')
             for path in sorted(directory.glob('*.dll')):
                 raw = path.read_bytes()
