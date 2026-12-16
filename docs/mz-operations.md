@@ -48,8 +48,10 @@ context workset to count conservative same-event context matches. Equal
 wording alone is not enough; the census does not authorize copying approvals.
 For a sealed reviewed or user-accepted partial ZIP, `--audit-reviewed-mz-package-scope
 residual_japanese --stage-missing-dialogue-cohort` freezes the remaining kana-bearing
-message and choice fields in its CommonEvents and Map payloads. This includes shipped
-mixed-language fields and excludes internal branch labels. The private ledger binds
+display fields (`dialogue`, `scroll`, `speaker`, `choices`, and `database_and_ui`) across
+`Actors.json` through `States.json`, `System.json`, `Troops.json`, `CommonEvents.json`,
+and `Map*.json` payloads. This includes shipped mixed-language fields and excludes
+internal branch labels. The private ledger binds
 every occurrence to its original digest and groups equal shipped strings by digest
 for accounting only; a surface group does not authorize semantic fan-out.
 `select-residual-japanese-workset` accepts already qualified worksets and optionally

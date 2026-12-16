@@ -128,3 +128,76 @@ Game_System.prototype.numberFontFace = function() {
         for role in ("primary", "independent"):
             self.assertEqual(audit[role]["active_storage_projection_rows"], 1)
             self.assertEqual(audit[role]["active_projection_with_non_display_peer"], 0)
+
+    def test_rpg_maker_mz_media_seeds_bind_objects_and_configured_fonts(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            work, game, _, config = self._fixture(Path(directory).resolve())
+            record_image_localization_policy(work, requested=True, user_requested=True)
+            base = game / "Game"
+            (base / "data").mkdir(parents=True)
+            (base / "js").mkdir(parents=True)
+            (base / "fonts").mkdir(parents=True)
+            (base / "img" / "system").mkdir(parents=True)
+            (base / "data" / "System.json").write_text(
+                json.dumps({
+                    "advanced": {
+                        "mainFontFilename": "main.woff",
+                        "numberFontFilename": "number.woff",
+                    }
+                }),
+                encoding="utf-8",
+            )
+            (base / "js" / "rmmz_core.js").write_text(
+                "Utils.RPGMAKER_NAME = 'MZ';\nUtils.RPGMAKER_VERSION = '1.8.0';\n",
+                encoding="utf-8",
+            )
+            (base / "js" / "rmmz_objects.js").write_text("// objects", encoding="utf-8")
+            (base / "fonts" / "gamefont.css").write_text(
+                "@font-face { src: url('main.woff'); }\n"
+                "@font-face { src: url('./synthetic-extra.ttf?v=1'); }\n"
+                "@font-face { src: url('../synthetic-outside.ttf'); }\n",
+                encoding="utf-8",
+            )
+            for font_name in ("main.woff", "number.woff", "synthetic-extra.ttf"):
+                (base / "fonts" / font_name).write_bytes(b"font")
+            (base / "img" / "system" / "Window.png").write_bytes(b"synthetic")
+
+            activation = {"status": "active", "target": {"engine": "rpg-maker-mz", "version": "1.8.0"}}
+            role = "image_ui_inventory"
+            prepared = prepare_data_plane_task(
+                work, data_plane_task.data_plane_receipt_path(work, role).parent,
+                worker_role=role, config=config, sdk_activation=activation,
+            )
+            relay = work / prepared["relay_path"]
+            task = json.loads(relay.with_name("task.json").read_bytes())
+            (work / task["output_envelope"]).write_text(json.dumps({
+                "schema": "parr0t.control-envelope.v2", "worker_role": role,
+                "stage": "image_inventory", "status": "partial", "target_ids": [],
+                "counts": {"total": 1, "success": 0, "pending": 1}, "issue_codes": ["image_scope_unexamined"],
+                "artifact_paths": [task["output_artifact"]], "queue_transitions": [], "route_evidence_path": "",
+            }), encoding="utf-8")
+            self.assertEqual(seal_data_plane_task(work, relay, worker_ended=True)["status"], "partial")
+
+            seeds = _rpg_maker_mz_media_seeds(work, relay, activation)
+            rel_seeds = [path.relative_to(base).as_posix() for path in seeds]
+            self.assertEqual(len(rel_seeds), len(set(rel_seeds)))
+            self.assertEqual(
+                set(rel_seeds),
+                {
+                    "data/System.json",
+                    "js/rmmz_core.js",
+                    "js/rmmz_objects.js",
+                    "fonts/gamefont.css",
+                    "fonts/main.woff",
+                    "fonts/number.woff",
+                    "fonts/synthetic-extra.ttf",
+                },
+            )
+
+            # Incompatible major/minor version in rmmz_core.js must be rejected.
+            (base / "js" / "rmmz_core.js").write_text(
+                "Utils.RPGMAKER_NAME = 'MZ';\nUtils.RPGMAKER_VERSION = '1.7.0';\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ConfigurationError, "E_ENGINE_MEDIA_SEED_ROOT_UNRESOLVED"):
+                _rpg_maker_mz_media_seeds(work, relay, activation)

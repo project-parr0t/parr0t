@@ -10,7 +10,7 @@ import json
 import re
 from pathlib import Path, PurePosixPath
 
-from .adapter import js_tokens, js_decode, pointer, json_spans, js_scan, audit_js
+from .adapter import js_tokens, js_decode, pointer, json_spans, js_scan, audit_js, validate_mz_core_script
 
 MAX_BYTES = 16 * 1024 * 1024
 DB_NAMES = {'Actors.json', 'Classes.json', 'Skills.json', 'Items.json', 'Weapons.json',
@@ -202,7 +202,7 @@ def runtime_binding(reader, scripts):
     for missing in sorted(required - set(scripts)):
         reader.dependency(missing, 'engine-script-not-bound-to-active-loader')
     core = (reader.read('js/rmmz_core.js') or '') if 'js/rmmz_core.js' in scripts else ''
-    if not re.search(r'Utils\.RPGMAKER_NAME\s*=\s*[\"\']MZ[\"\']', core):
+    if not validate_mz_core_script(core, require_name=True):
         reader.dependency('js/rmmz_core.js', 'engine-identity-unverified')
     return valid
 

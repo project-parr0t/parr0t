@@ -340,6 +340,9 @@ def _command_slots(commands: Any, path: JsonPath) -> Iterator[JsonPath]:
                    and all(type(arg) is int for arg in args[1:]))
             for choice in range(len(args[0])):
                 yield (*params, 0, choice)
+        elif code in (320, 324, 325):  # Change Actor Name, Nickname, Profile.
+            _shape(len(args) == 2 and type(args[0]) is int and isinstance(args[1], str))
+            yield (*params, 1)
 
 
 def _native_slots(root: Any, kind: DataKind) -> Iterator[JsonPath]:

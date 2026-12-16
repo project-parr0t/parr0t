@@ -321,6 +321,33 @@ class TextInventoryTests(unittest.TestCase):
         with self.assertRaisesRegex(TextInventoryError, "does not match"):
             display({file: files[file] + b"\n"}, DisplayObservations(scripts=(witness,)))
 
+    def test_native_actor_change_commands_320_324_325_are_extracted_and_patched(self):
+        event = {"id": 1, "x": 0, "y": 0, "pages": [{
+            "conditions": {}, "list": [
+                command(320, 1, "Actor Rename"),
+                command(324, 1, "Actor Nickname"),
+                command(325, 1, "Actor Profile"),
+                command(0),
+            ],
+        }]}
+        file = "data/Map001.json"
+        files = {file: json.dumps({"displayName": "Town", "events": [None, event]}, indent=2).encode()}
+        inventory = display(files, DisplayObservations(data=(NativeDataObservation(bound(files, file), DataKind.MAP),)))
+        rows = self.rows(inventory)
+        self.assertEqual(set(rows), {"Town", "Actor Rename", "Actor Nickname", "Actor Profile"})
+        for label in ("Actor Rename", "Actor Nickname", "Actor Profile"):
+            self.assertIsNone(rows[label]["metadata"]["delivery_context"])
+            self.assertFalse(rows[label]["metadata"]["dialogue_review"])
+        translated = inventory.apply({
+            rows["Actor Rename"]["id"]: "Hero",
+            rows["Actor Nickname"]["id"]: "Brave",
+            rows["Actor Profile"]["id"]: "Traveler",
+        })
+        rebuilt = json.loads(translated[file].decode("utf-8"))
+        cmds = rebuilt["events"][1]["pages"][0]["list"]
+        self.assertEqual([cmds[0]["parameters"][1], cmds[1]["parameters"][1], cmds[2]["parameters"][1]],
+                         ["Hero", "Brave", "Traveler"])
+
 
 if __name__ == "__main__":
     unittest.main()

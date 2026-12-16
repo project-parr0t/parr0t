@@ -183,6 +183,178 @@ class RpgMakerMzAdapterTests(unittest.TestCase):
             self.assertIn("\uc6a9\uc0ac", patched)
             self.assertEqual(restore_values(patched, journal), original)
 
+    def test_control_prose_percent_and_angle_brackets_are_not_protected_tokens(self) -> None:
+        raw = json.dumps(
+            [
+                None,
+                {
+                    "id": 1,
+                    "name": "50% off",
+                    "description": "a < b and c > d and x<y or z<w>v",
+                },
+            ],
+            ensure_ascii=False,
+        )
+        rows, _ = extract("Items.json", raw)
+        by_loc = {row["location"]: row for row in rows}
+        patched, journal = apply_values(
+            "Items.json",
+            raw,
+            {
+                "/1/name": "50% \ud560\uc778",
+                "/1/description": "a < b \uadf8\ub9ac\uace0 c > d \ub610\ub294 x<y \ub610\ub294 <w>v",
+            },
+        )
+        self.assertIn("50% \ud560\uc778", patched)
+        self.assertEqual(restore_values(patched, journal), raw)
+
+    def test_js_literals_preserve_quotes_escape_line_separators_and_tokenize_regexes(self) -> None:
+        from game_l10n.rpg_maker_mz.adapter import js_tokens
+
+        js_source = (
+            "const check = s => /foo/.test(s);\n"
+            "if (check(x)) /'/.test(x);\n"
+            "const eq = /=bar/;\n"
+            "$gameMessage.add('SINGLE_MSG');\n"
+            '$gameMessage.add("DOUBLE_MSG");\n'
+            "$gameMessage.add(`TEMPLATE_MSG`);\n"
+        )
+        tokens = js_tokens(js_source)
+        self.assertIn("=>", [t.group() for t in tokens])
+
+        primary, _ = extract("custom.js", js_source, independent=False)
+        independent, _ = extract("custom.js", js_source, independent=True)
+        self.assertEqual([r["source"] for r in primary], ["SINGLE_MSG", "DOUBLE_MSG", "TEMPLATE_MSG"])
+        self.assertEqual([r["location"] for r in primary], [r["location"] for r in independent])
+
+        changes = {
+            primary[0]["location"]: "SINGLE'S\u2028LINE",
+            primary[1]["location"]: 'DOUBLE"S\u2029LINE',
+            primary[2]["location"]: "COST ${100}\u2028`OK`",
+        }
+        patched, journal = apply_values("custom.js", js_source, changes)
+        self.assertIn("$gameMessage.add('SINGLE\\'S\\u2028LINE');", patched)
+        self.assertIn('$gameMessage.add("DOUBLE\\"S\\u2029LINE");', patched)
+        self.assertIn("$gameMessage.add(`COST \\${100}\\u2028\\`OK\\``);", patched)
+        self.assertEqual(restore_values(patched, journal), js_source)
+
+        # Event 355 scripts also preserve quote delimiters and escape U+2028/U+2029.
+        map_raw = json.dumps(
+            {
+                "displayName": "",
+                "events": [
+                    None,
+                    {
+                        "id": 1,
+                        "pages": [
+                            {
+                                "list": [
+                                    {"code": 355, "indent": 0, "parameters": ["$gameMessage.add('EVENT_SINGLE');"]},
+                                    {"code": 0, "indent": 0, "parameters": []},
+                                ]
+                            }
+                        ],
+                    },
+                ],
+            },
+            ensure_ascii=False,
+        )
+        map_rows, _ = extract("Map001.json", map_raw, independent=False)
+        self.assertEqual(len(map_rows), 1)
+        map_patched, map_journal = apply_values(
+            "Map001.json",
+            map_raw,
+            {map_rows[0]["location"]: "TARGET'S\u2028TEXT"},
+        )
+        rebuilt = json.loads(map_patched)
+        self.assertEqual(
+            rebuilt["events"][1]["pages"][0]["list"][0]["parameters"][0],
+            "$gameMessage.add('TARGET\\'S\\u2028TEXT');",
+        )
+        self.assertEqual(restore_values(map_patched, map_journal), map_raw)
+
+    def test_indent_mismatch_and_whitespace_or_control_only_strings_are_excluded(self) -> None:
+        raw = json.dumps(
+            {
+                "displayName": "   ",
+                "events": [
+                    None,
+                    {
+                        "id": 1,
+                        "pages": [
+                            {
+                                "list": [
+                                    {"code": 101, "indent": 0, "parameters": ["", 0, 0, 2, "  \\C[0]  "]},
+                                    {"code": 401, "indent": 0, "parameters": ["VALID_LINE"]},
+                                    {"code": 401, "indent": 1, "parameters": ["WRONG_INDENT_LINE"]},
+                                    {"code": 401, "indent": 0, "parameters": ["AFTER_MISMATCH_ORPHAN"]},
+                                    {"code": 105, "indent": 1, "parameters": [2, False]},
+                                    {"code": 405, "indent": 1, "parameters": ["\\V[1]"]},
+                                    {"code": 405, "indent": 0, "parameters": ["WRONG_SCROLL_INDENT"]},
+                                    {"code": 102, "indent": 0, "parameters": [["   ", "\\V[2]", "REAL_CHOICE"], 1]},
+                                    {"code": 0, "indent": 0, "parameters": []},
+                                ]
+                            }
+                        ],
+                    },
+                ],
+            },
+            ensure_ascii=False,
+        )
+        primary, _ = extract("Map001.json", raw, independent=False)
+        independent, _ = extract("Map001.json", raw, independent=True)
+        self.assertEqual([row["source"] for row in primary], ["VALID_LINE", "REAL_CHOICE"])
+        self.assertEqual([row["location"] for row in primary], [row["location"] for row in independent])
+
+        js_src = '$gameMessage.add("   "); $gameMessage.add("\\\\C[1]"); $gameMessage.add("VISIBLE");'
+        js_primary, js_pending = extract("ui.js", js_src, independent=False)
+        js_independent, _ = extract("ui.js", js_src, independent=True)
+        self.assertEqual([row["source"] for row in js_primary], ["VISIBLE"])
+        self.assertEqual([row["location"] for row in js_primary], [row["location"] for row in js_independent])
+        self.assertEqual(js_pending, [])
+
+    def test_rmmz_core_version_and_name_validation(self) -> None:
+        from game_l10n.rpg_maker_mz.adapter import validate_mz_core_script
+        from game_l10n.rpg_maker_mz.display_source import Reader, runtime_binding
+
+        self.assertTrue(validate_mz_core_script("Utils.RPGMAKER_NAME = 'MZ'; Utils.RPGMAKER_VERSION = '1.8.0';"))
+        self.assertTrue(validate_mz_core_script("Utils.RPGMAKER_NAME = 'MZ'; Utils.RPGMAKER_VERSION = '1.8.1';"))
+        self.assertFalse(validate_mz_core_script("Utils.RPGMAKER_NAME = 'MV'; Utils.RPGMAKER_VERSION = '1.6.1';"))
+        self.assertFalse(validate_mz_core_script("Utils.RPGMAKER_NAME = 'MZ'; Utils.RPGMAKER_VERSION = '1.7.0';"))
+        self.assertFalse(validate_mz_core_script("Utils.RPGMAKER_NAME = 'MZ'; Utils.RPGMAKER_VERSION = '2.0.0';"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / "data").mkdir()
+            (root / "js").mkdir()
+            src = root / "data" / "Actors.json"
+            src.write_text(_mz_actors_fixture(), encoding="utf-8")
+            (root / "js" / "rmmz_core.js").write_text(
+                "Utils.RPGMAKER_NAME = 'MZ';\nUtils.RPGMAKER_VERSION = '1.7.0';\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "incompatible RPG Maker MZ core version"):
+                unpack(src, root / "manifest.json", workspace=root)
+
+            (root / "js" / "rmmz_core.js").write_text(
+                "Utils.RPGMAKER_NAME = 'MZ';\nUtils.RPGMAKER_VERSION = '1.8.0';\n",
+                encoding="utf-8",
+            )
+            unpack(src, root / "manifest.json", workspace=root)
+            self.assertTrue((root / "manifest.json").is_file())
+
+            # runtime_binding flags incompatible RPGMAKER_VERSION on js/rmmz_core.js.
+            (root / "js" / "rmmz_core.js").write_text(
+                "Utils.RPGMAKER_NAME = 'MZ';\nUtils.RPGMAKER_VERSION = '1.7.0';\n",
+                encoding="utf-8",
+            )
+            reader = Reader(root, "", 0)
+            runtime_binding(reader, {"js/rmmz_core.js"})
+            self.assertIn(
+                {"source_root_index": 0, "file": "js/rmmz_core.js", "location": "", "reason": "engine-identity-unverified"},
+                reader.pending,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

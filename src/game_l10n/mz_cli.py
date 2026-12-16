@@ -4,7 +4,8 @@ import argparse
 from dataclasses import asdict
 import hashlib
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+import re
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -130,10 +131,60 @@ def _rpg_maker_mz_media_seeds(
         required = [base / "data/System.json", base / "js/rmmz_core.js"]
         if not all(path.resolve() == path and path.is_file() for path in required):
             continue
-        optional = [base / name for name in (
-            "index.html", "js/plugins.js", "js/rmmz_managers.js", "js/rmmz_windows.js", "fonts/gamefont.css",
-        )]
-        matched.append(required + [path for path in optional if path.resolve() == path and path.is_file()])
+        core_text = (base / "js/rmmz_core.js").read_text(encoding="utf-8-sig")
+        name_match = re.search(r"""Utils\.RPGMAKER_NAME\s*=\s*(['"])([^'"]+)\1""", core_text)
+        if name_match and name_match.group(2) != "MZ":
+            continue
+        ver_match = re.search(r"""Utils\.RPGMAKER_VERSION\s*=\s*(['"])([^'"]+)\1""", core_text)
+        if ver_match and ver_match.group(2).split(".")[:2] != ["1", "8"]:
+            continue
+        optional_names = (
+            "index.html",
+            "js/plugins.js",
+            "js/rmmz_managers.js",
+            "js/rmmz_objects.js",
+            "js/rmmz_windows.js",
+            "fonts/gamefont.css",
+        )
+        seeds = list(required)
+        for name in optional_names:
+            candidate = base / name
+            if candidate.resolve() == candidate and candidate.is_file():
+                seeds.append(candidate)
+        fonts_dir = base / "fonts"
+        try:
+            system_doc = json.loads((base / "data/System.json").read_bytes().decode("utf-8-sig"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            system_doc = None
+        advanced = system_doc.get("advanced") if isinstance(system_doc, dict) else None
+        if isinstance(advanced, dict):
+            for role in ("mainFontFilename", "numberFontFilename"):
+                filename = advanced.get(role)
+                if (isinstance(filename, str) and filename and "/" not in filename
+                        and "\\" not in filename and Path(filename).name == filename):
+                    font_path = fonts_dir / filename
+                    if font_path.resolve() == font_path and font_path.is_file():
+                        seeds.append(font_path)
+        gamefont = fonts_dir / "gamefont.css"
+        if gamefont.resolve() == gamefont and gamefont.is_file():
+            try:
+                css_text = gamefont.read_bytes().decode("utf-8-sig")
+            except (OSError, UnicodeDecodeError):
+                css_text = ""
+            for url_match in re.finditer(r"""url\(\s*(['"]?)([^)'"\r\n]+)\1\s*\)""", css_text, re.IGNORECASE):
+                raw_ref = url_match.group(2).strip()
+                if not raw_ref or re.match(r"^(?:data|https?):", raw_ref, re.IGNORECASE):
+                    continue
+                ref = raw_ref.split("?", 1)[0].split("#", 1)[0].strip()
+                if not ref or "\\" in ref or ":" in ref:
+                    continue
+                posix_ref = PurePosixPath(ref)
+                if posix_ref.is_absolute() or not posix_ref.parts or ".." in posix_ref.parts:
+                    continue
+                font_path = fonts_dir.joinpath(*posix_ref.parts)
+                if font_path.resolve() == font_path and font_path.is_relative_to(fonts_dir) and font_path.is_file():
+                    seeds.append(font_path)
+        matched.append(list(dict.fromkeys(seeds)))
     if len(matched) != 1:
         raise ConfigurationError("E_ENGINE_MEDIA_SEED_ROOT_UNRESOLVED")
     return matched[0]

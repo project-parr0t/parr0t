@@ -23,11 +23,46 @@ DATABASE_FIELDS = {
     'States.json': ('name', 'message1', 'message2', 'message3', 'message4'),
 }
 SYSTEM_ARRAYS = ('armorTypes', 'elements', 'equipTypes', 'skillTypes', 'weaponTypes')
-CONTROL = re.compile(r'\\(?:[A-Za-z]+(?:\[[^\]\r\n]*\])?|[.!|^><{}$\\])|%(?:\d+\$)?[-+#0 ]*\d*(?:\.\d+)?[diouxXeEfFgGcrsa%]|%\d+|\{\{[^{}]*\}\}|\{[A-Za-z_][A-Za-z0-9_.:-]*\}|</?[A-Za-z][^>\r\n]*>')
+CONTROL = re.compile(r'\\(?:[A-Za-z]+(?:\[[^\]\r\n]*\])?|[.!|^><{}$\\])|%(?:\d+\$)?[-+#0]*\d*(?:\.\d+)?[diouxXeEfFgGcrsa%]|%\d+|\{\{[^{}]*\}\}|\{[A-Za-z_][A-Za-z0-9_.:-]*\}|</?[A-Za-z][^<>\r\n]*?>')
 JSON_STRING = re.compile(r'"(?:\\.|[^"\\])*"', re.S)
-JS_TOKEN = re.compile(r'\s+|//[^\n]*|/\*[\s\S]*?\*/|"(?:\\[\s\S]|[^"\\])*"|\'(?:\\[\s\S]|[^\'\\])*\'|`(?:\\[\s\S]|[^`\\])*`|[A-Za-z_$][\w$]*|\d+(?:\.\d+)?|[^\s]')
+JS_TOKEN = re.compile(
+    r'\s+|//[^\n]*|/\*[\s\S]*?\*/'
+    r'|"(?:\\[\s\S]|[^"\\])*"|\'(?:\\[\s\S]|[^\'\\])*\'|`(?:\\[\s\S]|[^`\\])*`'
+    r'|===|!==|>>>=|<<=|>>=|>>>|<<|>>|=>|&&=|&&|\|\|=|\|\||\?\?=|\?\?|\*\*=|\*\*'
+    r'|==|!=|<=|>=|\+=|-=|\*=|/=|%=|&=|\|=|\^=|\+\+|--|\.\.\.|\?\.'
+    r'|[A-Za-z_$][\w$]*|\d+(?:\.\d+)?|[^\s]'
+)
 SINKS = {'add', 'setName', 'setNickname', 'setProfile', 'drawText', 'drawTextEx'}
 JS_REGEX = re.compile(r'/(?:\\.|\[(?:\\.|[^\]\\\r\n])*\]|[^/\\[\r\n])+/[a-z]*')
+_REGEX_PREV_TOKENS = frozenset({
+    '=', '(', '[', '{', ',', ':', ';', '!', '?', '~',
+    '+', '-', '*', '/', '%', '<', '>', '&', '|', '^',
+    '=>', '&&', '||', '??', '==', '!=', '===', '!==',
+    '<=', '>=', '+=', '-=', '*=', '/=', '%=', '**=', '**',
+    '&&=', '||=', '??=', '<<', '>>', '>>>', '<<=', '>>=', '>>>=',
+    '&=', '|=', '^=', '...', '?.',
+    'return', 'throw', 'case', 'default', 'delete', 'void', 'typeof',
+    'in', 'instanceof', 'new', 'await', 'yield', 'else', 'do',
+})
+_STMT_PAREN_KEYWORDS = frozenset({'if', 'while', 'for', 'with'})
+_BLOCK_BRACE_PREV = frozenset({';', ')', '}', 'else', 'do', 'try', 'finally', '=>'})
+
+
+def _is_display_text(value):
+    return isinstance(value, str) and bool(CONTROL.sub('', value).strip())
+
+
+def validate_mz_core_script(core_text, *, require_name=False):
+    """Validate RPGMAKER_NAME and RPGMAKER_VERSION major/minor when declared in rmmz_core.js."""
+    name_match = re.search(r'''Utils\.RPGMAKER_NAME\s*=\s*(['"])([^'"]+)\1''', core_text)
+    if require_name and name_match is None:
+        return False
+    if name_match is not None and name_match.group(2) != 'MZ':
+        return False
+    ver_match = re.search(r'''Utils\.RPGMAKER_VERSION\s*=\s*(['"])([^'"]+)\1''', core_text)
+    if ver_match is not None and ver_match.group(2).split('.')[:2] != EXPECTED_ENGINE_VERSION.split('.')[:2]:
+        return False
+    return True
 
 
 def digest(text):
@@ -203,16 +238,18 @@ def primary_json(document, name):
         expected = None
         for index, command in enumerate(commands):
             code = command.get('code')
+            indent = command.get('indent', 0)
             args = command.get('parameters', [])
             path = base + [index, 'parameters']
             if code in (401, 405):
-                if code == expected:
+                if (code, indent) == expected:
                     if args:
                         add(path + [0], 'event:' + str(code))
                 else:
                     expected = None
                 continue
-            expected = {101: 401, 105: 405}.get(code)
+            expected_code = {101: 401, 105: 405}.get(code)
+            expected = (expected_code, indent) if expected_code is not None else None
             if code == 101 and len(args) > 4:
                 add(path + [4], 'event:speaker')
             elif code == 102 and args and isinstance(args[0], list):
@@ -267,8 +304,11 @@ def audit_json(document, name, spans):
                             following = {101: 401, 105: 405}.get(header.get('code'))
                             if following is None:
                                 continue
+                            header_indent = header.get('indent', 0)
                             cursor = start + 1
-                            while cursor < len(commands) and commands[cursor].get('code') == following:
+                            while (cursor < len(commands)
+                                   and commands[cursor].get('code') == following
+                                   and commands[cursor].get('indent', 0) == header_indent):
                                 positions.add(cursor)
                                 cursor += 1
                         continuations[key] = positions
@@ -278,7 +318,7 @@ def audit_json(document, name, spans):
                     plugin = args[0].rpartition('/')[2] if isinstance(args[0], str) else None
                     selected = ((plugin == 'DarkPlasma_TextLog' and args[1] == 'insertTextLog' and tail == (3, 'text'))
                                 or (plugin == 'NUUN_SaveScreen' and args[1] == 'SetAnyName' and tail == (3, 'AnyName')))
-        if selected and spans[path][2]:
+        if selected and _is_display_text(spans[path][2]):
             result.append(pointer(path))
     return result
 
@@ -303,20 +343,75 @@ def js_decode(raw):
     return re.sub(r'\\(?:u\{[0-9a-fA-F]+\}|u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2}|\r\n|[\s\S])', decode, content)
 
 
+def encode_js_literal(value, quote):
+    """Encode a JavaScript string literal while preserving its original delimiter."""
+    if quote == '"':
+        return (
+            json.dumps(value, ensure_ascii=False)
+            .replace('\u2028', '\\u2028')
+            .replace('\u2029', '\\u2029')
+        )
+    if quote not in ("'", '`'):
+        raise ValueError('invalid JavaScript string delimiter')
+    escapes = {
+        '\\': '\\\\',
+        quote: '\\' + quote,
+        '\r': '\\r',
+        '\n': '\\n',
+        '\t': '\\t',
+        '\b': '\\b',
+        '\f': '\\f',
+        '\v': '\\v',
+        '\u2028': '\\u2028',
+        '\u2029': '\\u2029',
+    }
+    encoded = []
+    for index, character in enumerate(value):
+        if character in escapes:
+            encoded.append(escapes[character])
+        elif quote == '`' and character == '$' and index + 1 < len(value) and value[index + 1] == '{':
+            encoded.append('\\$')
+        elif ord(character) < 0x20:
+            encoded.append(f'\\x{ord(character):02x}')
+        else:
+            encoded.append(character)
+    return quote + ''.join(encoded) + quote
+
+
 def js_tokens(source):
     tokens = []
+    delimiters = []
+    closed_allows_regex = False
     cursor = 0
     while cursor < len(source):
         match = JS_TOKEN.match(source, cursor)
         if match is None:
             raise ValueError('invalid JavaScript token')
         text = match.group()
-        if text == '/' and (not tokens or tokens[-1].group() in ('=', '(', '[', '{', ',', ':', ';', '!', '?', 'return', '=>')):
+        if text in ('/', '/=') and (not tokens or tokens[-1].group() in _REGEX_PREV_TOKENS or closed_allows_regex):
             literal = JS_REGEX.match(source, cursor)
             if literal:
                 match, text = literal, literal.group()
         cursor = match.end()
         if not text.isspace() and not text.startswith(('//', '/*')):
+            prev = tokens[-1].group() if tokens else None
+            if text == '(':
+                delimiters.append(('(', prev in _STMT_PAREN_KEYWORDS))
+                closed_allows_regex = False
+            elif text == '[':
+                delimiters.append(('[', False))
+                closed_allows_regex = False
+            elif text == '{':
+                delimiters.append(('{', prev is None or prev in _BLOCK_BRACE_PREV))
+                closed_allows_regex = False
+            elif text in (')', ']', '}'):
+                expected = {'(': ')', '[': ']', '{': '}'}
+                if delimiters and expected[delimiters[-1][0]] == text:
+                    _, closed_allows_regex = delimiters.pop()
+                else:
+                    closed_allows_regex = False
+            else:
+                closed_allows_regex = False
             tokens.append(match)
     return tokens
 
@@ -341,7 +436,7 @@ def js_scan(source):
             except ValueError:
                 dependencies.append({'location': location, 'reason': 'dynamic-display-expression'})
                 continue
-            if value:
+            if _is_display_text(value):
                 displays.append({'location': 'js:' + str(argument.start()), 'source': value, 'context': 'javascript:' + method, 'start': argument.start(), 'end': argument.end()})
         else:
             dependencies.append({'location': location, 'reason': 'dynamic-display-expression'})
@@ -372,7 +467,7 @@ def audit_js(source):
             value = js_decode(argument.group())
         except ValueError:
             continue
-        if value:
+        if _is_display_text(value):
             rows.append({'location': 'js:' + str(argument.start()), 'source': value, 'start': argument.start(), 'end': argument.end()})
     return rows
 
@@ -416,7 +511,7 @@ def plugin_value_rows(source, independent=False):
         location = 'js:' + str(outer[0])
         key = path[-1]
         if plugin == 'DarkPlasma_TextLog' and key in ('choiceFormat', 'choiceCancelText', 'logSplitter'):
-            if value:
+            if _is_display_text(value):
                 result.append({'location': location, 'source': value, 'start': outer[0], 'end': outer[1],
                                'context': 'javascript:plugin-parameter', 'plugin': plugin, 'parameter': key})
         elif plugin == 'TorigoyaMZ_CommonMenu' and key == 'baseItems':
@@ -433,7 +528,7 @@ def plugin_value_rows(source, independent=False):
                 item, item_spans = json_spans(array[i])
                 if not isinstance(item, dict) or not isinstance(item.get('name', ''), str):
                     raise ValueError('invalid menu name')
-                if not item.get('name'):
+                if not _is_display_text(item.get('name', '')):
                     continue
                 leaf = item_spans['name',]
                 container = array_spans[i,]
@@ -444,7 +539,7 @@ def plugin_value_rows(source, independent=False):
     return result
 
 
-def _encoded_string_patch(literal, edits):
+def _encoded_string_patch(literal, edits, *, js_literal=False):
     """Keep original JSON escapes outside selected decoded-content spans."""
     content = json.loads(literal)
     offsets, cursor = [1], 1
@@ -467,14 +562,14 @@ def _encoded_string_patch(literal, edits):
         if start < cursor:
             raise ValueError('overlapping encoded value slots')
         relative = [([(0, end - start), *layers[1:]], value) for layers, value in group]
-        new = _nested_value_patch(content[start:end], relative)
+        new = _nested_value_patch(content[start:end], relative, js_literal=js_literal)
         pieces.extend((literal[offsets[cursor]:offsets[start]], json.dumps(new, ensure_ascii=False)[1:-1]))
         cursor = end
     pieces.append(literal[offsets[cursor]:-1])
     return '"' + ''.join(pieces) + '"'
 
 
-def _nested_value_patch(source, edits):
+def _nested_value_patch(source, edits, *, js_literal=False):
     """Patch disjoint leaves before encoding their containing JSON strings."""
     groups = {}
     for layers, value in edits:
@@ -486,9 +581,12 @@ def _nested_value_patch(source, edits):
         if any(not layers for layers, _ in children):
             if len(children) != 1 or children[0][0]:
                 raise ValueError('conflicting value slots')
-            encoded = json.dumps(children[0][1], ensure_ascii=False)
+            if js_literal:
+                encoded = encode_js_literal(children[0][1], source[start])
+            else:
+                encoded = json.dumps(children[0][1], ensure_ascii=False)
         else:
-            encoded = _encoded_string_patch(source[start:end], children)
+            encoded = _encoded_string_patch(source[start:end], children, js_literal=js_literal)
         result.extend((source[cursor:start], encoded))
         cursor = end
     result.append(source[cursor:])
@@ -526,12 +624,19 @@ def extract(name, source, independent=False):
                 row['bound_context'] = context
         return sorted(targets + scripts, key=lambda row: (row['start'], row.get('script_start', 0))), []
     eligible, pending = primary_json(document, name)
-    targets = [{'location': pointer(path), 'source': value, 'context': eligible[path], 'start': start, 'end': end} for path, (start, end, value) in spans.items() if path in eligible and value]
+    targets = [{'location': pointer(path), 'source': value, 'context': eligible[path], 'start': start, 'end': end} for path, (start, end, value) in spans.items() if path in eligible and _is_display_text(value)]
     for row in targets:
         context = contexts.get(row['location'])
         if context is not None:
             row['bound_context'] = context
     return sorted(targets + scripts, key=lambda row: (row['start'], row.get('script_start', 0))), pending
+
+
+def _is_js_literal_row(name, row):
+    context = row.get('context', '')
+    if context.startswith('event-script:'):
+        return True
+    return name.endswith('.js') and context not in ('javascript:plugin-parameter', 'javascript:plugin-menu-name')
 
 
 def apply_values(name, source, changes):
@@ -546,19 +651,22 @@ def apply_values(name, source, changes):
         value = changes[row['location']]
         if not isinstance(value, str) or CONTROL.findall(value) != CONTROL.findall(row['source']):
             raise ValueError('protected control sequence changed')
-        edits.append((row.get('layers', [(row['start'], row['end'])]), value))
+        edits.append((row.get('layers', [(row['start'], row['end'])]), value, _is_js_literal_row(name, row)))
     # Journal outer literals so restoration remains byte-for-byte when several
     # independently discovered leaves share an encoded JSON container.
     grouped = {}
-    for layers, value in edits:
-        grouped.setdefault(tuple(layers[0]), []).append((layers, value))
+    for layers, value, is_js in edits:
+        grouped.setdefault(tuple(layers[0]), []).append((layers, value, is_js))
     journal, result, cursor, shift = [], [], 0, 0
     for (start, end), group in sorted(grouped.items()):
         if start < cursor:
             raise ValueError('overlapping replacement slots')
         old = source[start:end]
-        relative_edits = [([(0, len(old)), *layers[1:]], value) for layers, value in group]
-        new = _nested_value_patch(old, relative_edits)
+        js_flags = {is_js for _, _, is_js in group}
+        if len(js_flags) != 1:
+            raise ValueError('conflicting literal encoding mode')
+        relative_edits = [([(0, len(old)), *layers[1:]], value) for layers, value, _ in group]
+        new = _nested_value_patch(old, relative_edits, js_literal=next(iter(js_flags)))
         result.extend((source[cursor:start], new))
         journal.append({'start': start + shift, 'old': old, 'new': new})
         shift += len(new) - len(old)
@@ -586,6 +694,20 @@ def restore_values(patched, journal):
     return restored
 
 
+def _find_sibling_core_script(source: Path) -> Path | None:
+    resolved = source.resolve()
+    parent = resolved.parent
+    if parent.name == 'data':
+        candidate = parent.parent / 'js' / 'rmmz_core.js'
+    elif parent.name == 'js':
+        candidate = parent / 'rmmz_core.js'
+    elif parent.name == 'plugins' and parent.parent.name == 'js':
+        candidate = parent.parent / 'rmmz_core.js'
+    else:
+        return None
+    return candidate if candidate.is_file() else None
+
+
 def unpack(source, target, *, workspace: Path | None = None):
     """Extract one supported file to an ordered display-value manifest."""
     if not source.is_file() or source.suffix not in ('.json', '.js'):
@@ -594,6 +716,9 @@ def unpack(source, target, *, workspace: Path | None = None):
         raise ValueError('source is read-only')
     if workspace is not None and not target.resolve().is_relative_to(workspace.resolve()):
         raise ValueError('output must be inside the private workspace')
+    core_script = _find_sibling_core_script(source)
+    if core_script is not None and not validate_mz_core_script(core_script.read_bytes().decode('utf-8-sig')):
+        raise ValueError('incompatible RPG Maker MZ core version')
     text = source.read_bytes().decode('utf-8')
     rows, pending = extract(source.name, text)
     target.parent.mkdir(parents=True, exist_ok=True)
