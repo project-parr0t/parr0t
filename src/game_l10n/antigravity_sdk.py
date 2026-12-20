@@ -1385,6 +1385,11 @@ def _render_html(
         ("초벌 검수 (triage)", models.get("native-triage", "미지정"), "var(--success)" if models.get("native-triage") else "var(--card-border)"),
         ("강검수 · 재작성 (sol)", models.get("native-strong-review") or models.get("native-sol") or "미지정", "var(--success)" if (models.get("native-strong-review") or models.get("native-sol")) else "var(--card-border)"),
         ("재작성 슬롯 (rewrite)", models.get("native-rewrite", "미지정"), "var(--chart-2)" if models.get("native-rewrite") else "var(--card-border)"),
+        *(
+            [("재작성 폴백 (rewrite-fallback)", models["native-rewrite-fallback"], "var(--chart-4)")]
+            if models.get("native-rewrite-fallback")
+            else []
+        ),
         ("폴백 (번역·검수·문맥)", models.get("native-translation-fallback") or models.get("native-review-fallback") or "미지정", "var(--primary)" if models.get("native-translation-fallback") else "var(--card-border)"),
     ]
     model_grid_html = "\n          ".join(
