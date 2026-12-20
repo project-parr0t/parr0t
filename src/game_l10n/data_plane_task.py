@@ -139,6 +139,25 @@ CONTEXT_RESULT_ISSUE_CODES = {
 }
 
 MIN_CONTEXT_CHUNK_CHARS = 2048
+DEFAULT_CONTEXT_CHUNK_CHARS = 30000
+NEON_OPENCODEX_DEFAULT_CONTEXT_CHUNK_CHARS = 16000
+
+
+def _default_context_chunk_chars(work_dir: Path, config: dict[str, Any]) -> int:
+    routing = config.get("routing", {})
+    if isinstance(routing, dict) and "context_chunk_chars" in routing and routing["context_chunk_chars"] is not None:
+        return int(routing["context_chunk_chars"])
+    try:
+        from .native_host import NEON_OPENCODEX_PROTOCOL, native_host_profile
+
+        runtime = native_runtime(work_dir)
+        if runtime and runtime.get("host"):
+            profile = native_host_profile(work_dir, str(runtime["host"]))
+            if profile.get("protocol") == NEON_OPENCODEX_PROTOCOL:
+                return NEON_OPENCODEX_DEFAULT_CONTEXT_CHUNK_CHARS
+    except Exception:
+        pass
+    return DEFAULT_CONTEXT_CHUNK_CHARS
 
 
 def _chunk_localization(chunk: list[Segment], localization: dict[str, Any] | None) -> dict[str, Any]:
@@ -657,7 +676,7 @@ def _context_reconciliation_report(
     policy = (validate_content_source_policy(prior["content_source_policy"])
               if prior.get("content_source_policy") else content_source_policy(
                   work_dir, task_kind="localization_context", route="data-plane:context_analyzer"))
-    chunk_chars = int(config.get("routing", {}).get("context_chunk_chars", 30000))
+    chunk_chars = _default_context_chunk_chars(work_dir, config)
     if chunk_chars <= 0:
         raise ConfigurationError("E_DATA_PLANE_TASK_ROUTE: context chunk size must be positive")
     raw_dedup_window = config.get("routing", {}).get("context_dedup_window", CONTEXT_DEDUP_WINDOW_DEFAULT)
@@ -5143,9 +5162,7 @@ def prepare_data_plane_task(
             if worker_route.startswith("native-")
             else "external"
         )
-        base_context_chunk_chars = int(
-            config.get("routing", {}).get("context_chunk_chars", 30000)
-        )
+        base_context_chunk_chars = _default_context_chunk_chars(work_dir, config)
         raw_dedup_window = config.get("routing", {}).get("context_dedup_window", CONTEXT_DEDUP_WINDOW_DEFAULT)
         if isinstance(raw_dedup_window, bool) or not isinstance(raw_dedup_window, int) or raw_dedup_window < 0 or raw_dedup_window > 8:
             raise ConfigurationError("E_DATA_PLANE_TASK_ROUTE: context dedup window must be between 0 and 8")

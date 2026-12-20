@@ -193,6 +193,7 @@ from .workspace import (
     record_sdk_selection,
     require_sdk_activation,
     require_sdk_selection,
+    update_failure_queue_policy,
     update_repository_policy,
     verify_sdk_promotion_commit,
 )
@@ -1178,7 +1179,31 @@ def cmd_policy(args: argparse.Namespace) -> int:
     publish = None
     if args.publish_approved is not None:
         publish = args.publish_approved == "yes"
-    update_repository_policy(work_dir, initial_choice=args.git_choice, publish_approved=publish)
+    allow_incomplete_arg = getattr(args, "allow_incomplete_artifact", None)
+    if args.git_choice is not None or publish is not None:
+        update_repository_policy(work_dir, initial_choice=args.git_choice, publish_approved=publish)
+    if allow_incomplete_arg is not None:
+        from .antigravity_sdk import record_activity_event
+
+        allow_incomplete = allow_incomplete_arg == "yes"
+        state = update_failure_queue_policy(
+            work_dir,
+            allow_incomplete_artifact=allow_incomplete,
+            user_requested=bool(getattr(args, "user_requested", False)),
+        )
+        try:
+            record_activity_event(
+                work_dir,
+                stage="policy",
+                event="allow_incomplete_artifact_updated",
+                status="info",
+                counts={"allow_incomplete_artifact": 1 if allow_incomplete else 0},
+            )
+        except Exception:
+            pass
+        if args.git_choice is None and publish is None:
+            print(json.dumps(state, ensure_ascii=False))
+            return 0
     print("Repository policy updated. This command does not initialize Git or publish anything.")
     return 0
 
@@ -4432,8 +4457,11 @@ def cmd_collect_reviewed_candidates(args: argparse.Namespace) -> int:
     extra_approved = getattr(args, "include_approved_results", None) or ()
     resolve_conflicts = bool(getattr(args, "resolve_approved_conflicts_prefer_latest", False))
     propagate_by_source = bool(getattr(args, "propagate_approved_by_source", False))
-    if not args.scan_collected_batches and not args.results:
+    scan_accepted = bool(getattr(args, "scan_accepted_batches", False))
+    if not args.scan_collected_batches and not scan_accepted and not args.results:
         raise ConfigurationError("E_NATIVE_REVIEW_ACCEPTED_RESULT_INVALID")
+    if scan_accepted and args.scan_collected_batches:
+        raise ConfigurationError("E_NATIVE_REVIEW_OUTPUT_INVALID")
     if (reuse_exact_context or retained_relays or pending_output) and not (
         args.scan_collected_batches and args.include_current_safe_drafts
     ):
@@ -4463,9 +4491,10 @@ def cmd_collect_reviewed_candidates(args: argparse.Namespace) -> int:
                 raise ConfigurationError("E_REVIEWED_TEXT_PACKAGE_BINDING")
             previous_packages.append((archive, binding))
 
+        out_path = _path_in_workspace(work_dir, args.output)
         result = collect_locked_reviewed_text(
             work_dir, _path_in_workspace(work_dir, args.input, must_exist=True),
-            _path_in_workspace(work_dir, args.output),
+            out_path,
             target_language=language_binding(work_dir, config)["target_language"],
             engine_controls=_reviewed_text_engine_controls(work_dir, activation),
             include_current_safe_drafts=args.include_current_safe_drafts,
@@ -4479,19 +4508,47 @@ def cmd_collect_reviewed_candidates(args: argparse.Namespace) -> int:
             pending_output=_path_in_workspace(work_dir, pending_output) if pending_output is not None else None,
             **_native_review_integrity_options(work_dir, config),
         )
+        _refresh_unique_summary_approved(work_dir, out_path)
         print(json.dumps(result))
         return 0
     if args.include_current_safe_drafts or args.reopen_japanese_mixed:
         raise ConfigurationError("E_DELIVERY_SNAPSHOT_REQUIRES_COLLECTED_BATCH_SCAN")
+    result_paths: list[Path] = []
+    if scan_accepted:
+        batches_dir = (work_dir / "batches").resolve()
+        if batches_dir.is_dir() and batches_dir.is_relative_to(work_dir):
+            for candidate in sorted(batches_dir.rglob("accepted.json")):
+                if candidate.is_symlink() or candidate.resolve() != candidate or not candidate.is_relative_to(batches_dir):
+                    raise ConfigurationError("E_NATIVE_REVIEW_OUTPUT_INVALID")
+                result_paths.append(candidate)
+    for path in args.results or ():
+        resolved_path = _path_in_workspace(work_dir, path, must_exist=True)
+        if resolved_path not in result_paths:
+            result_paths.append(resolved_path)
+    if not result_paths:
+        raise ConfigurationError("E_NATIVE_REVIEW_ACCEPTED_RESULT_INVALID")
+    out_path = _path_in_workspace(work_dir, args.output)
     result = collect_reviewed_candidates(
         work_dir, _path_in_workspace(work_dir, args.input, must_exist=True),
-        [_path_in_workspace(work_dir, path, must_exist=True) for path in args.results],
-        _path_in_workspace(work_dir, args.output),
+        result_paths,
+        out_path,
         target_language=str(config.get("project", {}).get("target_language", "")),
         **_native_review_integrity_options(work_dir, config),
     )
+    _refresh_unique_summary_approved(work_dir, out_path)
     print(json.dumps(result, ensure_ascii=False))
     return 0
+
+
+def _refresh_unique_summary_approved(work_dir: Path, approved_output: Path) -> None:
+    """Refresh cached unique-inventory approved metrics after review collection."""
+    try:
+        from .antigravity_sdk import compute_inventory_unique_summary
+
+        if approved_output.is_file():
+            compute_inventory_unique_summary(work_dir, approved_binding=approved_output)
+    except Exception:
+        pass
 
 
 def _native_review_integrity_options(work_dir: Path, config: dict[str, Any]) -> dict[str, Any]:
@@ -5170,6 +5227,10 @@ def cmd_status(args: argparse.Namespace) -> int:
                                     work_dir, "pack",
                                     command=[str(item) for item in pack_command] if isinstance(pack_command, list) else [],
                                 )
+                                if local_artifact.get("status") != "valid":
+                                    verified_pkg = _verified_filesystem_package_state(work_dir)
+                                    if verified_pkg.get("status") == "valid":
+                                        local_artifact = verified_pkg
                                 action = (
                                     "local_patch_ready"
                                     if local_artifact.get("status") == "valid"
@@ -5577,15 +5638,90 @@ def cmd_filesystem_package(args: argparse.Namespace) -> int:
     return 0
 
 
+_VERIFIED_FS_PACKAGE_SCHEMA = "parr0t.verified-filesystem-package.v1"
+_VERIFIED_FS_PACKAGE_REL = ".game-l10n/verified-filesystem-package.json"
+
+
+def _record_verified_filesystem_package(work_dir: Path, package_path: Path, result: dict[str, Any]) -> None:
+    if result.get("status") != "valid":
+        return
+    attestation_path = work_dir / ".game-l10n" / "completion-attestation.json"
+    attestation_hash = (
+        hashlib.sha256(attestation_path.read_bytes()).hexdigest()
+        if attestation_path.is_file()
+        else ""
+    )
+    record = {
+        "schema": _VERIFIED_FS_PACKAGE_SCHEMA,
+        "package": package_path.resolve().relative_to(work_dir.resolve()).as_posix(),
+        "sha256": str(result.get("sha256") or ""),
+        "bytes": int(result.get("bytes") or 0),
+        "files": int(result.get("files") or 0),
+        "patch_id": str(result.get("patch_id") or ""),
+        "release_id": str(result.get("release_id") or ""),
+        "artifact_fingerprint": str(result.get("artifact_fingerprint") or ""),
+        "completion_attestation_hash": attestation_hash,
+    }
+    target = work_dir / _VERIFIED_FS_PACKAGE_REL
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(record, ensure_ascii=False, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(target)
+
+
+def _verified_filesystem_package_state(work_dir: Path) -> dict[str, Any]:
+    target = work_dir / _VERIFIED_FS_PACKAGE_REL
+    if not target.is_file():
+        return {"status": "missing"}
+    try:
+        record = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"status": "invalid", "issue_code": "VERIFIED_PACKAGE_STATE_UNREADABLE"}
+    if not isinstance(record, dict) or record.get("schema") != _VERIFIED_FS_PACKAGE_SCHEMA:
+        return {"status": "invalid", "issue_code": "VERIFIED_PACKAGE_STATE_INVALID"}
+    pkg_rel = record.get("package")
+    if not isinstance(pkg_rel, str) or not pkg_rel:
+        return {"status": "invalid", "issue_code": "VERIFIED_PACKAGE_PATH_MISSING"}
+    pkg_path = (work_dir / pkg_rel).resolve()
+    try:
+        pkg_path.relative_to(work_dir.resolve())
+    except ValueError:
+        return {"status": "invalid", "issue_code": "VERIFIED_PACKAGE_OUTSIDE_WORKSPACE"}
+    if not pkg_path.is_file():
+        return {"status": "stale", "issue_code": "VERIFIED_PACKAGE_MISSING"}
+    actual_sha = hashlib.sha256(pkg_path.read_bytes()).hexdigest()
+    if actual_sha != record.get("sha256"):
+        return {"status": "stale", "issue_code": "VERIFIED_PACKAGE_CHANGED"}
+    attestation_path = work_dir / ".game-l10n" / "completion-attestation.json"
+    current_att_hash = (
+        hashlib.sha256(attestation_path.read_bytes()).hexdigest()
+        if attestation_path.is_file()
+        else ""
+    )
+    if not current_att_hash or record.get("completion_attestation_hash") != current_att_hash:
+        return {"status": "stale", "issue_code": "COMPLETION_ATTESTATION_CHANGED"}
+    return {
+        "status": "valid",
+        "kind": "filesystem_package",
+        "package": pkg_rel,
+        "sha256": actual_sha,
+        "bytes": int(record.get("bytes") or 0),
+        "files": int(record.get("files") or 0),
+        "patch_id": str(record.get("patch_id") or ""),
+        "release_id": str(record.get("release_id") or ""),
+        "artifact_fingerprint": str(record.get("artifact_fingerprint") or ""),
+    }
+
+
 def cmd_verify_filesystem_package(args: argparse.Namespace) -> int:
     work_dir = Path(args.workspace).resolve()
     config = load_config(work_dir)
     require_sdk_activation(work_dir, config)
     sdk_root = Path(config.get("sdk_root") or _sdk_root()).resolve()
     require_external_workdir(work_dir, sdk_root)
-    result = validate_filesystem_package(
-        _path_in_workspace(work_dir, args.package, must_exist=True)
-    )
+    package_path = _path_in_workspace(work_dir, args.package, must_exist=True)
+    result = validate_filesystem_package(package_path)
+    _record_verified_filesystem_package(work_dir, package_path, result)
     print(json.dumps(result, ensure_ascii=False))
     return 0
 
@@ -5908,6 +6044,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Assert that the user explicitly chose this game-workspace Git policy",
     )
     policy.add_argument("--publish-approved", choices=["yes", "no"])
+    policy.add_argument(
+        "--allow-incomplete-artifact",
+        choices=["yes", "no"],
+        help="Record explicit user authorization for local packaging with remaining unreviewed/source-preserved targets",
+    )
+    policy.add_argument(
+        "--user-requested",
+        action="store_true",
+        help="Assert that the user explicitly requested this workspace policy update",
+    )
     policy.set_defaults(func=cmd_policy)
     from .review_policy import REVIEW_SETTING_FIELDS
     review_policy = sub.add_parser("review-policy", help="Inspect or record the user's exact fallback-review model and call limit")
@@ -6789,6 +6935,8 @@ def build_parser() -> argparse.ArgumentParser:
                                  help="Approved results; with --scan-collected-batches, retain exact frozen binding-backed approvals and append disjoint approvals")
     reviewed_inputs.add_argument("--scan-collected-batches", action="store_true",
                                  help="Seal a partial package input from locked batch approvals only")
+    reviewed_inputs.add_argument("--scan-accepted-batches", action="store_true",
+                                 help="Automatically discover and join sorted batches/**/accepted.json files for full-assurance inventories")
     reviewed_collect.add_argument("--include-current-safe-drafts", action="store_true",
                                   help="Bind integrity-verified, unreviewed drafts for a separate local snapshot")
     reviewed_collect.add_argument("--reuse-exact-context", action="store_true",
