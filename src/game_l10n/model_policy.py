@@ -18,6 +18,7 @@ NATIVE_ROLE_ROUTES = {
     "context-fallback": "native-context-fallback",
     "review-fallback": "native-review-fallback",
     "rewrite": "native-rewrite",
+    "rewrite-fallback": "native-rewrite-fallback",
 }
 _ROLE_SLOTS = {
     "translation": ("translators", 0),
@@ -26,6 +27,7 @@ _ROLE_SLOTS = {
     "context": ("context_analyzers", 0),
     "review-fallback": ("reviewers", 1),
     "rewrite": ("rewriters", 0),
+    "rewrite-fallback": ("rewriters", 1),
 }
 
 # Family preferences are not executable selectors or host permission grants.
