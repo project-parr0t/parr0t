@@ -419,7 +419,16 @@ def native_resume_status(work_dir: Path, *, manifest_path: Path | None = None) -
             choices = [candidates[selected_relative]]
         else:
             unfinished = [candidate for candidate in visible if candidate["state"] in {"unfinished", "missing"}]
-            choices = unfinished or visible
+            if unfinished:
+                choices = unfinished
+            elif len(visible) > 1 and all(
+                candidate["state"] == "complete" and candidate["compatible"]
+                for candidate in visible
+            ):
+                output["status"] = "complete"
+                return output
+            else:
+                choices = visible
         if len(choices) == 1:
             output["selected"] = choices[0]
             if choices[0]["compatible"]:

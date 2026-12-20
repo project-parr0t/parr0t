@@ -3965,6 +3965,7 @@ def _next_native_review_route(
         item for item in result.attempts
         if item.candidate_generation == result.candidate_generation
     ]
+    _refusal_language_issues = frozenset({"target_script_absent", "target_script_contamination"})
     for idx, route in enumerate(routes):
         model = route_models.get(route, "")
         has_later_alt_model = any(
@@ -3990,7 +3991,33 @@ def _next_native_review_route(
                 and item.candidate_generation <= result.candidate_generation
                 and item.operational is not True
                 and item.status in {"error", "refused"}
-                and not item.issues
+                and (
+                    not item.issues
+                    or bool(_refusal_language_issues.intersection(item.issues))
+                )
+                for item in result.attempts
+            )
+        ):
+            continue
+        if (
+            stage == "review-rewrite"
+            and model
+            and has_later_alt_model
+            and any(
+                item.model == model
+                and item.candidate_generation <= result.candidate_generation
+                and item.operational is not True
+                and (
+                    (item.stage in JUDGE_STAGES and item.status == "refused")
+                    or (
+                        item.stage == "review-rewrite"
+                        and item.status in {"error", "refused"}
+                        and (
+                            not item.issues
+                            or bool(_refusal_language_issues.intersection(item.issues))
+                        )
+                    )
+                )
                 for item in result.attempts
             )
         ):

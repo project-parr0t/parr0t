@@ -12,7 +12,7 @@ from typing import Callable
 
 from .control_plane import require_control_plane_ready
 from .errors import GameL10nError
-from .native_host import (HOST_PROTOCOL, PROBE_SCHEMA, OPAQUE_ID, NativeHostClient,
+from .native_host import (HOST_PROTOCOL, NEON_OPENCODEX_PROTOCOL, PROBE_SCHEMA, OPAQUE_ID, NativeHostClient,
                           _write, native_host_profile, probe_path, verified_host_probe)
 from .native_runtime import native_runtime, record_native_launch, _load
 from .panel_stream import AutoActivityRecorder
@@ -206,10 +206,41 @@ def _run_native_broker(work_dir: Path, relay_path: Path, *, poll_seconds: float 
     if runtime.get("transport") != "native-host-api":
         raise ValueError("E_NATIVE_BROKER_NOT_SELECTED")
     relay_path = relay_path.resolve()
+    profile = native_host_profile(work_dir, runtime["host"])
+    if (
+        profile.get("protocol") == NEON_OPENCODEX_PROTOCOL
+        and relay_path.is_relative_to(work_dir)
+        and relay_path.is_file()
+    ):
+        try:
+            peek = json.loads(relay_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            peek = None
+        if (
+            isinstance(peek, dict)
+            and peek.get("schema") != "parr0t.native-wave-relay.v1"
+            and isinstance(peek.get("worker_role"), str)
+            and peek.get("worker_role") != "context_analyzer"
+        ):
+            from .data_plane_task import _load_bound_data_plane_relay
+            bound_relay, _ = _load_bound_data_plane_relay(work_dir, relay_path)
+            bound_contract = bound_relay.get("launch_contract") if isinstance(bound_relay.get("launch_contract"), dict) else {}
+            route_name = str(bound_contract.get("route") or bound_relay.get("worker_route") or "")
+            model_name = str(bound_contract.get("model") or runtime.get("models", {}).get(route_name, ""))
+            return {
+                "status": "subagent_dispatch_required",
+                "action": "dispatch_isolated_data_plane_subagent",
+                "execution_mode": "antigravity_subagent",
+                "worker_role": str(bound_relay.get("worker_role") or ""),
+                "route": route_name,
+                "model": model_name,
+                "relay": relay_path.relative_to(work_dir).as_posix(),
+                "reason": "tool_bearing_data_plane_role_requires_isolated_subagent",
+                "issue_codes": [],
+            }
     relay, contract, ledger = _load(work_dir, relay_path)
     if contract.get("transport") != "native-host-api":
         raise ValueError("E_NATIVE_BROKER_BINDING_CHANGED")
-    profile = native_host_profile(work_dir, runtime["host"])
     enforce_runtime_against_user_role_policy(work_dir, contract["route"], contract["model"])
     if is_subagent_model(contract["model"]):
         payload_out: dict[str, Any] = {
