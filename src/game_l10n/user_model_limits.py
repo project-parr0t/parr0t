@@ -143,7 +143,13 @@ def _route_configured_limit(routing: dict[str, Any], routes: list[str], model: s
             raw = routing.get("context_max_workers") or routing.get("max_workers")
         elif route == "native-triage":
             raw = routing.get("triage_max_workers") or routing.get("review_max_workers") or routing.get("max_workers")
-        elif route in {"native-strong-review", "native-sol", "native-dialogue-sol", "native-rewrite"}:
+        elif route in {
+            "native-strong-review",
+            "native-sol",
+            "native-dialogue-sol",
+            "native-rewrite",
+            "native-rewrite-fallback",
+        }:
             raw = routing.get("strong_max_workers") or routing.get("review_max_workers") or routing.get("max_workers")
         elif route == "native-logic":
             raw = routing.get("max_workers")

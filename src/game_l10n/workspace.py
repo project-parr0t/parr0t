@@ -1491,6 +1491,29 @@ def update_repository_policy(work_dir: Path, *, initial_choice: str | None = Non
     _write_config(work_dir, config)
 
 
+def update_failure_queue_policy(
+    work_dir: Path,
+    *,
+    allow_incomplete_artifact: bool,
+    user_requested: bool = False,
+) -> dict[str, Any]:
+    if not user_requested:
+        raise ConfigurationError(
+            "E_POLICY_USER_REQUEST_REQUIRED: changing failure_queue.allow_incomplete_artifact requires --user-requested"
+        )
+    if not isinstance(allow_incomplete_artifact, bool):
+        raise ConfigurationError("allow_incomplete_artifact must be boolean")
+    config = load_config(work_dir)
+    failures = config.setdefault("failure_queue", {})
+    failures["allow_incomplete_artifact"] = allow_incomplete_artifact
+    _write_config(work_dir, config)
+    return {
+        "allow_incomplete_artifact": allow_incomplete_artifact,
+        "automatic_resume": bool(failures.get("automatic_resume", True)),
+        "user_requested": True,
+    }
+
+
 def prepare_sdk_profile(work_dir: Path, engine: str, version: str, *, user_confirmed_success: bool) -> Path:
     if not user_confirmed_success:
         raise ConfigurationError("The user must explicitly confirm a successful translation/patch before promotion")
