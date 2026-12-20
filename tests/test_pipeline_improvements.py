@@ -281,6 +281,10 @@ class PipelineImprovementsTests(unittest.TestCase):
             initialize_workspace(work, sdk_root=sdk, game_roots=[game], target_language="ko")
             establish_control_plane_entry(work)
 
+            # Replace default pass-through stubs so private-new SDK activation succeeds on both LF (Linux) and CRLF (Windows)
+            (work / "tools" / "unpack.py").write_text("# synthetic fixture unpack adapter\n", encoding="utf-8")
+            (work / "tools" / "pack.py").write_text("# synthetic fixture pack adapter\n", encoding="utf-8")
+
             # Activate workspace SDK cleanly via official inventory/selection/activation flow
             refresh_sdk_inventory(work, refresh_remote=False)
             record_sdk_selection(
