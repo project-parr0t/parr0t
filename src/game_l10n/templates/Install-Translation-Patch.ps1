@@ -681,6 +681,37 @@ function Install-Patch([string]$Root, $Manifest) {
     }) Green
 }
 
+function Remove-EmptyOwnedDirectories([string]$Root, [string]$PatchId, $Originals) {
+    $rootNorm = (Get-Item -LiteralPath $Root).FullName.TrimEnd('\')
+    $parr0tDir = Join-Path $rootNorm ".parr0t"
+    $backupsRoot = Join-Path $parr0tDir "backups"
+    $patchBackupRoot = Join-Path $backupsRoot $PatchId
+    $candidates = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($original in @($Originals)) {
+        if (-not $original -or -not $original.backup_path) { continue }
+        $rel = ([string]$original.backup_path).Replace('\', '/')
+        if (-not $rel.StartsWith(".parr0t/backups/$PatchId/", [StringComparison]::OrdinalIgnoreCase)) { continue }
+        $dir = Split-Path -Parent (Get-SafeTarget $Root $original.backup_path)
+        while ($dir -and $dir.Length -ge $patchBackupRoot.Length -and $dir.StartsWith($patchBackupRoot, [StringComparison]::OrdinalIgnoreCase)) {
+            [void]$candidates.Add($dir)
+            if ($dir.Equals($patchBackupRoot, [StringComparison]::OrdinalIgnoreCase)) { break }
+            $dir = Split-Path -Parent $dir
+        }
+    }
+    if (Test-Path -LiteralPath $patchBackupRoot -PathType Container) { [void]$candidates.Add($patchBackupRoot) }
+    if (Test-Path -LiteralPath $backupsRoot -PathType Container) { [void]$candidates.Add($backupsRoot) }
+    if (Test-Path -LiteralPath $parr0tDir -PathType Container) { [void]$candidates.Add($parr0tDir) }
+    $ordered = @($candidates) | Sort-Object { $_.Length } -Descending
+    foreach ($dir in $ordered) {
+        if (-not (Test-Path -LiteralPath $dir -PathType Container)) { continue }
+        $item = Get-Item -LiteralPath $dir -Force
+        if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+        if (@(Get-ChildItem -LiteralPath $dir -Force).Count -eq 0) {
+            Remove-Item -LiteralPath $dir -Force
+        }
+    }
+}
+
 function Restore-Patch([string]$Root, $Manifest) {
     $receipt = Read-Receipt $Root $Manifest
     if (-not $receipt) { Write-PatchStatus "안내" "설치된 패치를 찾지 못했습니다. 변경 사항이 없습니다." Yellow; return }
@@ -708,6 +739,7 @@ function Restore-Patch([string]$Root, $Manifest) {
     Remove-Item -LiteralPath $receiptPath -Force
     $statusPath = Get-StatusPath $Root $Manifest
     Remove-Item -LiteralPath $statusPath -Force
+    Remove-EmptyOwnedDirectories $Root ([string]$Manifest.patch_id) @($receipt.originals)
     Write-PatchStatus "완료" "패치 복원이 완료되었습니다. [PARR0T-S003]" Green
 }
 
